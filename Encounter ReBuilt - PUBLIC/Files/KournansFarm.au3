@@ -185,7 +185,13 @@ Func Kournans_CastSpirits($a_f_SafeX, $a_f_SafeY)
     If $l_p_NPC <> 0 Then
         Local $l_i_NPC = Agent_ConvertID($l_p_NPC)
         Local $l_f_X = Agent_GetAgentInfo($l_i_NPC, "X"), $l_f_Y = Agent_GetAgentInfo($l_i_NPC, "Y")
-        AddOns_MoveTo($l_f_X, $l_f_Y)
+        Local $l_f_DX = Agent_GetAgentInfo(-2, "X") - $l_f_X
+        Local $l_f_DY = Agent_GetAgentInfo(-2, "Y") - $l_f_Y
+        Local $l_f_Distance = Sqrt($l_f_DX * $l_f_DX + $l_f_DY * $l_f_DY)
+        If $l_f_Distance > 0 Then
+            ; Stop roughly 950 units from the Kournans so spirits reach them without walking into the group.
+            AddOns_MoveTo($l_f_X + ($l_f_DX / $l_f_Distance) * 950, $l_f_Y + ($l_f_DY / $l_f_Distance) * 950)
+        EndIf
     EndIf
     AddOns_MoveTo($a_f_SafeX, $a_f_SafeY)
     Sleep(4000)
