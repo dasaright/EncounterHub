@@ -3763,6 +3763,8 @@ Func Main()
 						Fiber_Main()
 					Case "Vaettir"
 						Vaettir_Main()
+					Case "Kournans"
+						Kournans_Main()
 					Case Else
 						Quest18()
 				EndSwitch
