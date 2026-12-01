@@ -2813,7 +2813,7 @@ class Desktop(QMainWindow):
         page=QWidget();self.tabs.addTab(page,'Characters')
         layout=QVBoxLayout(page);layout.setContentsMargins(16,16,16,16);layout.setSpacing(12)
         intro=QLabel('Characters available to each account. Farms choose their character from this list: '
-                     'Fiber plays the account\'s Ranger, Vaettir its Assassin, Ministerial its main character. '
+                     'Fiber plays the account\'s Ranger, Vaettir its Assassin, Kournans its Elementalist, and Ministerial its main character. '
                      'Adding a character copies that account\'s login in characters.ini.')
         intro.setWordWrap(True);layout.addWidget(intro)
         form=QHBoxLayout();layout.addLayout(form)
