@@ -105,6 +105,10 @@ Func Kournans_GoToCommandPost()
     EndIf
 
     If Quest_GetQuestInfo($GC_I_KOURNANS_QUEST, "HasQuest") Then
+        If Quest_GetQuestInfo($GC_I_KOURNANS_QUEST, "IsCompleted") Then
+            AddOns_Out("[KOURNANS] Fish in a Barrel is already completed; this farm requires it to remain incomplete.")
+            Return False
+        EndIf
         AddOns_Out("[KOURNANS] Resetting Fish in a Barrel quest")
         Quest_AbandonQuest($GC_I_KOURNANS_QUEST)
         Sleep(500)
@@ -121,7 +125,7 @@ EndFunc
 Func Kournans_Run()
     If Map_GetMapID() <> $GC_I_KOURNANS_COMMAND_POST Then Return False
     AddOns_MoveTo(1250, 7300)
-    Kournans_TalkToMargrid()
+    If Not Kournans_TalkToMargrid() Then Return False
     AddOns_MoveTo(800, 6500)
     AddOns_MoveTo(-1000, 6300)
     AddOns_MoveTo(-3200, 9000)
