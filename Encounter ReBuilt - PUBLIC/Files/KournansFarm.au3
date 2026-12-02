@@ -15,6 +15,11 @@ Global Const $GC_S_KOURNANS_RANGER_BUILD = "OgATYnLjZB6C+Zn76OzGAAAA"
 Global Const $GC_S_KOURNANS_RITUALIST_BUILD = "OACjAyhDJPBTy58M5CAAAAAAAA"
 Global Const $GC_S_KOURNANS_PARAGON_BUILD = "OQijEqmMKO84dM92HbiH26YcMA"
 
+; Original GWA2 range constants used by Kournans.au3.
+Global Const $GC_I_KOURNANS_RANGE_EARSHOT = 1000
+Global Const $GC_I_KOURNANS_RANGE_SPELLCAST = 1085
+Global Const $GC_I_KOURNANS_RANGE_SPIRIT = 2500
+
 Global Const $GC_I_KOURNANS_RANGER = $GC_I_HERO_ID_MARGRID_THE_SLY
 Global Const $GC_I_KOURNANS_RITUALIST = $GC_I_HERO_ID_XANDRA
 Global Const $GC_I_KOURNANS_PARAGON = $GC_I_HERO_ID_GENERAL_MORGAHN
@@ -166,7 +171,7 @@ Func Kournans_Run()
         AddOns_Out("[KOURNANS] No Kournan NPCs appeared at the spawn after the 25-second wait")
         Return False
     EndIf
-    If Not Kournans_MoveAlmostInRange($l_p_NPC, $GC_I_RANGE_SPIRIT - 500) Then Return False
+    If Not Kournans_MoveAlmostInRange($l_p_NPC, $GC_I_KOURNANS_RANGE_SPIRIT - 500) Then Return False
 
     Local $l_f_SafeX = Agent_GetAgentInfo(-2, "X")
     Local $l_f_SafeY = Agent_GetAgentInfo(-2, "Y")
@@ -195,12 +200,12 @@ Func Kournans_Run()
         AddOns_Out("[KOURNANS] Could not determine the center of the spawned foes")
         Return False
     EndIf
-    Local $l_p_Target = AddOns_GetNearestAgent_EnemyLiving_NoSM(-2, $GC_I_RANGE_SPELLCAST, True, $l_af_Middle[0], $l_af_Middle[1])
+    Local $l_p_Target = AddOns_GetNearestAgent_EnemyLiving_NoSM(-2, $GC_I_KOURNANS_RANGE_SPELLCAST, True, $l_af_Middle[0], $l_af_Middle[1])
     If $l_p_Target = 0 Then
         AddOns_Out("[KOURNANS] No foe found near the center of the spawn")
         Return False
     EndIf
-    If Not Kournans_MoveAlmostInRange($l_p_Target, $GC_I_RANGE_SPELLCAST) Then Return False
+    If Not Kournans_MoveAlmostInRange($l_p_Target, $GC_I_KOURNANS_RANGE_SPELLCAST) Then Return False
 
     Local $l_i_TargetID = Agent_ConvertID($l_p_Target)
     Agent_ChangeTarget($l_i_TargetID)
@@ -231,7 +236,7 @@ Func Kournans_FindGroup()
     Local $l_h_Timer = TimerInit(), $l_p_Group = 0
     Do
         If Map_GetMapID() <> $GC_I_KOURNANS_EXPLORABLE Then Return 0
-        $l_p_Group = AddOns_GetNearestAgent_EnemyLiving_NoSM(-2, $GC_I_RANGE_EARSHOT, True, 9600, -650)
+        $l_p_Group = AddOns_GetNearestAgent_EnemyLiving_NoSM(-2, $GC_I_KOURNANS_RANGE_EARSHOT, True, 9600, -650)
         If $l_p_Group <> 0 Then Return $l_p_Group
         Sleep(500)
     Until TimerDiff($l_h_Timer) > 25000
@@ -242,7 +247,7 @@ Func Kournans_FindSpawnNPC()
     Local $l_h_Timer = TimerInit(), $l_p_NPC = 0
     Do
         If Map_GetMapID() <> $GC_I_KOURNANS_EXPLORABLE Then Return 0
-        $l_p_NPC = AddOns_GetNearestAgent_NPCLiving(-2, $GC_I_RANGE_EARSHOT, True, 9600, -650)
+        $l_p_NPC = AddOns_GetNearestAgent_NPCLiving(-2, $GC_I_KOURNANS_RANGE_EARSHOT, True, 9600, -650)
         If $l_p_NPC <> 0 Then Return $l_p_NPC
         Sleep(500)
     Until TimerDiff($l_h_Timer) > 25000
@@ -250,7 +255,7 @@ Func Kournans_FindSpawnNPC()
 EndFunc
 
 Func Kournans_FindMiddleOfFoes()
-    Local $l_ap_Foes = AddOns_GetAgentArray_EnemyLiving_NoSM(-2, $GC_I_RANGE_EARSHOT, True, 9600, -650)
+    Local $l_ap_Foes = AddOns_GetAgentArray_EnemyLiving_NoSM(-2, $GC_I_KOURNANS_RANGE_EARSHOT, True, 9600, -650)
     If Not IsArray($l_ap_Foes) Or $l_ap_Foes[0] = 0 Then Return SetError(1, 0, 0)
     Local $l_f_TotalX = 0, $l_f_TotalY = 0
     For $i = 1 To $l_ap_Foes[0]
@@ -262,7 +267,7 @@ Func Kournans_FindMiddleOfFoes()
     Return $l_af_Middle
 EndFunc
 
-Func Kournans_MoveAlmostInRange($a_p_Agent, $a_f_Range = $GC_I_RANGE_SPELLCAST)
+Func Kournans_MoveAlmostInRange($a_p_Agent, $a_f_Range = $GC_I_KOURNANS_RANGE_SPELLCAST)
     If $a_p_Agent = 0 Then Return False
     Local $l_i_AgentID = Agent_ConvertID($a_p_Agent)
     Local $l_f_TargetX = Agent_GetAgentInfo($l_i_AgentID, "X")
@@ -292,7 +297,7 @@ Func Kournans_CastSpirits($a_f_SafeX, $a_f_SafeY)
 
     ; Match the original: choose the furthest NPC around the spawn, approach
     ; to earshot minus 50, then retreat to the saved spirit-safe coordinates.
-    Local $l_ap_NPCs = AddOns_GetAgentArray_NPCLiving(-2, $GC_I_RANGE_EARSHOT, True, 9600, -650)
+    Local $l_ap_NPCs = AddOns_GetAgentArray_NPCLiving(-2, $GC_I_KOURNANS_RANGE_EARSHOT, True, 9600, -650)
     Local $l_p_FurthestNPC = 0, $l_f_FurthestDistance = -1
     For $i = 1 To $l_ap_NPCs[0]
         Local $l_i_NPCID = Agent_ConvertID($l_ap_NPCs[$i])
@@ -306,7 +311,7 @@ Func Kournans_CastSpirits($a_f_SafeX, $a_f_SafeY)
             $l_p_FurthestNPC = $l_ap_NPCs[$i]
         EndIf
     Next
-    If $l_p_FurthestNPC <> 0 Then Kournans_MoveAlmostInRange($l_p_FurthestNPC, $GC_I_RANGE_EARSHOT - 50)
+    If $l_p_FurthestNPC <> 0 Then Kournans_MoveAlmostInRange($l_p_FurthestNPC, $GC_I_KOURNANS_RANGE_EARSHOT - 50)
 
     AddOns_MoveTo($a_f_SafeX, $a_f_SafeY)
     Sleep(4000)
