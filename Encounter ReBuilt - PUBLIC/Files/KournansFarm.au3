@@ -159,9 +159,13 @@ Func Kournans_Run()
     Map_Move(-4000, 10000, 0)
     If Not Map_WaitMapLoading($GC_I_KOURNANS_EXPLORABLE, -1, 30000) Then Return False
 
-    ; Original route and positioning: no extra fixed waypoint into the spawn.
-    AddOns_MoveTo(13500, -4000)
-    AddOns_MoveTo(11500, -2500)
+    ; Start movement explicitly after the explorable has finished loading.
+    ; AddOns_MoveTo uses the global map-loading flag and can return immediately
+    ; when invoked after Map_WaitMapLoading has already completed.
+    Sleep(1000)
+    AddOns_Out("[KOURNANS] Moving from Sunward Marches entry to the Kournan spawn")
+    If Not Kournans_MoveToCoordinates(13500, -4000) Then Return False
+    If Not Kournans_MoveToCoordinates(11500, -2500) Then Return False
 
     ; Spawn agents are NPCs before aggro. Find the nearest NPC at the original
     ; spawn coordinates and move to spirit range minus 500, as in Kournans.au3.
@@ -280,7 +284,74 @@ Func Kournans_MoveAlmostInRange($a_p_Agent, $a_f_Range = $GC_I_KOURNANS_RANGE_SP
     If $l_f_Distance <= $a_f_Range Or $l_f_Distance = 0 Then Return True
     Local $l_f_MoveX = $l_f_TargetX + ($l_f_DX / $l_f_Distance) * $a_f_Range
     Local $l_f_MoveY = $l_f_TargetY + ($l_f_DY / $l_f_Distance) * $a_f_Range
-    Return AddOns_MoveTo($l_f_MoveX, $l_f_MoveY)
+    Return Kournans_MoveToCoordinates($l_f_MoveX, $l_f_MoveY)
+EndFunc
+
+; Kournans-specific movement. Unlike AddOns_MoveTo, this does not use the
+; map-loading latch, which may already be set after Map_WaitMapLoading returns.
+; It repeatedly issues Map_Move until the player reaches the requested point.
+Func Kournans_MoveToCoordinates($a_f_X, $a_f_Y)
+    If Map_GetMapID() <> $GC_I_KOURNANS_EXPLORABLE Then Return False
+
+    Local $l_h_Timer = TimerInit()
+    Local $l_h_ProgressTimer = TimerInit()
+    Local $l_f_LastX = Agent_GetAgentInfo(-2, "X")
+    Local $l_f_LastY = Agent_GetAgentInfo(-2, "Y")
+    Local $l_f_DX = $a_f_X - $l_f_LastX
+    Local $l_f_DY = $a_f_Y - $l_f_LastY
+    Local $l_f_DistanceSq = $l_f_DX * $l_f_DX + $l_f_DY * $l_f_DY
+    Local $l_i_LastCommand = 0
+
+    If $l_f_DistanceSq <= 625 Then Return True
+
+    AddOns_Out("[KOURNANS] Moving to waypoint (" & Round($a_f_X) & ", " & Round($a_f_Y) & ")")
+    Map_Move($a_f_X, $a_f_Y, 0)
+
+    Do
+        If Map_GetMapID() <> $GC_I_KOURNANS_EXPLORABLE Then
+            AddOns_Out("[KOURNANS] Movement interrupted by a map transition")
+            Return False
+        EndIf
+        If AddOns_GetIsDead(-2) Then
+            AddOns_Out("[KOURNANS] Movement stopped because the player is dead")
+            Return False
+        EndIf
+
+        Local $l_f_CurrentX = Agent_GetAgentInfo(-2, "X")
+        Local $l_f_CurrentY = Agent_GetAgentInfo(-2, "Y")
+        Local $l_f_CurrentDX = $a_f_X - $l_f_CurrentX
+        Local $l_f_CurrentDY = $a_f_Y - $l_f_CurrentY
+        $l_f_DistanceSq = $l_f_CurrentDX * $l_f_CurrentDX + $l_f_CurrentDY * $l_f_CurrentDY
+
+        If $l_f_DistanceSq <= 625 Then
+            AddOns_Out("[KOURNANS] Waypoint reached")
+            Return True
+        EndIf
+
+        Local $l_f_StepX = $l_f_CurrentX - $l_f_LastX
+        Local $l_f_StepY = $l_f_CurrentY - $l_f_LastY
+        If ($l_f_StepX * $l_f_StepX + $l_f_StepY * $l_f_StepY) >= 2500 Then
+            $l_f_LastX = $l_f_CurrentX
+            $l_f_LastY = $l_f_CurrentY
+            $l_h_ProgressTimer = TimerInit()
+        EndIf
+
+        If TimerDiff($l_h_ProgressTimer) > 10000 Then
+            AddOns_Out("[KOURNANS] Could not make progress toward waypoint (" & Round($a_f_X) & ", " & Round($a_f_Y) & ")")
+            Return False
+        EndIf
+
+        If TimerDiff($l_h_Timer) > 45000 Then
+            AddOns_Out("[KOURNANS] Timed out moving to waypoint (" & Round($a_f_X) & ", " & Round($a_f_Y) & ")")
+            Return False
+        EndIf
+
+        If TimerDiff($l_i_LastCommand) > 1000 Then
+            Map_Move($a_f_X, $a_f_Y, 0)
+            $l_i_LastCommand = TimerInit()
+        EndIf
+        Sleep(250)
+    Until False
 EndFunc
 
 ; Kournans loot policy: accept any rarity of shield only when its armor is req + 8.
@@ -313,7 +384,7 @@ Func Kournans_CastSpirits($a_f_SafeX, $a_f_SafeY)
     Next
     If $l_p_FurthestNPC <> 0 Then Kournans_MoveAlmostInRange($l_p_FurthestNPC, $GC_I_KOURNANS_RANGE_EARSHOT - 50)
 
-    AddOns_MoveTo($a_f_SafeX, $a_f_SafeY)
+    Kournans_MoveToCoordinates($a_f_SafeX, $a_f_SafeY)
     Sleep(4000)
     Skill_UseHeroSkill(1, $GC_I_KOURNANS_MUDDY_TERRAIN)
     Sleep(6000)
