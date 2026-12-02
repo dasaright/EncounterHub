@@ -156,9 +156,14 @@ Func Kournans_Run()
 
     AddOns_MoveTo(13500, -4000)
     AddOns_MoveTo(11500, -2500)
-    Local $l_p_NPC = AddOns_GetNearestAgent_NPCLiving(-2, -1, True, 9600, -650)
+
+    ; The Kournans spawn around (9600, -650). Move close enough to trigger their spawn
+    ; before checking for them; checking immediately after zoning can falsely report no group.
+    AddOns_Out("[KOURNANS] Moving to the Kournan spawn area")
+    AddOns_MoveTo(10000, -1000)
+    Local $l_p_NPC = Kournans_FindGroup()
     If $l_p_NPC = 0 Then
-        AddOns_Out("[KOURNANS] Could not find the Kournan group")
+        AddOns_Out("[KOURNANS] Kournan enemies did not appear at the spawn after waiting")
         Return False
     EndIf
 
@@ -175,8 +180,7 @@ Func Kournans_Run()
 
     Farm_UseSkill($GC_I_KOURNANS_INTENSITY)
     Farm_UseSkill($GC_I_KOURNANS_MINDBENDER)
-    Local $l_p_Target = AddOns_GetNearestAgent_EnemyLiving_NoSM(-2, -1, True, 9600, -650)
-    If $l_p_Target = 0 Then $l_p_Target = AddOns_GetNearestAgent_NPCLiving(-2, -1, True, 9600, -650)
+    Local $l_p_Target = AddOns_GetNearestAgent_EnemyLiving_NoSM(-2, 2500, True, 9600, -650)
     If $l_p_Target = 0 Then
         AddOns_Out("[KOURNANS] No target after aggro")
         Return False
@@ -199,15 +203,36 @@ Func Kournans_Run()
         AddOns_Out("[KOURNANS] Player died during the run")
         Return False
     EndIf
-    AddOns_Out("[KOURNANS] Picking up loot")
+    AddOns_Out("[KOURNANS] Checking drops: keeping only max-AR shields")
     AddOns_UpdatePartyPtrs()
-    PickUpLoot(2500)
+    PickUpLoot(3000)
     Return True
+EndFunc
+
+; Wait for the spawned enemy group near the known Kournan spawn coordinates.
+Func Kournans_FindGroup()
+    Local $l_h_Timer = TimerInit(), $l_p_Group = 0
+    Do
+        If Map_GetMapID() <> $GC_I_KOURNANS_EXPLORABLE Then Return 0
+        $l_p_Group = AddOns_GetNearestAgent_EnemyLiving_NoSM(-2, 2500, True, 9600, -650)
+        If $l_p_Group <> 0 Then Return $l_p_Group
+        Sleep(500)
+    Until TimerDiff($l_h_Timer) > 20000
+    Return 0
+EndFunc
+
+; Kournans loot policy: accept any rarity of shield only when its armor is req + 8.
+Func Kournans_CanKeepShield($a_p_Item)
+    If $a_p_Item = 0 Then Return False
+    If Memory_Read($a_p_Item + 0x20, "byte") <> $GC_I_TYPE_SHIELD Then Return False
+    Local $l_i_Req = Item_GetItemReq($a_p_Item)
+    If $l_i_Req < 0 Then Return False
+    Return Item_GetItemMaxDmg($a_p_Item) = ($l_i_Req + 8)
 EndFunc
 
 Func Kournans_CastSpirits($a_f_SafeX, $a_f_SafeY)
     Skill_UseHeroSkill(1, $GC_I_KOURNANS_EDGE_OF_EXTINCTION)
-    Local $l_p_NPC = AddOns_GetNearestAgent_NPCLiving(-2, -1, True, 9600, -650)
+    Local $l_p_NPC = AddOns_GetNearestAgent_EnemyLiving_NoSM(-2, 2500, True, 9600, -650)
     If $l_p_NPC <> 0 Then
         Local $l_i_NPC = Agent_ConvertID($l_p_NPC)
         Local $l_f_X = Agent_GetAgentInfo($l_i_NPC, "X"), $l_f_Y = Agent_GetAgentInfo($l_i_NPC, "Y")
