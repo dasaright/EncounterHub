@@ -300,7 +300,7 @@ Func Kournans_MoveToCoordinates($a_f_X, $a_f_Y)
     Local $l_f_DX = $a_f_X - $l_f_LastX
     Local $l_f_DY = $a_f_Y - $l_f_LastY
     Local $l_f_DistanceSq = $l_f_DX * $l_f_DX + $l_f_DY * $l_f_DY
-    Local $l_i_LastCommand = 0
+    Local $l_h_CommandTimer = TimerInit()
 
     If $l_f_DistanceSq <= 625 Then Return True
 
@@ -346,9 +346,9 @@ Func Kournans_MoveToCoordinates($a_f_X, $a_f_Y)
             Return False
         EndIf
 
-        If TimerDiff($l_i_LastCommand) > 1000 Then
+        If TimerDiff($l_h_CommandTimer) > 1000 Then
             Map_Move($a_f_X, $a_f_Y, 0)
-            $l_i_LastCommand = TimerInit()
+            $l_h_CommandTimer = TimerInit()
         EndIf
         Sleep(250)
     Until False
