@@ -92,10 +92,26 @@ Func Kournans_Main()
     Ui_SetDifficulty(False)
     If Not Kournans_GoToCommandPost() Then Return SetError(3, 0, False)
     Local $l_b_Result = Kournans_Run()
-    If Map_GetMapID() = $GC_I_KOURNANS_EXPLORABLE Or Map_GetMapID() = $GC_I_KOURNANS_COMMAND_POST Then
+    If Map_GetMapID() = $GC_I_KOURNANS_EXPLORABLE Then
+        Kournans_ResignAndReturn()
+    ElseIf Map_GetMapID() = $GC_I_KOURNANS_COMMAND_POST Then
         HeartbeatTravel($GC_I_KOURNANS_OUTPOST)
     EndIf
     Return $l_b_Result
+EndFunc
+
+; Explorable maps must be left by resigning, not by outpost travel.
+Func Kournans_ResignAndReturn()
+    If Map_GetMapID() <> $GC_I_KOURNANS_EXPLORABLE Then Return True
+    Chat_SendChat("resign", "/")
+    Local $l_h_Timer = TimerInit()
+    Do
+        Sleep(100)
+    Until Party_GetPartyContextInfo("IsDefeated") Or TimerDiff($l_h_Timer) > 5000
+    Other_PingSleep(1000)
+    Map_ReturnToOutpost()
+    If Not Map_WaitMapLoading($GC_I_KOURNANS_OUTPOST) Then Return False
+    Return IsAlive("Kournans resign")
 EndFunc
 
 Func Kournans_GoToCommandPost()
