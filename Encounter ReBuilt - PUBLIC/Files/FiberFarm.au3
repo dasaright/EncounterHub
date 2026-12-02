@@ -50,6 +50,8 @@ Func Farm_Name()
 			Return "Fiber"
 		Case "vaettir"
 			Return "Vaettir"
+		Case "kournans"
+			Return "Kournans"
 	EndSwitch
 	Return "Ministerial"
 EndFunc
@@ -60,6 +62,10 @@ EndFunc
 
 Func Farm_IsVaettir()
 	Return Farm_Name() = "Vaettir"
+EndFunc
+
+Func Farm_IsKournans()
+	Return Farm_Name() = "Kournans"
 EndFunc
 
 ; Farms that keep dual vamp golds / perfect shields and salvage loot (gw-suite rules).
@@ -75,6 +81,8 @@ Func Farm_SetupFunc()
 			Return "Fiber_Setup"
 		Case "Vaettir"
 			Return "Vaettir_Setup"
+		Case "Kournans"
+			Return "Kournans_Setup"
 	EndSwitch
 	Return "SetupEncounter"
 EndFunc
