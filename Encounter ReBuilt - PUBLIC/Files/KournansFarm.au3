@@ -46,7 +46,7 @@ Global $g_b_KournansReady = False
 
 ; Called by Encounter Hub when starting, restarting, or resuming this farm.
 Func Kournans_Setup()
-    If Agent_GetAgentInfo(-2, "Primary") <> 6 Then
+    If Party_GetPartyProfessionInfo(-2, "Primary") <> 6 Then
         AddOns_Out("[KOURNANS] This farm requires an Elementalist primary. Select an Elementalist character for this account.")
         Return SetError(1, 0, False)
     EndIf
@@ -96,7 +96,7 @@ Func Kournans_Main()
     If Not $g_b_KournansReady Or Map_GetMapID() <> $GC_I_KOURNANS_OUTPOST Then
         If Not HeartbeatStep("Kournans_Setup", "Kournans_Setup") Then Return SetError(1, 0, False)
     EndIf
-    If Agent_GetAgentInfo(-2, "Primary") <> 6 Then
+    If Party_GetPartyProfessionInfo(-2, "Primary") <> 6 Then
         AddOns_Out("[KOURNANS] Refusing to start: current character is not Elementalist primary.")
         Return SetError(2, 0, False)
     EndIf
