@@ -167,15 +167,10 @@ Func Kournans_Run()
     If Not Kournans_MoveToCoordinates(13500, -4000) Then Return False
     If Not Kournans_MoveToCoordinates(11500, -2500) Then Return False
 
-    ; Spawn agents are NPCs before aggro. Find the nearest NPC at the original
-    ; spawn coordinates and move to spirit range minus 500, as in Kournans.au3.
-    AddOns_Out("[KOURNANS] Locating the Kournan NPC group")
-    Local $l_p_NPC = Kournans_FindSpawnNPC()
-    If $l_p_NPC = 0 Then
-        AddOns_Out("[KOURNANS] No Kournan NPCs appeared at the spawn after the 25-second wait")
-        Return False
-    EndIf
-    If Not Kournans_MoveAlmostInRange($l_p_NPC, $GC_I_KOURNANS_RANGE_SPIRIT - 500) Then Return False
+    ; The entry route already places the player within range of the spawn.
+    ; Do not require an NPC-agent lookup here: the pre-aggro NPC query can miss
+    ; the group even when the player is correctly positioned.
+    AddOns_Out("[KOURNANS] Spawn approach complete; skipping NPC presence check")
 
     Local $l_f_SafeX = Agent_GetAgentInfo(-2, "X")
     Local $l_f_SafeY = Agent_GetAgentInfo(-2, "Y")
