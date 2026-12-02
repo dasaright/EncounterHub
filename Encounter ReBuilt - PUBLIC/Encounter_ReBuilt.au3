@@ -2151,6 +2151,13 @@ Func CanPickUp($a_p_Item, $a_m_PickUpSet)
     Local $l_i_ModelID = DllStructGetData($s_d_PickUpStruct, "modelID")
     Local $l_i_Rarity = Memory_Read(DllStructGetData($s_d_PickUpStruct, "rarity"), "ushort")
 
+	; Kournans: keep only shields with maximum armor for their requirement, regardless of rarity.
+	; This intentionally overrides the generic gold / pcon / GUI pickup rules for this farm.
+	If Farm_IsKournans() Then
+		If Kournans_CanKeepShield($a_p_Item) Then Return SetExtended($GC_I_STATISTICS_TRACKER_NONE, True)
+		Return False
+	EndIf
+
 	; Vaettir "Event items only": nothing but the set's models (event items and gold coins).
 	If MapExists($a_m_PickUpSet, "eventonly") Then
 		If MapExists($a_m_PickUpSet, $l_i_ModelID) Then Return SetExtended($GC_I_STATISTICS_TRACKER_NONE, True)
