@@ -217,7 +217,10 @@ Func Kournans_FindGroup()
         $l_p_Group = AddOns_GetNearestAgent_EnemyLiving_NoSM(-2, 2500, True, 9600, -650)
         If $l_p_Group <> 0 Then Return $l_p_Group
         Sleep(500)
-    Until TimerDiff($l_h_Timer) > 20000
+    ; Give the spawn at least 25 seconds to activate before treating it as missing.
+    ; This is deliberately longer than the requested 20-second minimum so transient
+    ; map/agent loading delays do not cause an early resign.
+    Until TimerDiff($l_h_Timer) > 25000
     Return 0
 EndFunc
 
