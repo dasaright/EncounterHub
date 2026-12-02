@@ -21,10 +21,7 @@ bot_sources={
  'bot/Encounter ReBuilt/Encounter_ReBuilt.au3':'Encounter ReBuilt - PUBLIC/Encounter_ReBuilt.au3',
  'bot/Encounter ReBuilt/Encounter_ReBuilt.exe':'Encounter ReBuilt - PUBLIC/Encounter_ReBuilt.exe',
 }
-# KournansFarm.au3 is intentionally held out for one bootstrap update. The 2.3.9
-# updater does not allow this new path yet; first deliver qt_app.py with the expanded
-# allowlist, then publish the module in a follow-up manifest after clients restart.
-for name in ('AddOns.au3','GUI.au3','ItemFilter.au3','Launch.au3','Pathing.au3','Security.au3','SupplyManager.au3','_Includes.au3','FiberFarm.au3','VaettirFarm.au3'):
+for name in ('AddOns.au3','GUI.au3','ItemFilter.au3','Launch.au3','Pathing.au3','Security.au3','SupplyManager.au3','_Includes.au3','FiberFarm.au3','VaettirFarm.au3','KournansFarm.au3'):
  bot_sources['bot/Encounter ReBuilt/Files/'+name]='Encounter ReBuilt - PUBLIC/Files/'+name
 for name in ('BannerGeneral.jpg','BannerLootConfig.jpg','BannerTradeConfig.jpg','Encounter.ico'):
  bot_sources['bot/Encounter ReBuilt/Images/'+name]='Encounter ReBuilt - PUBLIC/Images/'+name
