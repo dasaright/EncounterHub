@@ -60,6 +60,12 @@ Func Kournans_Setup()
     Local $l_ai_Heroes[3] = [$GC_I_KOURNANS_RANGER, $GC_I_KOURNANS_RITUALIST, $GC_I_KOURNANS_PARAGON]
     AddOns_AddHeroes($l_ai_Heroes)
     Sleep(700 + $l_i_Ping)
+    For $i = 1 To 3
+        If Party_GetMyPartyHeroInfo($i, "AgentID") = 0 Then
+            AddOns_Out("[KOURNANS] Required Ranger, Ritualist, and Paragon heroes could not all be added.")
+            Return SetError(3, 0, False)
+        EndIf
+    Next
 
     Attribute_LoadSkillTemplate($GC_S_KOURNANS_PLAYER_BUILD)
     Sleep(400 + $l_i_Ping)
