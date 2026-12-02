@@ -221,13 +221,35 @@ Func Kournans_FindGroup()
     Return 0
 EndFunc
 
-; Kournans loot policy: accept any rarity of shield only when its armor is req + 8.
-Func Kournans_CanKeepShield($a_p_Item)
+; Kournans loot policy: rarity-independent max-stat shields and max-damage scythes,
+; spears, and bows. Only requirements 0-8 are eligible.
+Func Kournans_CanKeepItem($a_p_Item)
     If $a_p_Item = 0 Then Return False
-    If Memory_Read($a_p_Item + 0x20, "byte") <> $GC_I_TYPE_SHIELD Then Return False
+
+    Local $l_i_Type = Memory_Read($a_p_Item + 0x20, "byte")
     Local $l_i_Req = Item_GetItemReq($a_p_Item)
-    If $l_i_Req < 0 Then Return False
-    Return Item_GetItemMaxDmg($a_p_Item) = ($l_i_Req + 8)
+    If $l_i_Req < 0 Or $l_i_Req > 8 Then Return False
+
+    Local $l_i_MaxStat = Item_GetItemMaxDmg($a_p_Item)
+    Switch $l_i_Type
+        Case $GC_I_TYPE_SHIELD
+            ; Maximum shield armor is 8 + requirement, capped at 16.
+            Return $l_i_MaxStat = ($l_i_Req + 8)
+
+        Case $GC_I_TYPE_BOW
+            Local $l_ai_MaxBow[9] = [13, 14, 16, 18, 20, 22, 24, 25, 27]
+            Return $l_i_MaxStat = $l_ai_MaxBow[$l_i_Req]
+
+        Case $GC_I_TYPE_SCYTHE
+            Local $l_ai_MaxScythe[9] = [17, 18, 21, 24, 28, 32, 35, 37, 40]
+            Return $l_i_MaxStat = $l_ai_MaxScythe[$l_i_Req]
+
+        Case $GC_I_TYPE_SPEAR
+            Local $l_ai_MaxSpear[9] = [12, 13, 15, 17, 19, 21, 23, 25, 26]
+            Return $l_i_MaxStat = $l_ai_MaxSpear[$l_i_Req]
+    EndSwitch
+
+    Return False
 EndFunc
 
 Func Kournans_CastSpirits($a_f_SafeX, $a_f_SafeY)
