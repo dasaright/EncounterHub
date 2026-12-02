@@ -231,7 +231,7 @@ Func Kournans_FindGroup()
     Local $l_h_Timer = TimerInit(), $l_p_Group = 0
     Do
         If Map_GetMapID() <> $GC_I_KOURNANS_EXPLORABLE Then Return 0
-        $l_p_Group = AddOns_GetNearestAgent_EnemyLiving_NoSM(-2, 2500, True, 9600, -650)
+        $l_p_Group = AddOns_GetNearestAgent_EnemyLiving_NoSM(-2, $GC_I_RANGE_EARSHOT, True, 9600, -650)
         If $l_p_Group <> 0 Then Return $l_p_Group
         Sleep(500)
     Until TimerDiff($l_h_Timer) > 25000
