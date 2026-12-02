@@ -2154,7 +2154,7 @@ Func CanPickUp($a_p_Item, $a_m_PickUpSet)
 	; Kournans: keep only shields with maximum armor for their requirement, regardless of rarity.
 	; This intentionally overrides the generic gold / pcon / GUI pickup rules for this farm.
 	If Farm_IsKournans() Then
-		If Kournans_CanKeepShield($a_p_Item) Then Return SetExtended($GC_I_STATISTICS_TRACKER_NONE, True)
+		If Kournans_CanKeepItem($a_p_Item) Then Return SetExtended($GC_I_STATISTICS_TRACKER_NONE, True)
 		Return False
 	EndIf
 
