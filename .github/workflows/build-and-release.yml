@@ -37,13 +37,19 @@ jobs:
       - name: Run automated tests
         run: python -m unittest discover -s tests -v
 
+      - name: Compile AutoIt bot (Au3Check + Aut2Exe)
+        shell: pwsh
+        run: |
+          choco install autoit --no-progress -y
+          git clone --depth 1 https://github.com/GwAu3-Projects/GwAu3.git "$env:RUNNER_TEMP\GwAu3"
+          powershell -ExecutionPolicy Bypass -File tools/build_bot.ps1 -GwAu3Root "$env:RUNNER_TEMP\GwAu3"
       - name: Regenerate and commit update manifests
         shell: bash
         run: |
           python tools/build_manifest.py
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add update.json bundle.json desktop-bundle.json
+          git add update.json bundle.json desktop-bundle.json 'Encounter ReBuilt - PUBLIC/Encounter_ReBuilt.exe'
           if ! git diff --cached --quiet; then
             git commit -m "chore: refresh generated manifests [skip ci]"
             git push

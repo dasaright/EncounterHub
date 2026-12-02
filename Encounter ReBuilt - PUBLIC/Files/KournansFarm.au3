@@ -1,0 +1,248 @@
+#include-once
+#cs ==============================================================================================================================
+    Kournans farm for Encounter Re:Built.
+    Elementalist primary; Normal Mode; Ranger / Ritualist / Paragon heroes.
+    Ported from the user-supplied Kournans.au3 to the current GWAU3 API.
+#ce ==============================================================================================================================
+
+Global Const $GC_I_KOURNANS_OUTPOST = $GC_I_MAP_ID_SUNSPEAR_SANCTUARY
+Global Const $GC_I_KOURNANS_COMMAND_POST = $GC_I_MAP_ID_COMMAND_POST
+Global Const $GC_I_KOURNANS_EXPLORABLE = $GC_I_MAP_ID_SUNWARD_MARCHES
+Global Const $GC_I_KOURNANS_QUEST = $GC_I_QUEST_ID_FISHINABARREL
+
+Global Const $GC_S_KOURNANS_PLAYER_BUILD = "OgdTkYG/HCHMXctUVwHC3xVI1BA"
+Global Const $GC_S_KOURNANS_RANGER_BUILD = "OgATYnLjZB6C+Zn76OzGAAAA"
+Global Const $GC_S_KOURNANS_RITUALIST_BUILD = "OACjAyhDJPBTy58M5CAAAAAAAA"
+Global Const $GC_S_KOURNANS_PARAGON_BUILD = "OQijEqmMKO84dM92HbiH26YcMA"
+
+Global Const $GC_I_KOURNANS_RANGER = $GC_I_HERO_ID_MARGRID_THE_SLY
+Global Const $GC_I_KOURNANS_RITUALIST = $GC_I_HERO_ID_XANDRA
+Global Const $GC_I_KOURNANS_PARAGON = $GC_I_HERO_ID_GENERAL_MORGAHN
+
+; Player skill slots
+Global Const $GC_I_KOURNANS_INTENSITY = 1
+Global Const $GC_I_KOURNANS_BANNER = 2
+Global Const $GC_I_KOURNANS_MINDBENDER = 3
+Global Const $GC_I_KOURNANS_EARTHQUAKE = 4
+Global Const $GC_I_KOURNANS_DRAGONS_STOMP = 5
+Global Const $GC_I_KOURNANS_DEATHS_CHARGE = 6
+Global Const $GC_I_KOURNANS_AFTERSHOCK = 7
+Global Const $GC_I_KOURNANS_SHOCKWAVE = 8
+
+; Hero skill slots
+Global Const $GC_I_KOURNANS_EDGE_OF_EXTINCTION = 1
+Global Const $GC_I_KOURNANS_MUDDY_TERRAIN = 5
+Global Const $GC_I_KOURNANS_BRAMBLES = 3
+Global Const $GC_I_KOURNANS_RITUAL_LORD = 1
+Global Const $GC_I_KOURNANS_EARTHBIND = 2
+Global Const $GC_I_KOURNANS_VITAL_WEAPON = 3
+
+Global $g_b_KournansReady = False
+
+; Called by Encounter Hub when starting, restarting, or resuming this farm.
+Func Kournans_Setup()
+    If Agent_GetAgentInfo(-2, "Primary") <> 6 Then
+        AddOns_Out("[KOURNANS] This farm requires an Elementalist primary. Select an Elementalist character for this account.")
+        Return SetError(1, 0, False)
+    EndIf
+
+    Local $l_i_Ping = Other_GetPing()
+    Friend_SetOfflineStatus()
+    Sleep(500 + $l_i_Ping)
+    If Map_GetMapID() <> $GC_I_KOURNANS_OUTPOST Then
+        AddOns_Out("[KOURNANS] Travelling to Sunspear Sanctuary")
+        If Not HeartbeatTravel($GC_I_KOURNANS_OUTPOST) Then Return SetError(2, 0, False)
+    EndIf
+
+    AddOns_Out("[KOURNANS] Setting up Elementalist and heroes")
+    Ui_LeaveGroup()
+    Sleep(500 + $l_i_Ping)
+    Local $l_ai_Heroes[3] = [$GC_I_KOURNANS_RANGER, $GC_I_KOURNANS_RITUALIST, $GC_I_KOURNANS_PARAGON]
+    AddOns_AddHeroes($l_ai_Heroes)
+    Sleep(700 + $l_i_Ping)
+    For $i = 1 To 3
+        If Party_GetMyPartyHeroInfo($i, "AgentID") = 0 Then
+            AddOns_Out("[KOURNANS] Required Ranger, Ritualist, and Paragon heroes could not all be added.")
+            Return SetError(3, 0, False)
+        EndIf
+    Next
+
+    Attribute_LoadSkillTemplate($GC_S_KOURNANS_PLAYER_BUILD)
+    Sleep(400 + $l_i_Ping)
+    Attribute_LoadSkillTemplate($GC_S_KOURNANS_RANGER_BUILD, 1)
+    Sleep(300 + $l_i_Ping)
+    Attribute_LoadSkillTemplate($GC_S_KOURNANS_RITUALIST_BUILD, 2)
+    Sleep(300 + $l_i_Ping)
+    Attribute_LoadSkillTemplate($GC_S_KOURNANS_PARAGON_BUILD, 3)
+    Sleep(400 + $l_i_Ping)
+    AddOns_DisableHeroSkillbar(1)
+    AddOns_DisableHeroSkillbar(2)
+
+    ; Unlike Fiber and Vaettir, Kournans must always run Normal Mode.
+    Ui_SetDifficulty(False)
+    Sleep(500 + $l_i_Ping)
+    $g_b_KournansReady = True
+    AddOns_Out("[KOURNANS] Setup complete (Normal Mode)")
+    Return True
+EndFunc
+
+Func Kournans_Main()
+    AddOns_PurgeHook()
+    If Not $g_b_KournansReady Or Map_GetMapID() <> $GC_I_KOURNANS_OUTPOST Then
+        If Not HeartbeatStep("Kournans_Setup", "Kournans_Setup") Then Return SetError(1, 0, False)
+    EndIf
+    If Agent_GetAgentInfo(-2, "Primary") <> 6 Then
+        AddOns_Out("[KOURNANS] Refusing to start: current character is not Elementalist primary.")
+        Return SetError(2, 0, False)
+    EndIf
+    Ui_SetDifficulty(False)
+    If Not Kournans_GoToCommandPost() Then Return SetError(3, 0, False)
+    Local $l_b_Result = Kournans_Run()
+    If Map_GetMapID() = $GC_I_KOURNANS_EXPLORABLE Then
+        Kournans_ResignAndReturn()
+    ElseIf Map_GetMapID() = $GC_I_KOURNANS_COMMAND_POST Then
+        HeartbeatTravel($GC_I_KOURNANS_OUTPOST)
+    EndIf
+    Return $l_b_Result
+EndFunc
+
+; Explorable maps must be left by resigning, not by outpost travel.
+Func Kournans_ResignAndReturn()
+    If Map_GetMapID() <> $GC_I_KOURNANS_EXPLORABLE Then Return True
+    Chat_SendChat("resign", "/")
+    Local $l_h_Timer = TimerInit()
+    Do
+        Sleep(100)
+    Until Party_GetPartyContextInfo("IsDefeated") Or TimerDiff($l_h_Timer) > 5000
+    Other_PingSleep(1000)
+    Map_ReturnToOutpost()
+    If Not Map_WaitMapLoading($GC_I_KOURNANS_OUTPOST) Then Return False
+    Return IsAlive("Kournans resign")
+EndFunc
+
+Func Kournans_GoToCommandPost()
+    If Map_GetMapID() = $GC_I_KOURNANS_COMMAND_POST Then Return True
+    If Map_GetMapID() <> $GC_I_KOURNANS_OUTPOST Then
+        If Not HeartbeatTravel($GC_I_KOURNANS_OUTPOST) Then Return False
+    EndIf
+
+    If Quest_GetQuestInfo($GC_I_KOURNANS_QUEST, "HasQuest") Then
+        If Quest_GetQuestInfo($GC_I_KOURNANS_QUEST, "IsCompleted") Then
+            AddOns_Out("[KOURNANS] Fish in a Barrel is already completed; this farm requires it to remain incomplete.")
+            Return False
+        EndIf
+        AddOns_Out("[KOURNANS] Resetting Fish in a Barrel quest")
+        Quest_AbandonQuest($GC_I_KOURNANS_QUEST)
+        Sleep(500)
+    EndIf
+
+    AddOns_Out("[KOURNANS] Entering Command Post")
+    AddOns_MoveTo(-1500, 2000)
+    AddOns_MoveTo(-600, 3700)
+    Map_Move(0, 5000, 0)
+    If Not Map_WaitMapLoading($GC_I_KOURNANS_COMMAND_POST, -1, 30000) Then Return False
+    Return Map_GetMapID() = $GC_I_KOURNANS_COMMAND_POST
+EndFunc
+
+Func Kournans_Run()
+    If Map_GetMapID() <> $GC_I_KOURNANS_COMMAND_POST Then Return False
+    AddOns_MoveTo(1250, 7300)
+    If Not Kournans_TalkToMargrid() Then Return False
+    AddOns_MoveTo(800, 6500)
+    AddOns_MoveTo(-1000, 6300)
+    AddOns_MoveTo(-3200, 9000)
+    Map_Move(-4000, 10000, 0)
+    If Not Map_WaitMapLoading($GC_I_KOURNANS_EXPLORABLE, -1, 30000) Then Return False
+
+    AddOns_MoveTo(13500, -4000)
+    AddOns_MoveTo(11500, -2500)
+    Local $l_p_NPC = AddOns_GetNearestAgent_NPCLiving(-2, -1, True, 9600, -650)
+    If $l_p_NPC = 0 Then
+        AddOns_Out("[KOURNANS] Could not find the Kournan group")
+        Return False
+    EndIf
+
+    ; Stage the heroes safely, then move close enough to trigger the Kournans.
+    Local $l_f_X = Agent_GetAgentInfo(-2, "X"), $l_f_Y = Agent_GetAgentInfo(-2, "Y")
+    Ui_CommandHero(1, $l_f_X, $l_f_Y)
+    Ui_CommandHero(2, $l_f_X, $l_f_Y)
+    Ui_CommandHero(3, $l_f_X, $l_f_Y)
+    Sleep(1500)
+    Kournans_CastSpirits($l_f_X, $l_f_Y)
+    Ui_CommandHero(1, 16000, -7000)
+    Ui_CommandHero(2, 16000, -7000)
+    Ui_CommandHero(3, 16000, -7000)
+
+    Farm_UseSkill($GC_I_KOURNANS_INTENSITY)
+    Farm_UseSkill($GC_I_KOURNANS_MINDBENDER)
+    Local $l_p_Target = AddOns_GetNearestAgent_EnemyLiving_NoSM(-2, -1, True, 9600, -650)
+    If $l_p_Target = 0 Then $l_p_Target = AddOns_GetNearestAgent_NPCLiving(-2, -1, True, 9600, -650)
+    If $l_p_Target = 0 Then
+        AddOns_Out("[KOURNANS] No target after aggro")
+        Return False
+    EndIf
+
+    Local $l_i_TargetID = Agent_ConvertID($l_p_Target)
+    Agent_ChangeTarget($l_i_TargetID)
+    Farm_UseSkill($GC_I_KOURNANS_BANNER)
+    Farm_UseSkill($GC_I_KOURNANS_EARTHQUAKE, $l_i_TargetID)
+    Farm_UseSkill($GC_I_KOURNANS_DRAGONS_STOMP, $l_i_TargetID)
+    Sleep(1500)
+    Farm_UseSkill($GC_I_KOURNANS_INTENSITY)
+    Sleep(1500)
+    Farm_UseSkill($GC_I_KOURNANS_DEATHS_CHARGE, $l_i_TargetID)
+    Farm_UseSkill($GC_I_KOURNANS_AFTERSHOCK)
+    Farm_UseSkill($GC_I_KOURNANS_SHOCKWAVE)
+    Sleep(2000)
+
+    If AddOns_GetIsDead(-2) Then
+        AddOns_Out("[KOURNANS] Player died during the run")
+        Return False
+    EndIf
+    AddOns_Out("[KOURNANS] Picking up loot")
+    AddOns_UpdatePartyPtrs()
+    PickUpLoot(2500)
+    Return True
+EndFunc
+
+Func Kournans_CastSpirits($a_f_SafeX, $a_f_SafeY)
+    Skill_UseHeroSkill(1, $GC_I_KOURNANS_EDGE_OF_EXTINCTION)
+    Local $l_p_NPC = AddOns_GetNearestAgent_NPCLiving(-2, -1, True, 9600, -650)
+    If $l_p_NPC <> 0 Then
+        Local $l_i_NPC = Agent_ConvertID($l_p_NPC)
+        Local $l_f_X = Agent_GetAgentInfo($l_i_NPC, "X"), $l_f_Y = Agent_GetAgentInfo($l_i_NPC, "Y")
+        Local $l_f_DX = Agent_GetAgentInfo(-2, "X") - $l_f_X
+        Local $l_f_DY = Agent_GetAgentInfo(-2, "Y") - $l_f_Y
+        Local $l_f_Distance = Sqrt($l_f_DX * $l_f_DX + $l_f_DY * $l_f_DY)
+        If $l_f_Distance > 0 Then
+            ; Stop roughly 950 units from the Kournans so spirits reach them without walking into the group.
+            AddOns_MoveTo($l_f_X + ($l_f_DX / $l_f_Distance) * 950, $l_f_Y + ($l_f_DY / $l_f_Distance) * 950)
+        EndIf
+    EndIf
+    AddOns_MoveTo($a_f_SafeX, $a_f_SafeY)
+    Sleep(4000)
+    Skill_UseHeroSkill(1, $GC_I_KOURNANS_MUDDY_TERRAIN)
+    Sleep(6000)
+    Skill_UseHeroSkill(1, $GC_I_KOURNANS_BRAMBLES)
+    Sleep(3000)
+    Skill_UseHeroSkill(2, $GC_I_KOURNANS_RITUAL_LORD)
+    Skill_UseHeroSkill(2, $GC_I_KOURNANS_EARTHBIND)
+    Sleep(1500)
+    Skill_UseHeroSkill(2, $GC_I_KOURNANS_VITAL_WEAPON, Agent_GetMyID())
+    Sleep(1500)
+EndFunc
+
+Func Kournans_TalkToMargrid()
+    Local $l_p_Margrid = AddOns_GetNearestAgent_NPCLiving(-2, -1, True, 1250, 7300)
+    If $l_p_Margrid = 0 Then
+        AddOns_Out("[KOURNANS] Margrid was not found; cannot accept Fish in a Barrel")
+        Return False
+    EndIf
+    Agent_GoNPC($l_p_Margrid)
+    Sleep(800)
+    If Not Quest_GetQuestInfo($GC_I_KOURNANS_QUEST, "HasQuest") Then
+        Quest_AcceptQuest($GC_I_KOURNANS_QUEST)
+        Sleep(500)
+    EndIf
+    Return True
+EndFunc
