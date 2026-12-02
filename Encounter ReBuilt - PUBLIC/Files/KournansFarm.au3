@@ -154,40 +154,57 @@ Func Kournans_Run()
     Map_Move(-4000, 10000, 0)
     If Not Map_WaitMapLoading($GC_I_KOURNANS_EXPLORABLE, -1, 30000) Then Return False
 
+    ; Original route and positioning: no extra fixed waypoint into the spawn.
     AddOns_MoveTo(13500, -4000)
     AddOns_MoveTo(11500, -2500)
 
-    ; The Kournans spawn around (9600, -650). Move close enough to trigger their spawn
-    ; before checking for them; checking immediately after zoning can falsely report no group.
-    AddOns_Out("[KOURNANS] Moving to the Kournan spawn area")
-    AddOns_MoveTo(10000, -1000)
-    Local $l_p_NPC = Kournans_FindGroup()
+    ; Spawn agents are NPCs before aggro. Find the nearest NPC at the original
+    ; spawn coordinates and move to spirit range minus 500, as in Kournans.au3.
+    AddOns_Out("[KOURNANS] Locating the Kournan NPC group")
+    Local $l_p_NPC = Kournans_FindSpawnNPC()
     If $l_p_NPC = 0 Then
-        AddOns_Out("[KOURNANS] Kournan enemies did not appear at the spawn after waiting")
+        AddOns_Out("[KOURNANS] No Kournan NPCs appeared at the spawn after the 25-second wait")
+        Return False
+    EndIf
+    If Not Kournans_MoveAlmostInRange($l_p_NPC, $GC_I_RANGE_SPIRIT - 500) Then Return False
+
+    Local $l_f_SafeX = Agent_GetAgentInfo(-2, "X")
+    Local $l_f_SafeY = Agent_GetAgentInfo(-2, "Y")
+    Ui_CommandHero(1, $l_f_SafeX, $l_f_SafeY)
+    Ui_CommandHero(2, $l_f_SafeX, $l_f_SafeY)
+    Ui_CommandHero(3, $l_f_SafeX, $l_f_SafeY)
+    Sleep(2000)
+    Kournans_CastSpirits($l_f_SafeX, $l_f_SafeY)
+
+    ; The original furthest-NPC approach triggers aggro. Give the enemies a full
+    ; 25 seconds to become hostile before treating the spawn as missing.
+    Local $l_p_Group = Kournans_FindGroup()
+    If $l_p_Group = 0 Then
+        AddOns_Out("[KOURNANS] Kournan enemies did not appear after the original aggro approach")
         Return False
     EndIf
 
-    ; Stage the heroes safely, then move close enough to trigger the Kournans.
-    Local $l_f_X = Agent_GetAgentInfo(-2, "X"), $l_f_Y = Agent_GetAgentInfo(-2, "Y")
-    Ui_CommandHero(1, $l_f_X, $l_f_Y)
-    Ui_CommandHero(2, $l_f_X, $l_f_Y)
-    Ui_CommandHero(3, $l_f_X, $l_f_Y)
-    Sleep(1500)
-    Kournans_CastSpirits($l_f_X, $l_f_Y)
     Ui_CommandHero(1, 16000, -7000)
     Ui_CommandHero(2, 16000, -7000)
     Ui_CommandHero(3, 16000, -7000)
-
     Farm_UseSkill($GC_I_KOURNANS_INTENSITY)
     Farm_UseSkill($GC_I_KOURNANS_MINDBENDER)
-    Local $l_p_Target = AddOns_GetNearestAgent_EnemyLiving_NoSM(-2, 2500, True, 9600, -650)
-    If $l_p_Target = 0 Then
-        AddOns_Out("[KOURNANS] No target after aggro")
+
+    Local $l_af_Middle = Kournans_FindMiddleOfFoes()
+    If Not IsArray($l_af_Middle) Then
+        AddOns_Out("[KOURNANS] Could not determine the center of the spawned foes")
         Return False
     EndIf
+    Local $l_p_Target = AddOns_GetNearestAgent_EnemyLiving_NoSM(-2, $GC_I_RANGE_SPELLCAST, True, $l_af_Middle[0], $l_af_Middle[1])
+    If $l_p_Target = 0 Then
+        AddOns_Out("[KOURNANS] No foe found near the center of the spawn")
+        Return False
+    EndIf
+    If Not Kournans_MoveAlmostInRange($l_p_Target, $GC_I_RANGE_SPELLCAST) Then Return False
 
     Local $l_i_TargetID = Agent_ConvertID($l_p_Target)
     Agent_ChangeTarget($l_i_TargetID)
+    Sleep(50)
     Farm_UseSkill($GC_I_KOURNANS_BANNER)
     Farm_UseSkill($GC_I_KOURNANS_EARTHQUAKE, $l_i_TargetID)
     Farm_UseSkill($GC_I_KOURNANS_DRAGONS_STOMP, $l_i_TargetID)
@@ -217,11 +234,48 @@ Func Kournans_FindGroup()
         $l_p_Group = AddOns_GetNearestAgent_EnemyLiving_NoSM(-2, 2500, True, 9600, -650)
         If $l_p_Group <> 0 Then Return $l_p_Group
         Sleep(500)
-    ; Give the spawn at least 25 seconds to activate before treating it as missing.
-    ; This is deliberately longer than the requested 20-second minimum so transient
-    ; map/agent loading delays do not cause an early resign.
     Until TimerDiff($l_h_Timer) > 25000
     Return 0
+EndFunc
+
+Func Kournans_FindSpawnNPC()
+    Local $l_h_Timer = TimerInit(), $l_p_NPC = 0
+    Do
+        If Map_GetMapID() <> $GC_I_KOURNANS_EXPLORABLE Then Return 0
+        $l_p_NPC = AddOns_GetNearestAgent_NPCLiving(-2, $GC_I_RANGE_EARSHOT, True, 9600, -650)
+        If $l_p_NPC <> 0 Then Return $l_p_NPC
+        Sleep(500)
+    Until TimerDiff($l_h_Timer) > 25000
+    Return 0
+EndFunc
+
+Func Kournans_FindMiddleOfFoes()
+    Local $l_ap_Foes = AddOns_GetAgentArray_EnemyLiving_NoSM(-2, $GC_I_RANGE_EARSHOT, True, 9600, -650)
+    If Not IsArray($l_ap_Foes) Or $l_ap_Foes[0] = 0 Then Return SetError(1, 0, 0)
+    Local $l_f_TotalX = 0, $l_f_TotalY = 0
+    For $i = 1 To $l_ap_Foes[0]
+        Local $l_i_AgentID = Agent_ConvertID($l_ap_Foes[$i])
+        $l_f_TotalX += Agent_GetAgentInfo($l_i_AgentID, "X")
+        $l_f_TotalY += Agent_GetAgentInfo($l_i_AgentID, "Y")
+    Next
+    Local $l_af_Middle[2] = [$l_f_TotalX / $l_ap_Foes[0], $l_f_TotalY / $l_ap_Foes[0]]
+    Return $l_af_Middle
+EndFunc
+
+Func Kournans_MoveAlmostInRange($a_p_Agent, $a_f_Range = $GC_I_RANGE_SPELLCAST)
+    If $a_p_Agent = 0 Then Return False
+    Local $l_i_AgentID = Agent_ConvertID($a_p_Agent)
+    Local $l_f_TargetX = Agent_GetAgentInfo($l_i_AgentID, "X")
+    Local $l_f_TargetY = Agent_GetAgentInfo($l_i_AgentID, "Y")
+    Local $l_f_PlayerX = Agent_GetAgentInfo(-2, "X")
+    Local $l_f_PlayerY = Agent_GetAgentInfo(-2, "Y")
+    Local $l_f_DX = $l_f_PlayerX - $l_f_TargetX
+    Local $l_f_DY = $l_f_PlayerY - $l_f_TargetY
+    Local $l_f_Distance = Sqrt($l_f_DX * $l_f_DX + $l_f_DY * $l_f_DY)
+    If $l_f_Distance <= $a_f_Range Or $l_f_Distance = 0 Then Return True
+    Local $l_f_MoveX = $l_f_TargetX + ($l_f_DX / $l_f_Distance) * $a_f_Range
+    Local $l_f_MoveY = $l_f_TargetY + ($l_f_DY / $l_f_Distance) * $a_f_Range
+    Return AddOns_MoveTo($l_f_MoveX, $l_f_MoveY)
 EndFunc
 
 ; Kournans loot policy: accept any rarity of shield only when its armor is req + 8.
@@ -235,18 +289,25 @@ EndFunc
 
 Func Kournans_CastSpirits($a_f_SafeX, $a_f_SafeY)
     Skill_UseHeroSkill(1, $GC_I_KOURNANS_EDGE_OF_EXTINCTION)
-    Local $l_p_NPC = AddOns_GetNearestAgent_EnemyLiving_NoSM(-2, 2500, True, 9600, -650)
-    If $l_p_NPC <> 0 Then
-        Local $l_i_NPC = Agent_ConvertID($l_p_NPC)
-        Local $l_f_X = Agent_GetAgentInfo($l_i_NPC, "X"), $l_f_Y = Agent_GetAgentInfo($l_i_NPC, "Y")
-        Local $l_f_DX = Agent_GetAgentInfo(-2, "X") - $l_f_X
-        Local $l_f_DY = Agent_GetAgentInfo(-2, "Y") - $l_f_Y
-        Local $l_f_Distance = Sqrt($l_f_DX * $l_f_DX + $l_f_DY * $l_f_DY)
-        If $l_f_Distance > 0 Then
-            ; Stop roughly 950 units from the Kournans so spirits reach them without walking into the group.
-            AddOns_MoveTo($l_f_X + ($l_f_DX / $l_f_Distance) * 950, $l_f_Y + ($l_f_DY / $l_f_Distance) * 950)
+
+    ; Match the original: choose the furthest NPC around the spawn, approach
+    ; to earshot minus 50, then retreat to the saved spirit-safe coordinates.
+    Local $l_ap_NPCs = AddOns_GetAgentArray_NPCLiving(-2, $GC_I_RANGE_EARSHOT, True, 9600, -650)
+    Local $l_p_FurthestNPC = 0, $l_f_FurthestDistance = -1
+    For $i = 1 To $l_ap_NPCs[0]
+        Local $l_i_NPCID = Agent_ConvertID($l_ap_NPCs[$i])
+        Local $l_f_NPCX = Agent_GetAgentInfo($l_i_NPCID, "X")
+        Local $l_f_NPCY = Agent_GetAgentInfo($l_i_NPCID, "Y")
+        Local $l_f_DX = $l_f_NPCX - 9600
+        Local $l_f_DY = $l_f_NPCY + 650
+        Local $l_f_Distance = $l_f_DX * $l_f_DX + $l_f_DY * $l_f_DY
+        If $l_f_Distance > $l_f_FurthestDistance Then
+            $l_f_FurthestDistance = $l_f_Distance
+            $l_p_FurthestNPC = $l_ap_NPCs[$i]
         EndIf
-    EndIf
+    Next
+    If $l_p_FurthestNPC <> 0 Then Kournans_MoveAlmostInRange($l_p_FurthestNPC, $GC_I_RANGE_EARSHOT - 50)
+
     AddOns_MoveTo($a_f_SafeX, $a_f_SafeY)
     Sleep(4000)
     Skill_UseHeroSkill(1, $GC_I_KOURNANS_MUDDY_TERRAIN)
