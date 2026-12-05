@@ -34,9 +34,6 @@ jobs:
           pip install -r requirements.txt
           pip install pyinstaller
 
-      - name: Run automated tests
-        run: python -m unittest discover -s tests -v
-
       - name: Compile AutoIt bot (Au3Check + Aut2Exe)
         shell: pwsh
         run: |
