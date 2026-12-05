@@ -66,7 +66,7 @@ Global $g_i_CtrlID_Label_GICount, $g_i_CtrlID_Label_GICPR
 Global $g_i_CtrlID_Label_StoredGICount, $g_i_CtrlID_Label_StoredGICPR
 Global $g_i_CtrlID_Label_LPCount, $g_i_CtrlID_Label_LPCPR
 Global $g_i_CtrlID_Label_BDCount, $g_i_CtrlID_Label_BDCPR
-Global $g_i_CtrlID_Label_TotalPie, $g_i_CtrlID_Label_PiePerHour
+Global $g_i_CtrlID_Label_ResScrolls, $g_i_CtrlID_Label_Cons
 Global $g_i_CtrlID_Label_Credits
 ; Characters tab
 Global $g_i_CtrlID_AccountList, $g_h_CtrlHnd_AccountList
@@ -508,14 +508,14 @@ Func GUI_BuildTab_Statistics()
     $g_i_CtrlID_Label_BDCount = GUICtrlCreateLabel($g_i_Count_BlackDye, 173, 388, 152)
     $g_i_CtrlID_Label_BDCPR = GUICtrlCreateLabel(GUI_PerRunAvg($g_i_Count_BlackDye, $g_i_Count_Runs), 325, 388, 152)
     ; Hidden telemetry read by Encounter Hub; each value immediately follows its caption control.
-    GUICtrlCreateLabel("Total Pie", 0, 0, 70, 18)
-    $g_i_CtrlID_Label_TotalPie = GUICtrlCreateLabel("0", 0, 0, 70, 18)
-    GUICtrlSetState($g_i_CtrlID_Label_TotalPie - 1, $GUI_HIDE)
-    GUICtrlSetState($g_i_CtrlID_Label_TotalPie, $GUI_HIDE)
-    GUICtrlCreateLabel("Pie/hr", 0, 0, 70, 18)
-    $g_i_CtrlID_Label_PiePerHour = GUICtrlCreateLabel("0.0", 0, 0, 70, 18)
-    GUICtrlSetState($g_i_CtrlID_Label_PiePerHour - 1, $GUI_HIDE)
-    GUICtrlSetState($g_i_CtrlID_Label_PiePerHour, $GUI_HIDE)
+    GUICtrlCreateLabel("Res Scrolls", 0, 0, 70, 18)
+    $g_i_CtrlID_Label_ResScrolls = GUICtrlCreateLabel("0", 0, 0, 70, 18)
+    GUICtrlSetState($g_i_CtrlID_Label_ResScrolls - 1, $GUI_HIDE)
+    GUICtrlSetState($g_i_CtrlID_Label_ResScrolls, $GUI_HIDE)
+    GUICtrlCreateLabel("Cons", 0, 0, 70, 18)
+    $g_i_CtrlID_Label_Cons = GUICtrlCreateLabel("0", 0, 0, 70, 18)
+    GUICtrlSetState($g_i_CtrlID_Label_Cons - 1, $GUI_HIDE)
+    GUICtrlSetState($g_i_CtrlID_Label_Cons, $GUI_HIDE)
     GUICtrlCreateGroup("", -99, -99, 1, 1) ; Close group
 
     ; Credits
@@ -938,32 +938,25 @@ Func GUI_UpdateStatistics()
 
     GUICtrlSetData($g_i_CtrlID_Label_BDCount, $g_i_Count_BlackDye)
     GUICtrlSetData($g_i_CtrlID_Label_BDCPR, GUI_PerRunAvg($g_i_Count_BlackDye, $l_i_Runs))
-    PieStats_Update()
+    SupplyStats_Update()
 EndFunc   ;==>GUI_UpdateStatistics
 
-Func PieStats_Start()
-    Local $l_s_Character = GUI_StripCharacterEnum(GUICtrlRead($g_i_CtrlID_Combo_CharInput))
-    $g_i_PieBankCount = AddOns_GetStorageItemCountbyModelID($GC_I_MODELID_PUMPKIN_PIE)
-    $g_i_PieInventoryStart = AddOns_GetInventoryItemCountbyModelID($GC_I_MODELID_PUMPKIN_PIE)
-    $g_h_PieSessionTimer = TimerInit()
-    IniWrite(@ScriptDir & "\Config\pie_stats.ini", $l_s_Character, "Banked", $g_i_PieBankCount)
-    IniWrite(@ScriptDir & "\Config\pie_stats.ini", $l_s_Character, "InventoryStart", $g_i_PieInventoryStart)
-    PieStats_Update()
-EndFunc
-
-Func PieStats_Update()
-    If $g_h_PieSessionTimer = 0 Then Return
-    Local $l_i_Inventory = AddOns_GetInventoryItemCountbyModelID($GC_I_MODELID_PUMPKIN_PIE)
-    ; Count net inventory gained since this session began, never a negative amount.
-    Local $l_i_PiesEarned = $l_i_Inventory - $g_i_PieInventoryStart
-    If $l_i_PiesEarned < 0 Then $l_i_PiesEarned = 0
-    Local $l_f_Hours = TimerDiff($g_h_PieSessionTimer) / 3600000
-    Local $l_f_PiesPerHour = 0
-    If $l_f_Hours > 0 Then $l_f_PiesPerHour = Round($l_i_PiesEarned / $l_f_Hours, 1)
-    GUICtrlSetData($g_i_CtrlID_Label_TotalPie, $g_i_PieBankCount + $l_i_Inventory)
-    GUICtrlSetData($g_i_CtrlID_Label_PiePerHour, $l_f_PiesPerHour)
-    Local $l_s_Character = GUI_StripCharacterEnum(GUICtrlRead($g_i_CtrlID_Combo_CharInput))
-    IniWrite(@ScriptDir & "\Config\pie_stats.ini", $l_s_Character, "Inventory", $l_i_Inventory)
+Func SupplyStats_Update()
+    ; Rate-limit the four full inventory/storage scans; Main calls this in every bot state.
+    Static $l_h_LastSupplyStats = 0
+    If $l_h_LastSupplyStats <> 0 And TimerDiff($l_h_LastSupplyStats) < 2000 Then Return
+    $l_h_LastSupplyStats = TimerInit()
+    ; Totals include carried inventory and all regular storage panes.
+    Local $l_i_ResScrolls = AddOns_GetTotalItemCountbyModelID(26501) ; Scrolls of Resurrection
+    Local $l_i_Essence = AddOns_GetTotalItemCountbyModelID($GC_I_MODELID_ESSENCE_OF_CELERITY)
+    Local $l_i_Grail = AddOns_GetTotalItemCountbyModelID($GC_I_MODELID_GRAIL_OF_MIGHT)
+    Local $l_i_Armor = AddOns_GetTotalItemCountbyModelID($GC_I_MODELID_ARMOR_OF_SALVATION)
+    ; One complete conset requires one of each consumable.
+    Local $l_i_Cons = $l_i_Essence
+    If $l_i_Grail < $l_i_Cons Then $l_i_Cons = $l_i_Grail
+    If $l_i_Armor < $l_i_Cons Then $l_i_Cons = $l_i_Armor
+    GUICtrlSetData($g_i_CtrlID_Label_ResScrolls, $l_i_ResScrolls)
+    GUICtrlSetData($g_i_CtrlID_Label_Cons, $l_i_Cons)
 EndFunc
 
 ; #FUNCTION# ====================================================================================================================
@@ -1472,7 +1465,7 @@ Func GUI_Main_OnStart()
 
     If $l_b_Started Then
         $g_b_BotInitialized = True
-        PieStats_Start()
+        SupplyStats_Update()
         $g_b_PauseRequested = False
         $g_b_ResumeRequested = False
         $g_b_AutoTradeReady = False

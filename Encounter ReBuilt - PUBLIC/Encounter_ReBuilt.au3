@@ -2727,6 +2727,12 @@ Func CreateTradeSet()
 
     Local $l_m_TradeSet[]
 
+    ; Always trade supply items when present, independent of optional trade checkboxes.
+    $l_m_TradeSet[$GC_I_SUPPLY_RES_SCROLL] = $GC_I_EXTRAID_ANY
+    $l_m_TradeSet[$GC_I_MODELID_ARMOR_OF_SALVATION] = $GC_I_EXTRAID_ANY
+    $l_m_TradeSet[$GC_I_MODELID_GRAIL_OF_MIGHT] = $GC_I_EXTRAID_ANY
+    $l_m_TradeSet[$GC_I_MODELID_ESSENCE_OF_CELERITY] = $GC_I_EXTRAID_ANY
+
     If $l_b_GuardChecked Then
         $l_m_TradeSet[$GC_I_MODELID_IMPERIAL_GUARD_REINFORCEMENT_ORDER] = $GC_I_EXTRAID_ANY
     EndIf
@@ -3749,6 +3755,9 @@ Func Main()
             RestartGW()
             ContinueLoop
         EndIf
+
+        ; Keep hub inventory columns current while running, paused, or trading.
+        SupplyStats_Update()
 
         ; A manual Buy Cons request has absolute priority over auto-trade leave and other routines.
         If Supply_CheckManualRequest() Then
