@@ -13,7 +13,7 @@ import time
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
-VERSION = "2.4.3"
+VERSION = '2.4.4'
 
 
 def command_action(command, buttons):
@@ -254,7 +254,7 @@ def storage_counter_control(native,children):
     return None
 
 
-def pie_counter_control(native,children,caption):
+def stat_counter_control(native,children,caption):
     """Find a hidden bot telemetry label's adjacent value control."""
     for anchor in children:
         if native.kind(anchor)=='Static' and native.text(anchor).strip().casefold()==caption.casefold():
@@ -672,19 +672,19 @@ class Hub:
             value=self.native.text(control).strip().replace(',','')
             if value.isdigit():self.report(name,'storage',str(int(value)))
 
-    def sync_pie(self,name,s):
-        if time.monotonic()<s.get('next_pie',0):return
-        s['next_pie']=time.monotonic()+2
+    def sync_supply_counts(self,name,s):
+        if time.monotonic()<s.get('next_supply_counts',0):return
+        s['next_supply_counts']=time.monotonic()+2
         window=s.get('window')
         if not window or not self.native.u.IsWindow(window):return
         children=self.native.children(window)
         if not isinstance(children,(list,tuple)):return
-        for key,caption in (('total_pie','Total Pie'),('pie_hr','Pie/hr')):
+        for key,caption in (('res_scrolls','Res Scrolls'),('cons','Cons')):
             control=s.get(key+'_control')
-            if not control or not self.native.u.IsWindow(control):control=pie_counter_control(self.native,children,caption);s[key+'_control']=control
+            if not control or not self.native.u.IsWindow(control):control=stat_counter_control(self.native,children,caption);s[key+'_control']=control
             if control:
                 value=self.native.text(control).strip().replace(',','')
-                if re.fullmatch(r'-?\d+(?:\.\d+)?',value):self.report(name,key,value)
+                if re.fullmatch(r'\d+',value):self.report(name,key,str(int(value)))
 
     def step(self,name,s):
         # Rows may be accounts; the bot window and its character list use the session's character.
@@ -716,7 +716,7 @@ class Hub:
             if s['pending']:self.report(name,'command','Bot exited; command cancelled');s['pending']=None
             return
         self.sync_storage(name,s)
-        self.sync_pie(name,s)
+        self.sync_supply_counts(name,s)
         # A running bot with no command needs only a cheap process liveness check.
         if s['phase']=='done':self.sync_options(name,s)
         if s['phase']=='done' and not s['pending']:return
