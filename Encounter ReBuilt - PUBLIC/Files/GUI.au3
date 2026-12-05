@@ -942,8 +942,12 @@ Func GUI_UpdateStatistics()
 EndFunc   ;==>GUI_UpdateStatistics
 
 Func SupplyStats_Update()
+    ; Rate-limit the four full inventory/storage scans; Main calls this in every bot state.
+    Static $l_h_LastSupplyStats = 0
+    If $l_h_LastSupplyStats <> 0 And TimerDiff($l_h_LastSupplyStats) < 2000 Then Return
+    $l_h_LastSupplyStats = TimerInit()
     ; Totals include carried inventory and all regular storage panes.
-    Local $l_i_ResScrolls = AddOns_GetTotalItemCountbyModelID($GC_I_SUPPLY_RES_SCROLL)
+    Local $l_i_ResScrolls = AddOns_GetTotalItemCountbyModelID(26501) ; Scrolls of Resurrection
     Local $l_i_Essence = AddOns_GetTotalItemCountbyModelID($GC_I_MODELID_ESSENCE_OF_CELERITY)
     Local $l_i_Grail = AddOns_GetTotalItemCountbyModelID($GC_I_MODELID_GRAIL_OF_MIGHT)
     Local $l_i_Armor = AddOns_GetTotalItemCountbyModelID($GC_I_MODELID_ARMOR_OF_SALVATION)
