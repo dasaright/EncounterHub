@@ -3756,6 +3756,9 @@ Func Main()
             ContinueLoop
         EndIf
 
+        ; Keep hub inventory columns current while running, paused, or trading.
+        SupplyStats_Update()
+
         ; A manual Buy Cons request has absolute priority over auto-trade leave and other routines.
         If Supply_CheckManualRequest() Then
             $g_b_ForcePauseRequested=False
