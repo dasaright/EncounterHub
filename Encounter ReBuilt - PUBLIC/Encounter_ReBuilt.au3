@@ -373,6 +373,7 @@ Func DepositItems($a_i_IncludeBag1 = True, $a_i_IncludeBag2 = True, $a_i_Include
                 Local $l_ai_StorageSlot = AddOns_GetEmptyStorageSlot()
                 If $l_ai_StorageSlot[0] = 0 Then ContinueLoop
 
+                Local $l_s_StoreMsg = StoreNotify_Describe($l_p_Item)
                 Item_MoveItem_($l_p_Item, $l_ai_StorageSlot[0], $l_ai_StorageSlot[1])
 
                 Local $l_h_Timeout = TimerInit()
@@ -380,6 +381,7 @@ Func DepositItems($a_i_IncludeBag1 = True, $a_i_IncludeBag2 = True, $a_i_Include
                 	Sleep(10 + $l_i_Ping)
 					If Item_GetItemBySlot($l_ai_StorageSlot[0], $l_ai_StorageSlot[1]) <> 0 Then
 						AddOns_Out("[INFO] Stashed a rare weapon")
+						StoreNotify_Queue($l_s_StoreMsg)
 						$l_i_StashedWeapons += 1
 						ExitLoop
 					EndIf
@@ -390,12 +392,16 @@ Func DepositItems($a_i_IncludeBag1 = True, $a_i_IncludeBag2 = True, $a_i_Include
                     Local $l_ai_StorageSlot = AddOns_GetEmptyStorageSlot()
                     If $l_ai_StorageSlot[0] = 0 Then ContinueLoop
 
+                    Local $l_s_StackMsg = StoreNotify_Describe($l_p_Item)
                     Item_MoveItem_($l_p_Item, $l_ai_StorageSlot[0], $l_ai_StorageSlot[1])
 
                     Local $l_h_Timeout = TimerInit()
                     Do
                         Sleep(10 + $l_i_Ping)
-						If Item_GetItemBySlot($l_ai_StorageSlot[0], $l_ai_StorageSlot[1]) <> 0 Then ExitLoop
+						If Item_GetItemBySlot($l_ai_StorageSlot[0], $l_ai_StorageSlot[1]) <> 0 Then
+							StoreNotify_Queue($l_s_StackMsg)
+							ExitLoop
+						EndIf
                     Until TimerDiff($l_h_Timeout) > (1500 + $l_i_Ping)
                 EndIf
         EndSwitch
@@ -404,6 +410,7 @@ Func DepositItems($a_i_IncludeBag1 = True, $a_i_IncludeBag2 = True, $a_i_Include
     Next
 
 	$g_i_Count_StoredGoldItem += $l_i_StashedWeapons
+	If StoreNotify_Enabled() Then StoreNotify_Flush()
 
     Return $l_i_StashedWeapons
 EndFunc   ;==>DepositItems

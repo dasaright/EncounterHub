@@ -1532,6 +1532,7 @@ Func AddOns_DepositItemsToStorage($a_i_ModelID, $a_i_ExtraID = -1, $a_i_StackFil
                 Local $l_ai_TargetSlot = AddOns_GetEmptyStorageSlot()
                 If $l_ai_TargetSlot[0] = 0 Then Return SetError(2, 0, False)
 
+                Local $l_s_StoreMsg = StoreNotify_Describe($l_p_Item, $l_i_SourceQty)
                 Item_MoveItem_($l_p_Item, $l_ai_TargetSlot[0], $l_ai_TargetSlot[1])
 
                 Local $l_b_DoneStackable = False
@@ -1545,6 +1546,7 @@ Func AddOns_DepositItemsToStorage($a_i_ModelID, $a_i_ExtraID = -1, $a_i_StackFil
                     EndIf
                 Until TimerDiff($l_h_TimeoutStackable) > (1500 + $l_i_Ping)
                 If Not $l_b_DoneStackable Then Return SetError(3, 0, False)
+                StoreNotify_Queue($l_s_StoreMsg)
 
                 ContinueLoop
             EndIf
@@ -1563,6 +1565,7 @@ Func AddOns_DepositItemsToStorage($a_i_ModelID, $a_i_ExtraID = -1, $a_i_StackFil
                     If $l_i_MoveQty <= 0 Then ExitLoop
                     Local $l_b_MoveFullQty = ($l_i_MoveQty = $l_i_SourceQty)
 
+                    Local $l_s_SplitMsg = StoreNotify_Describe($l_p_Item, $l_i_MoveQty)
                     Item_MoveItem_($l_p_Item, $l_av2_Targets[$l_i_TargetIdx][0], $l_av2_Targets[$l_i_TargetIdx][1], $l_i_MoveQty)
 
                     Local $l_b_DoneSplit = False
@@ -1586,6 +1589,7 @@ Func AddOns_DepositItemsToStorage($a_i_ModelID, $a_i_ExtraID = -1, $a_i_StackFil
                         EndIf
                     Until TimerDiff($l_h_TimeoutSplit) > (1500 + $l_i_Ping)
                     If Not $l_b_DoneSplit Then Return SetError(3, 0, False)
+                    StoreNotify_Queue($l_s_SplitMsg)
 
                     $l_av2_Targets[$l_i_TargetIdx][2] += $l_i_MoveQty
                     If $l_av2_Targets[$l_i_TargetIdx][2] >= $LC_I_STACK_LIMIT Then
@@ -1599,6 +1603,7 @@ Func AddOns_DepositItemsToStorage($a_i_ModelID, $a_i_ExtraID = -1, $a_i_StackFil
                 Local $l_ai_TargetSlot = AddOns_GetEmptyStorageSlot()
                 If $l_ai_TargetSlot[0] = 0 Then Return SetError(2, 0, False)
 
+                Local $l_s_RemainderMsg = StoreNotify_Describe($l_p_Item, $l_i_SourceQty)
                 Item_MoveItem_($l_p_Item, $l_ai_TargetSlot[0], $l_ai_TargetSlot[1])
 
                 Local $l_b_DoneRemainder = False
@@ -1612,6 +1617,7 @@ Func AddOns_DepositItemsToStorage($a_i_ModelID, $a_i_ExtraID = -1, $a_i_StackFil
                     EndIf
                 Until TimerDiff($l_h_TimeoutRemainder) > (1500 + $l_i_Ping)
                 If Not $l_b_DoneRemainder Then Return SetError(3, 0, False)
+                StoreNotify_Queue($l_s_RemainderMsg)
 
                 If $a_i_StackFilter <> 1 And $l_i_TargetIdx >= $l_i_TargetCount Then
                     ReDim $l_av2_Targets[$l_i_TargetCount + 1][3]
@@ -1625,6 +1631,7 @@ Func AddOns_DepositItemsToStorage($a_i_ModelID, $a_i_ExtraID = -1, $a_i_StackFil
         Next
     Next
 
+    If StoreNotify_Enabled() Then StoreNotify_Flush()
     Return True
 EndFunc   ;==>AddOns_DepositItemsToStorage
 
@@ -4538,3 +4545,401 @@ Func AddOns_GWRunning()
 	Return True
 EndFunc
 #EndRegion GWProcess
+#Region StoreNotify
+; #STORE NOTIFY# ================================================================================================================
+; Reports every item the Ministerial farm moves into Xunlai storage to a Discord channel through a webhook.
+;   * The webhook URL is read from Config\discord.ini:  [Discord] StoredItemsWebhook=https://discord.com/api/webhooks/...
+;   * Each stored item is appended to Log\discord_<character>.queue (one JSON-escaped message per line), then the queue is
+;     flushed after every deposit batch. Messages that fail to send (no URL yet, network error, rate limit) stay queued
+;     and go out on a later flush, so every item is eventually posted.
+;   * Log\stored_items_<character>.log keeps a plain-text history including the raw mod struct.
+; ===============================================================================================================================
+Global Const $GC_S_STORENOTIFY_INI = @ScriptDir & "\Config\discord.ini"
+Global Const $GC_I_STORENOTIFY_MAX_MESSAGE = 1900
+Global $g_i_StoreNotify_ComError = 0
+Global $g_o_StoreNotify_ComHandler = ObjEvent("AutoIt.Error", "StoreNotify_ComError")
+
+; COM error handler: without one a failed WinHttp call (no network, timeout) would end the script.
+Func StoreNotify_ComError($a_o_Error)
+	$g_i_StoreNotify_ComError = $a_o_Error.number
+	If $g_i_StoreNotify_ComError = 0 Then $g_i_StoreNotify_ComError = -1
+EndFunc   ;==>StoreNotify_ComError
+
+; Notifications are on for the Ministerial farm only.
+Func StoreNotify_Enabled()
+	Return Farm_Name() = "Ministerial"
+EndFunc   ;==>StoreNotify_Enabled
+
+Func StoreNotify_FileKey()
+	Return StringRegExpReplace(Supply_CharacterName(), "[^A-Za-z0-9 _-]", "_")
+EndFunc   ;==>StoreNotify_FileKey
+
+Func StoreNotify_QueuePath()
+	Return @ScriptDir & "\Log\discord_" & StoreNotify_FileKey() & ".queue"
+EndFunc   ;==>StoreNotify_QueuePath
+
+Func StoreNotify_AttributeName($a_i_Attribute)
+	Local Static $s_as_Names[45] = ["Fast Casting", "Illusion Magic", "Domination Magic", "Inspiration Magic", "Blood Magic", _
+		"Death Magic", "Soul Reaping", "Curses", "Air Magic", "Earth Magic", "Fire Magic", "Water Magic", "Energy Storage", _
+		"Healing Prayers", "Smiting Prayers", "Protection Prayers", "Divine Favor", "Strength", "Axe Mastery", "Hammer Mastery", _
+		"Swordsmanship", "Tactics", "Beast Mastery", "Expertise", "Wilderness Survival", "Marksmanship", "", "", "", _
+		"Dagger Mastery", "Deadly Arts", "Shadow Arts", "Communing", "Restoration Magic", "Channeling Magic", "Critical Strikes", _
+		"Spawning Power", "Spear Mastery", "Command", "Motivation", "Leadership", "Scythe Mastery", "Wind Prayers", _
+		"Earth Prayers", "Mysticism"]
+	If $a_i_Attribute >= 0 And $a_i_Attribute < UBound($s_as_Names) And $s_as_Names[$a_i_Attribute] <> "" Then Return $s_as_Names[$a_i_Attribute]
+	Return "attribute " & $a_i_Attribute
+EndFunc   ;==>StoreNotify_AttributeName
+
+Func StoreNotify_SpeciesName($a_i_Species)
+	Local Static $s_as_Names[11] = ["Undead", "Charr", "Trolls", "Plants", "Skeletons", "Giants", "Dwarves", "Tengu", "Demons", "Dragons", "Ogres"]
+	If $a_i_Species >= 0 And $a_i_Species < UBound($s_as_Names) Then Return $s_as_Names[$a_i_Species]
+	Return "species " & $a_i_Species
+EndFunc   ;==>StoreNotify_SpeciesName
+
+Func StoreNotify_DamageTypeName($a_i_Type)
+	Switch $a_i_Type
+		Case 0
+			Return "Blunt"
+		Case 1
+			Return "Piercing"
+		Case 2
+			Return "Slashing"
+		Case 3
+			Return "Cold"
+		Case 4
+			Return "Lightning"
+		Case 5
+			Return "Fire"
+		Case 6
+			Return "Chaos"
+		Case 7
+			Return "Dark"
+		Case 8
+			Return "Holy"
+		Case 11
+			Return "Earth"
+	EndSwitch
+	Return "damage type " & $a_i_Type
+EndFunc   ;==>StoreNotify_DamageTypeName
+
+Func StoreNotify_ConditionName($a_i_SkillID)
+	Switch $a_i_SkillID
+		Case 478
+			Return "Bleeding"
+		Case 479
+			Return "Blindness"
+		Case 480
+			Return "Burning"
+		Case 481
+			Return "Crippled"
+		Case 482
+			Return "Deep Wound"
+		Case 483
+			Return "Disease"
+		Case 484
+			Return "Poison"
+		Case 485
+			Return "Dazed"
+		Case 486
+			Return "Weakness"
+	EndSwitch
+	Return "condition " & $a_i_SkillID
+EndFunc   ;==>StoreNotify_ConditionName
+
+Func StoreNotify_RarityName($a_i_Rarity)
+	Switch $a_i_Rarity
+		Case $GC_I_RARITY_WHITE
+			Return "White"
+		Case $GC_I_RARITY_BLUE
+			Return "Blue"
+		Case $GC_I_RARITY_PURPLE
+			Return "Purple"
+		Case $GC_I_RARITY_GOLD
+			Return "Gold"
+		Case $GC_I_RARITY_GREEN
+			Return "Green"
+	EndSwitch
+	Return ""
+EndFunc   ;==>StoreNotify_RarityName
+
+Func StoreNotify_TypeName($a_i_Type)
+	Switch $a_i_Type
+		Case $GC_I_TYPE_AXE
+			Return "Axe"
+		Case $GC_I_TYPE_BOW
+			Return "Bow"
+		Case $GC_I_TYPE_OFFHAND
+			Return "Focus Item"
+		Case $GC_I_TYPE_HAMMER
+			Return "Hammer"
+		Case $GC_I_TYPE_WAND
+			Return "Wand"
+		Case $GC_I_TYPE_SHIELD
+			Return "Shield"
+		Case $GC_I_TYPE_STAFF
+			Return "Staff"
+		Case $GC_I_TYPE_SWORD
+			Return "Sword"
+		Case $GC_I_TYPE_DAGGERS
+			Return "Daggers"
+		Case $GC_I_TYPE_SCYTHE
+			Return "Scythe"
+		Case $GC_I_TYPE_SPEAR
+			Return "Spear"
+	EndSwitch
+	Return ""
+EndFunc   ;==>StoreNotify_TypeName
+
+; Decodes the item's mod struct into readable lines. Each 4-byte entry reads as "AABBIIII" in the hex string:
+; AA and BB are the two arguments, IIII the mod identifier (same layout Item_GetItemReq / ItemFilter use).
+; $a_s_Stat receives the base stat line ("Armor 16 (Requires 9 Tactics)"); unrecognised entries go to $a_s_Unknown.
+Func StoreNotify_DescribeMods($a_s_ModStruct, ByRef $a_s_Stat, ByRef $a_s_Unknown)
+	Local $l_s_Lines = "", $l_s_Base = "", $l_s_Req = ""
+	Local $l_m_Seen[]
+	Local $l_s_Struct = StringUpper($a_s_ModStruct)
+	For $i = 0 To Int(StringLen($l_s_Struct) / 8) - 1
+		Local $l_s_Chunk = StringMid($l_s_Struct, $i * 8 + 1, 8)
+		Local $l_i_A = Dec(StringMid($l_s_Chunk, 1, 2))
+		Local $l_i_B = Dec(StringMid($l_s_Chunk, 3, 2))
+		Local $l_s_Text = ""
+		Switch StringMid($l_s_Chunk, 5, 4)
+			Case "9827"
+				$l_s_Req = "Requires " & $l_i_A & " " & StoreNotify_AttributeName($l_i_B)
+			Case "A8A7"
+				$l_s_Base = "Damage " & $l_i_A & "-" & $l_i_B
+			Case "B8A7"
+				$l_s_Base = "Armor " & $l_i_B
+			Case "C867"
+				$l_s_Base = "Energy +" & $l_i_B
+			Case "4823"
+				$l_s_Text = "Health +" & $l_i_B
+			Case "6823"
+				$l_s_Text = "Health +" & $l_i_B & " (while Enchanted)"
+			Case "7823"
+				$l_s_Text = "Health +" & $l_i_B & " (while Hexed)"
+			Case "8823"
+				$l_s_Text = "Health +" & $l_i_B & " (while in a Stance)"
+			Case "4821"
+				$l_s_Text = "Armor +" & $l_i_A & " (vs. " & StoreNotify_SpeciesName($l_i_B) & ")"
+			Case "1821"
+				$l_s_Text = "Armor +" & $l_i_A & " (vs. " & StoreNotify_DamageTypeName($l_i_B) & " damage)"
+			Case "7824"
+				$l_s_Text = "Reduces " & StoreNotify_ConditionName($l_i_B * 256 + $l_i_A) & " duration on you by 20%"
+			Case "9820"
+				$l_s_Text = "Received physical damage -" & $l_i_A & " (while Hexed)"
+			Case "A820"
+				$l_s_Text = "Received physical damage -" & $l_i_A & " (while in a Stance)"
+			Case "8820"
+				$l_s_Text = "Received physical damage -" & $l_i_A & " (while Enchanted)"
+			Case "7820"
+				$l_s_Text = "Received physical damage -" & $l_i_A & " (Chance: " & $l_i_B & "%)"
+			Case "1824"
+				$l_s_Text = StoreNotify_AttributeName($l_i_B) & " +1 (" & $l_i_A & "% chance while using skills)"
+			Case "1820"
+				$l_s_Text = "Armor -" & $l_i_A & " (while attacking)"
+			Case "B820"
+				$l_s_Text = "Energy -" & $l_i_A
+			Case "E820"
+				$l_s_Text = "Health regeneration -" & $l_i_A
+			Case "C820"
+				$l_s_Text = "Energy regeneration -" & $l_i_A
+			Case "3822"
+				$l_s_Text = "Damage +" & $l_i_A & "%"
+			Case "7822"
+				$l_s_Text = "Damage +" & $l_i_A & "% (while Health is above " & $l_i_B & "%)"
+			Case "6822"
+				$l_s_Text = "Damage +" & $l_i_A & "% (while Enchanted)"
+			Case "A822"
+				$l_s_Text = "Damage +" & $l_i_A & "% (while in a Stance)"
+			Case "0822"
+				$l_s_Text = "Halves casting time of spells (Chance: " & $l_i_B & "%)"
+			Case "1822"
+				$l_s_Text = "Halves casting time of " & StoreNotify_AttributeName($l_i_A) & " spells (Chance: " & $l_i_B & "%)"
+			Case "A823"
+				$l_s_Text = "Halves skill recharge of spells (Chance: " & $l_i_B & "%)"
+			Case "9823"
+				$l_s_Text = "Halves skill recharge of " & StoreNotify_AttributeName($l_i_A) & " spells (Chance: " & $l_i_B & "%)"
+			Case "0823"
+				$l_s_Text = "Energy +" & $l_i_A & " (while Health is above " & $l_i_B & "%)"
+			Case "F822"
+				$l_s_Text = "Energy +" & $l_i_A & " (while Enchanted)"
+			Case "D822"
+				$l_s_Text = "Energy +" & $l_i_A
+			Case Else
+				$a_s_Unknown &= ($a_s_Unknown = "" ? "" : " ") & $l_s_Chunk
+		EndSwitch
+		If $l_s_Text <> "" And Not MapExists($l_m_Seen, $l_s_Text) Then
+			$l_m_Seen[$l_s_Text] = True
+			$l_s_Lines &= $l_s_Text & @LF
+		EndIf
+	Next
+	$a_s_Stat = $l_s_Base
+	If $l_s_Req <> "" Then $a_s_Stat &= ($a_s_Stat = "" ? "" : " ") & "(" & $l_s_Req & ")"
+	Return $l_s_Lines
+EndFunc   ;==>StoreNotify_DescribeMods
+
+Func StoreNotify_CleanName($a_s_Name)
+	Return StringStripWS(StringRegExpReplace($a_s_Name, "<[^>]*>", ""), 7)
+EndFunc   ;==>StoreNotify_CleanName
+
+; Builds the Discord message for an item that is about to be stored. Call it BEFORE moving the item: a stack that merges
+; into an existing storage stack stops existing afterwards. Returns "" when notifications are off.
+Func StoreNotify_Describe($a_p_Item, $a_i_Quantity = -1)
+	If $a_p_Item = 0 Or Not StoreNotify_Enabled() Then Return ""
+
+	Local $l_i_Type = Item_GetItemInfoByPtr($a_p_Item, "ItemType")
+	Local $l_i_ModelID = Item_GetItemInfoByPtr($a_p_Item, "ModelID")
+	If $a_i_Quantity < 0 Then $a_i_Quantity = Item_GetItemInfoByPtr($a_p_Item, "Quantity")
+	Local $l_s_Full = StoreNotify_CleanName(Item_GetItemInfoByPtr($a_p_Item, "CompleteName"))
+	Local $l_s_Skin = StoreNotify_CleanName(Item_GetItemInfoByPtr($a_p_Item, "Name"))
+	If $l_s_Full = "" Then $l_s_Full = $l_s_Skin
+	If $l_s_Full = "" Then $l_s_Full = "Item model " & $l_i_ModelID
+	; Stack names already carry their count ("250 Bones"); strip it so the quantity is not shown twice.
+	If $a_i_Quantity > 1 Then $l_s_Full = StringRegExpReplace($l_s_Full, "^\d+\s+", "")
+
+	Local $l_s_Rarity = StoreNotify_RarityName(Item_GetItemInfoByPtr($a_p_Item, "Rarity"))
+	Local $l_s_TypeName = StoreNotify_TypeName($l_i_Type)
+	Local $l_s_Kind = StringStripWS($l_s_Rarity & " " & $l_s_TypeName, 3)
+
+	Local $l_s_Msg = "**" & ($a_i_Quantity > 1 ? $a_i_Quantity & "x " : "") & $l_s_Full & "**"
+	If $l_s_Kind <> "" And $l_s_TypeName <> "" Then $l_s_Msg &= " - " & $l_s_Kind
+	$l_s_Msg &= @LF & "Stored by " & Supply_CharacterName() & " at " & @YEAR & "-" & @MON & "-" & @MDAY & " " & @HOUR & ":" & @MIN
+
+	Local $l_s_ModStruct = ""
+	If $l_s_TypeName <> "" Then
+		$l_s_ModStruct = StringTrimLeft(String(Item_GetModStruct(Ptr($a_p_Item))), 2)
+		Local $l_s_Stat = "", $l_s_Unknown = ""
+		Local $l_s_Mods = StoreNotify_DescribeMods($l_s_ModStruct, $l_s_Stat, $l_s_Unknown)
+		If $l_s_Skin <> "" And $l_s_Skin <> $l_s_Full Then $l_s_Msg &= @LF & "Skin: " & $l_s_Skin
+		If $l_s_Stat <> "" Then $l_s_Msg &= @LF & $l_s_Stat
+		If $l_s_Mods <> "" Then $l_s_Msg &= @LF & StringTrimRight($l_s_Mods, 1)
+		If $l_s_Unknown <> "" Then $l_s_Msg &= @LF & "-# other mod codes: " & $l_s_Unknown
+	EndIf
+
+	If StringLen($l_s_Msg) > 1500 Then $l_s_Msg = StringLeft($l_s_Msg, 1497) & "..."
+
+	StoreNotify_History($l_s_Msg, $l_i_ModelID, $l_s_ModStruct)
+	Return $l_s_Msg
+EndFunc   ;==>StoreNotify_Describe
+
+; Plain-text history next to the bot logs (written when the item is described, i.e. just before it is moved).
+Func StoreNotify_History($a_s_Msg, $a_i_ModelID, $a_s_ModStruct)
+	Local $l_h_File = FileOpen(@ScriptDir & "\Log\stored_items_" & StoreNotify_FileKey() & ".log", $FO_APPEND + $FO_CREATEPATH + $FO_UTF8_NOBOM)
+	If $l_h_File = -1 Then Return
+	FileWrite($l_h_File, StringReplace($a_s_Msg, @LF, @CRLF) & @CRLF & "model " & $a_i_ModelID & " modstruct " & $a_s_ModStruct & @CRLF & @CRLF)
+	FileClose($l_h_File)
+EndFunc   ;==>StoreNotify_History
+
+; Queues a message built by StoreNotify_Describe once the item really landed in storage.
+Func StoreNotify_Queue($a_s_Msg)
+	If $a_s_Msg = "" Then Return
+	Local $l_h_File = FileOpen(StoreNotify_QueuePath(), $FO_APPEND + $FO_CREATEPATH + $FO_UTF8_NOBOM)
+	If $l_h_File = -1 Then Return
+	FileWrite($l_h_File, StoreNotify_JsonEscape($a_s_Msg) & @CRLF)
+	FileClose($l_h_File)
+EndFunc   ;==>StoreNotify_Queue
+
+; JSON string escaping; everything outside printable ASCII becomes \uXXXX so the request body is pure ASCII.
+Func StoreNotify_JsonEscape($a_s_Text)
+	Local $l_s_Out = ""
+	For $i = 1 To StringLen($a_s_Text)
+		Local $l_s_Char = StringMid($a_s_Text, $i, 1)
+		Local $l_i_Code = AscW($l_s_Char)
+		Switch $l_i_Code
+			Case 34
+				$l_s_Out &= '\"'
+			Case 92
+				$l_s_Out &= '\\'
+			Case 10
+				$l_s_Out &= '\n'
+			Case 9
+				$l_s_Out &= '\t'
+			Case 0 To 31
+				; drop other control characters (including CR)
+			Case 32 To 126
+				$l_s_Out &= $l_s_Char
+			Case Else
+				$l_s_Out &= '\u' & Hex($l_i_Code, 4)
+		EndSwitch
+	Next
+	Return $l_s_Out
+EndFunc   ;==>StoreNotify_JsonEscape
+
+; Returns the HTTP status code, or 0 when the request could not be made.
+Func StoreNotify_Post($a_s_Url, $a_s_Body)
+	$g_i_StoreNotify_ComError = 0
+	Local $l_o_Http = ObjCreate("WinHttp.WinHttpRequest.5.1")
+	If Not IsObj($l_o_Http) Then Return 0
+	$l_o_Http.SetTimeouts(5000, 5000, 10000, 10000)
+	$l_o_Http.Open("POST", $a_s_Url, False)
+	$l_o_Http.SetRequestHeader("Content-Type", "application/json")
+	$l_o_Http.Send($a_s_Body)
+	If $g_i_StoreNotify_ComError <> 0 Then Return 0
+	Local $l_i_Status = $l_o_Http.Status
+	If $g_i_StoreNotify_ComError <> 0 Then Return 0
+	Return Int($l_i_Status)
+EndFunc   ;==>StoreNotify_Post
+
+; Sends queued messages, packing several items into one Discord message (max ~1900 characters). Stops at the first
+; failure and keeps the rest queued for the next flush. Returns the number of items sent.
+Func StoreNotify_Flush()
+	Local $l_s_Path = StoreNotify_QueuePath()
+	If Not FileExists($l_s_Path) Then Return 0
+	Local $l_s_Url = StringStripWS(IniRead($GC_S_STORENOTIFY_INI, "Discord", "StoredItemsWebhook", ""), 3)
+	If Not StringRegExp($l_s_Url, "^https://(\w+\.)?discord(app)?\.com/api/webhooks/") Then Return 0
+
+	Local $l_as_Lines = FileReadToArray($l_s_Path)
+	If @error Then
+		FileDelete($l_s_Path)
+		Return 0
+	EndIf
+
+	Local $l_i_Total = UBound($l_as_Lines), $l_i_Next = 0, $l_i_Sent = 0
+	While $l_i_Next < $l_i_Total
+		Local $l_s_Content = "", $l_i_End = $l_i_Next, $l_i_Count = 0
+		While $l_i_End < $l_i_Total
+			Local $l_s_Entry = StringStripWS($l_as_Lines[$l_i_End], 3)
+			If $l_s_Entry = "" Then
+				$l_i_End += 1
+				ContinueLoop
+			EndIf
+			Local $l_s_Joined = ($l_s_Content = "" ? $l_s_Entry : $l_s_Content & "\n\n" & $l_s_Entry)
+			If $l_s_Content <> "" And StringLen($l_s_Joined) > $GC_I_STORENOTIFY_MAX_MESSAGE Then ExitLoop
+			$l_s_Content = $l_s_Joined
+			$l_i_Count += 1
+			$l_i_End += 1
+		WEnd
+		If $l_s_Content = "" Then
+			$l_i_Next = $l_i_End
+			ExitLoop
+		EndIf
+
+		Local $l_s_Body = '{"username":"Encounter Hub","content":"' & $l_s_Content & '","allowed_mentions":{"parse":[]}}'
+		Local $l_i_Status = StoreNotify_Post($l_s_Url, $l_s_Body)
+		If $l_i_Status < 200 Or $l_i_Status >= 300 Then
+			AddOns_Out("[WARN] Discord stored-item post failed (status " & $l_i_Status & "), " & ($l_i_Total - $l_i_Next) & " line(s) stay queued")
+			ExitLoop
+		EndIf
+		$l_i_Sent += $l_i_Count
+		$l_i_Next = $l_i_End
+		If $l_i_Next < $l_i_Total Then Sleep(500)
+	WEnd
+
+	If $l_i_Next >= $l_i_Total Then
+		FileDelete($l_s_Path)
+	ElseIf $l_i_Next > 0 Then
+		Local $l_s_Rest = ""
+		For $i = $l_i_Next To $l_i_Total - 1
+			If StringStripWS($l_as_Lines[$i], 3) <> "" Then $l_s_Rest &= $l_as_Lines[$i] & @CRLF
+		Next
+		Local $l_h_File = FileOpen($l_s_Path, $FO_OVERWRITE + $FO_UTF8_NOBOM)
+		If $l_h_File <> -1 Then
+			FileWrite($l_h_File, $l_s_Rest)
+			FileClose($l_h_File)
+		EndIf
+	EndIf
+
+	If $l_i_Sent > 0 Then AddOns_Out("[INFO] Posted " & $l_i_Sent & " stored item(s) to Discord")
+	Return $l_i_Sent
+EndFunc   ;==>StoreNotify_Flush
+#EndRegion StoreNotify
