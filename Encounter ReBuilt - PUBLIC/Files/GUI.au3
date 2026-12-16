@@ -369,9 +369,9 @@ Func GUI_BuildTab_LootConfig()
 
     ; Exchanges
     GUICtrlCreateGroup("Exchange – Ministerial Commendations", 10,  59, 279, 98) ; En Dash for cleaner alignment with group bounding box
-    $g_i_CtrlID_CBX_ExchangeGuard = GUI_CreateRadio("Imperial Guard Reinforcement Orders", 21, 82, -1, -1, True)
+    $g_i_CtrlID_CBX_ExchangeGuard = GUI_CreateRadio("Imperial Guard Reinforcement Orders", 21, 82, -1, -1, False)
     $g_i_CtrlID_CBX_ExchangeSeal = GUI_CreateRadio("Seals of the Dragon Empire", 21, 105, -1, -1, False)
-    $g_i_CtrlID_CBX_ExchangeLockbox = GUI_CreateRadio("Imperial Guard Lockboxes", 21, 128, -1, -1, False)
+    $g_i_CtrlID_CBX_ExchangeLockbox = GUI_CreateRadio("Imperial Guard Lockboxes", 21, 128, -1, -1, True)
     GUICtrlCreateGroup("", -99, -99, 1, 1) ; Close group
 
     GUICtrlCreateGroup("Exchange – Gold", 10,  160, 279, 98) ; En Dash for cleaner alignment with group bounding box
@@ -2014,8 +2014,8 @@ Func GUI_LoadBotSettingsFromINI($a_s_IniPath)
     GUICtrlSetState($g_i_CtrlID_CBX_UseBag3, IniRead($a_s_IniPath, "Bags", "Bag3", "1") = 1 ? $GUI_CHECKED : $GUI_UNCHECKED)
     GUICtrlSetState($g_i_CtrlID_CBX_UseBag4, IniRead($a_s_IniPath, "Bags", "Bag4", "1") = 1 ? $GUI_CHECKED : $GUI_UNCHECKED)
 
-    Local $l_i_ExchangeMC = IniRead($a_s_IniPath, "ExcMC", "ItemMC", "1")
-    If $l_i_ExchangeMC < 1 Or $l_i_ExchangeMC > 3 Then $l_i_ExchangeMC = 1
+    Local $l_i_ExchangeMC = IniRead($a_s_IniPath, "ExcMC", "ItemMC", "3") ; default: Lockboxes
+    If $l_i_ExchangeMC < 1 Or $l_i_ExchangeMC > 3 Then $l_i_ExchangeMC = 3
 
     Switch $l_i_ExchangeMC
         Case 1 ; Guards
