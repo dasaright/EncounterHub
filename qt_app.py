@@ -2402,7 +2402,7 @@ class RemoteServer:
     Built on plain sockets: the frozen hub build does not bundle http.server, socketserver or hmac. Idle cost is one
     blocked accept (2 s timeout so close() is quick). Each request is handed to the hub's GUI thread through
     self.calls and answered from there, so hub state is only ever touched on its own thread."""
-    ROUTES={('GET','/status'),('GET','/job'),('POST','/trade'),('POST','/resume'),('POST','/stop')}
+    ROUTES={('GET','/status'),('GET','/job'),('POST','/trade'),('POST','/resume'),('POST','/stop'),('POST','/start')}
 
     def __init__(self,host,port,token):
         import socket
@@ -2890,6 +2890,26 @@ class Desktop(QMainWindow):
         self.remote_job={'goal':goal,'names':{n:now for n in names},'done':set(),'deadline':now+(1500 if goal=='trade' else 240)}
         return 200,{'accepted':[self.tree.set(n,'character') or self.account_label(n) for n in names]}
 
+    def remote_targets(self,payload):
+        """Row names named by a remote payload ({"all": true} or {"characters": [...]}), or an error reply."""
+        by_character={(self.tree.set(n,'character') or self.account_label(n)):n for n in self.rows}
+        if payload.get('all'):return [n for n in sorted(self.rows,key=lambda n:self.rows[n])],None
+        wanted=payload.get('characters') or []
+        if not isinstance(wanted,list) or not wanted:return None,(400,{'error':'Name the accounts, or all.'})
+        unknown=[c for c in wanted if c not in by_character]
+        if unknown:return None,(404,{'error':'Unknown account: '+', '.join(map(str,unknown))})
+        return [by_character[c] for c in wanted],None
+
+    def remote_launch(self,payload):
+        """Launch bots like Launch Selected; accounts that are running or still stopping are skipped."""
+        names,error=self.remote_targets(payload)
+        if error:return error
+        label=lambda n:self.tree.set(n,'character') or self.account_label(n)
+        busy=[n for n in names if n in self.sessions and (self.sessions[n]['stopping'] or self.sessions[n]['process'].poll() is None)]
+        starting=[n for n in names if n not in busy]
+        if starting:self.launch(starting)
+        return 200,{'starting':[label(n) for n in starting],'already_running':[label(n) for n in busy]}
+
     def remote_stop(self,payload):
         """Stop bots like the Stop button (bot first, then its owned clients) without the confirmation dialog.
 
@@ -2938,6 +2958,7 @@ class Desktop(QMainWindow):
                     if route==('GET','/status'):reply=(200,self.remote_status())
                     elif route==('GET','/job'):reply=(200,self.remote_job_report())
                     elif route==('POST','/stop'):reply=self.remote_stop(payload)
+                    elif route==('POST','/start'):reply=self.remote_launch(payload)
                     else:reply=self.remote_start('trade' if route[1]=='/trade' else 'running')
                 except Exception as exc:reply=(500,{'error':str(exc)})
                 result.put(reply)

@@ -359,6 +359,20 @@ class QtDesktop(unittest.TestCase):
         code,reply=call({'all':True})
         self.assertEqual((code,reply['stopping']),(200,[]))  # already stopping, so no longer counted as running
 
+    def test_remote_start_launches_only_idle_accounts(self):
+        w=self.window;name='Character One';character=w.tree.set(name,'character')
+        launched=[];w.launch=lambda names=None:launched.append(list(names))
+        self.assertEqual(w.remote_launch({})[0],400)
+        self.assertEqual(w.remote_launch({'characters':['Nobody']})[0],404)
+        code,reply=w.remote_launch({'characters':[character]})
+        self.assertEqual((code,reply),(200,{'starting':[character],'already_running':[]}))
+        self.assertEqual(launched,[[name]])
+        class Process:
+            def poll(self):return None
+        w.sessions[name]={'process':Process(),'phase':'done','stopping':False}
+        code,reply=w.remote_launch({'all':True})
+        self.assertEqual(reply,{'starting':[],'already_running':[character]});self.assertEqual(len(launched),1)
+
     def test_event_items_only_needs_a_pcon(self):
         from PySide6.QtCore import Qt
         from qt_app import FarmOptionsDialog
