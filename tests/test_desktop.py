@@ -101,8 +101,8 @@ class QtDesktop(unittest.TestCase):
         self.window.command.assert_called_once_with('Trade Mode',['Character One'])
         self.window.row_widgets['Character One']['launch'].click();self.window.launch.assert_called_once_with(['Character One'])
         self.assertFalse(self.window.row_widgets['Character One']['buycons'].isEnabled())
-        self.assertEqual(self.window.row_widgets['Character One']['automatic'].currentText(),'Full Conset')
-        self.assertEqual(self.window.row_widgets['Character One']['manual'].currentText(),'Full Conset')
+        self.assertEqual(self.window.row_widgets['Character One']['automatic'].currentText(),'Res Scrolls')
+        self.assertEqual(self.window.row_widgets['Character One']['manual'].currentText(),'Res Scrolls')
         self.assertEqual(self.window.checked,set())
     def test_columns_resize_without_overlay_misalignment(self):
         w=self.window;before=w.table.columnWidth(1)

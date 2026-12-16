@@ -85,7 +85,7 @@ class SupplyPricingTests(unittest.TestCase):
     def test_config_normalization_preserves_new_defaults(self):
         config = normalize_config({"bank_gold_threshold": "800000", "manual_profile": "invalid"})
         self.assertEqual(config["bank_gold_threshold"], 800000)
-        self.assertEqual(config["manual_profile"], "Full Conset")
+        self.assertEqual(config["manual_profile"], "Res Scrolls")
         self.assertEqual(config["ectos_per_armbrace"], 35.0)
 
 

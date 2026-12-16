@@ -2592,8 +2592,8 @@ class Desktop(QMainWindow):
             profiles=self.account_supply_profiles.get(key,{})
             for character in names:
                 ini['Character:'+character]={
-                    'AutomaticProfile':profiles.get('automatic_profile') if profiles.get('automatic_profile') in PROFILES else 'Full Conset',
-                    'ManualProfile':profiles.get('manual_profile') if profiles.get('manual_profile') in PROFILES else 'Full Conset'}
+                    'AutomaticProfile':profiles.get('automatic_profile') if profiles.get('automatic_profile') in PROFILES else 'Res Scrolls',
+                    'ManualProfile':profiles.get('manual_profile') if profiles.get('manual_profile') in PROFILES else 'Res Scrolls'}
         folder=self.supply_config_folder()
         temp=folder/'supply.ini.tmp'
         with temp.open('w',encoding='utf-8') as handle:ini.write(handle)
@@ -2956,7 +2956,7 @@ class Desktop(QMainWindow):
         profiles=self.account_supply_profiles.get(name,{})
         for key,setting in (('automatic','automatic_profile'),('manual','manual_profile')):
             combo=QComboBox();combo.addItems(PROFILES)
-            combo.setCurrentText(profiles.get(setting,'Full Conset') if profiles.get(setting,'Full Conset') in PROFILES else 'Full Conset')
+            combo.setCurrentText(profiles.get(setting,'Res Scrolls') if profiles.get(setting,'Res Scrolls') in PROFILES else 'Res Scrolls')
             combo.currentTextChanged.connect(lambda value,n=name,k=setting:self.save_account_profile(n,k,value))
             self.table.setCellWidget(row,COLUMNS.index(key),combo);widgets[key]=combo
         self.row_widgets[name]=widgets
