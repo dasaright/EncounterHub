@@ -4837,6 +4837,11 @@ Func StoreNotify_Describe($a_p_Item, $a_i_Quantity = -1)
 
 	Local $l_i_Type = Item_GetItemInfoByPtr($a_p_Item, "ItemType")
 	Local $l_i_ModelID = Item_GetItemInfoByPtr($a_p_Item, "ModelID")
+	; Basic materials are only parked in storage to free bag space: no post, no history.
+	Switch $l_i_ModelID
+		Case $GC_I_MODELID_BONES, $GC_I_MODELID_DUST, $GC_I_MODELID_FEATHERS, $GC_I_MODELID_PLANT_FIBRES, $GC_I_MODELID_IRON
+			Return ""
+	EndSwitch
 	If $a_i_Quantity < 0 Then $a_i_Quantity = Item_GetItemInfoByPtr($a_p_Item, "Quantity")
 	Local $l_s_Full = StoreNotify_CleanName(Item_GetItemInfoByPtr($a_p_Item, "CompleteName"))
 	Local $l_s_Skin = StoreNotify_CleanName(Item_GetItemInfoByPtr($a_p_Item, "Name"))
