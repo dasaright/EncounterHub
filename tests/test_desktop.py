@@ -255,6 +255,70 @@ class QtDesktop(unittest.TestCase):
         supply=configparser.ConfigParser();supply.read(w.exe.parent/'Config'/'supply.ini')
         self.assertEqual(supply['Trade']['GuildGuest'],'')
 
+    def test_remote_settings_and_log_state(self):
+        from qt_app import read_remote_settings,bot_log_state
+        config=Path(self.temp.name)/'Config'
+        self.assertIsNone(read_remote_settings(config))
+        (config/'remote.ini').write_text('[Remote]\nToken=short\n')
+        self.assertIsNone(read_remote_settings(config))
+        (config/'remote.ini').write_text('[Remote]\nToken='+'x'*32+'\nPort=9000\n')
+        self.assertEqual(read_remote_settings(config),{'token':'x'*32,'host':'0.0.0.0','port':9000})
+        log=Path(self.temp.name)/'bot.log'
+        log.write_text('[10:55] [INFO] Starting run #6\n[10:56] [INFO] Will pause after this run\n')
+        self.assertEqual(bot_log_state(log)[:2],('pausing',6))
+        log.write_text(log.read_text()+'[10:58] [INFO] Bot is now paused\n')
+        self.assertEqual(bot_log_state(log)[0],'paused')
+        log.write_text(log.read_text()+'[11:01] [INFO] Entering Trade Mode\n[11:01] [INFO] Invited Taco to the guild as a guest\n')
+        state,run,last=bot_log_state(log)
+        self.assertEqual((state,run),('trade',6));self.assertIn('Invited Taco',last)
+        log.write_text(log.read_text()+'[11:02] [INFO] Leaving Trade Mode\n[11:02] [INFO] Bot will now resume\n[11:03] [INFO] Starting run #7\n')
+        self.assertEqual(bot_log_state(log)[:2],('running',7))
+        self.assertEqual(bot_log_state(Path(self.temp.name)/'missing.log')[0],'unknown')
+
+    def test_remote_api_status_trade_and_resume(self):
+        import threading,time,urllib.request,urllib.error
+        from qt_app import RemoteServer
+        w=self.window;token='t'*32
+        w.remote=RemoteServer('127.0.0.1',0,token);self.addCleanup(w.remote.close)
+        port=w.remote.server.server_address[1]
+        class Process:
+            def poll(self):return None
+        name='Character One';w.settings['gh_guest_name']='Taco'
+        w.sessions[name]={'process':Process(),'phase':'done','stopping':False}
+        logs=Path(self.temp.name)/'Log';logs.mkdir()
+        log=logs/(w.tree.set(name,'character')+'.log');log.write_text('[10:55] [INFO] Starting run #6\n')
+        sent=[];w.command=lambda command,names=None:sent.append((command,list(names or [])))
+        def call(method,path,auth=token):
+            out={}
+            def run():
+                request=urllib.request.Request(f'http://127.0.0.1:{port}{path}',method=method,data=b'' if method=='POST' else None,headers={'Authorization':'Bearer '+auth})
+                try:
+                    with urllib.request.urlopen(request,timeout=10) as response:out['r']=(response.status,json.loads(response.read()))
+                except urllib.error.HTTPError as exc:out['r']=(exc.code,json.loads(exc.read()))
+            thread=threading.Thread(target=run);thread.start()
+            deadline=time.monotonic()+10
+            while thread.is_alive() and time.monotonic()<deadline:w.remote_tick();self.app.processEvents();time.sleep(0.02)
+            thread.join(1);return out['r']
+        self.assertEqual(call('GET','/status',auth='wrong')[0],401)
+        code,status=call('GET','/status')
+        self.assertEqual(code,200);self.assertEqual(status['guest'],'Taco')
+        self.assertEqual(status['bots'][0]['state'],'running');self.assertEqual(status['bots'][0]['run'],6)
+        self.assertEqual(call('GET','/nope')[0],404)
+        code,started=call('POST','/trade')
+        self.assertEqual((code,started['accepted']),(200,[w.tree.set(name,'character')]))
+        self.assertEqual(sent,[('Trade Mode',[name])])
+        log.write_text(log.read_text()+'[10:58] [INFO] Bot is now paused\n')
+        w.remote_job['names'][name]=time.monotonic()-20;w.remote_checked=0;w.remote_tick()
+        self.assertEqual(sent[-1],('Trade Mode',[name]))
+        self.assertFalse(call('GET','/job')[1]['finished'])
+        log.write_text(log.read_text()+'[11:01] [INFO] Entering Trade Mode\n');w.remote_checked=0;w.remote_tick()
+        job=call('GET','/job')[1]
+        self.assertTrue(job['finished']);self.assertEqual(job['goal'],'trade');self.assertEqual(job['bots'][0]['state'],'trade')
+        call('POST','/resume');self.assertEqual(sent[-1],('Resume',[name]))
+        log.write_text(log.read_text()+'[11:02] [INFO] Bot will now resume\n');w.remote_checked=0;w.remote_tick()
+        self.assertTrue(call('GET','/job')[1]['finished'])
+        w.sessions.clear();self.assertEqual(call('POST','/trade')[0],409)
+
     def test_event_items_only_needs_a_pcon(self):
         from PySide6.QtCore import Qt
         from qt_app import FarmOptionsDialog
