@@ -370,12 +370,17 @@ Func DepositItems($a_i_IncludeBag1 = True, $a_i_IncludeBag2 = True, $a_i_Include
         Switch $l_i_Type
             Case $GC_I_TYPE_AXE, $GC_I_TYPE_BOW, $GC_I_TYPE_OFFHAND, $GC_I_TYPE_HAMMER, $GC_I_TYPE_WAND, $GC_I_TYPE_SHIELD, _
 		    $GC_I_TYPE_STAFF, $GC_I_TYPE_SWORD, $GC_I_TYPE_DAGGERS, $GC_I_TYPE_SCYTHE, $GC_I_TYPE_SPEAR
+                ; Only weapons the sell filter keeps are rares. One the merchant should have bought (its sale did not go
+                ; through) stays in the bags and is sold on the next visit instead of being stored.
+                If ItemFilter_CanSellToMerchant_OS($l_p_Item, $l_i_Type, $l_av2_Inv[$i][$GC_I_INVENTORY_MODELID], $l_av2_Inv[$i][$GC_I_INVENTORY_VALUE]) Then ContinueLoop
+
                 Local $l_ai_StorageSlot = AddOns_GetEmptyStorageSlot()
                 If $l_ai_StorageSlot[0] = 0 Then ContinueLoop
 
                 Local $l_s_StoreMsg = StoreNotify_Describe($l_p_Item)
                 Item_MoveItem_($l_p_Item, $l_ai_StorageSlot[0], $l_ai_StorageSlot[1])
 
+                Local $l_b_Stashed = False
                 Local $l_h_Timeout = TimerInit()
                 Do
                 	Sleep(10 + $l_i_Ping)
@@ -383,9 +388,11 @@ Func DepositItems($a_i_IncludeBag1 = True, $a_i_IncludeBag2 = True, $a_i_Include
 						AddOns_Out("[INFO] Stashed a rare weapon")
 						StoreNotify_Queue($l_s_StoreMsg)
 						$l_i_StashedWeapons += 1
+						$l_b_Stashed = True
 						ExitLoop
 					EndIf
-                Until TimerDiff($l_h_Timeout) > (1500 + $l_i_Ping)
+                Until TimerDiff($l_h_Timeout) > (5000 + $l_i_Ping)
+                If Not $l_b_Stashed Then AddOns_Out("[WARN] Moving a rare weapon to storage was not confirmed; it stays in the bags for the next visit")
 
             Case Else
                 If $l_av2_Inv[$i][$GC_I_INVENTORY_QUANTITY] = 250 Then
@@ -395,14 +402,17 @@ Func DepositItems($a_i_IncludeBag1 = True, $a_i_IncludeBag2 = True, $a_i_Include
                     Local $l_s_StackMsg = StoreNotify_Describe($l_p_Item)
                     Item_MoveItem_($l_p_Item, $l_ai_StorageSlot[0], $l_ai_StorageSlot[1])
 
+                    Local $l_b_StackStored = False
                     Local $l_h_Timeout = TimerInit()
                     Do
                         Sleep(10 + $l_i_Ping)
 						If Item_GetItemBySlot($l_ai_StorageSlot[0], $l_ai_StorageSlot[1]) <> 0 Then
 							StoreNotify_Queue($l_s_StackMsg)
+							$l_b_StackStored = True
 							ExitLoop
 						EndIf
-                    Until TimerDiff($l_h_Timeout) > (1500 + $l_i_Ping)
+                    Until TimerDiff($l_h_Timeout) > (5000 + $l_i_Ping)
+                    If Not $l_b_StackStored Then AddOns_Out("[WARN] Moving a full stack to storage was not confirmed; it stays in the bags for the next visit")
                 EndIf
         EndSwitch
 

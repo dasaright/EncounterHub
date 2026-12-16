@@ -1544,8 +1544,8 @@ Func AddOns_DepositItemsToStorage($a_i_ModelID, $a_i_ExtraID = -1, $a_i_StackFil
                         $l_b_DoneStackable = True
                         ExitLoop
                     EndIf
-                Until TimerDiff($l_h_TimeoutStackable) > (1500 + $l_i_Ping)
-                If Not $l_b_DoneStackable Then Return SetError(3, 0, False)
+                Until TimerDiff($l_h_TimeoutStackable) > (5000 + $l_i_Ping)
+                If Not $l_b_DoneStackable Then Return SetError(3, 0, AddOns_DepositTimeout($a_i_ModelID))
                 StoreNotify_Queue($l_s_StoreMsg)
 
                 ContinueLoop
@@ -1587,8 +1587,8 @@ Func AddOns_DepositItemsToStorage($a_i_ModelID, $a_i_ExtraID = -1, $a_i_StackFil
                                 ExitLoop
                             EndIf
                         EndIf
-                    Until TimerDiff($l_h_TimeoutSplit) > (1500 + $l_i_Ping)
-                    If Not $l_b_DoneSplit Then Return SetError(3, 0, False)
+                    Until TimerDiff($l_h_TimeoutSplit) > (5000 + $l_i_Ping)
+                    If Not $l_b_DoneSplit Then Return SetError(3, 0, AddOns_DepositTimeout($a_i_ModelID))
                     StoreNotify_Queue($l_s_SplitMsg)
 
                     $l_av2_Targets[$l_i_TargetIdx][2] += $l_i_MoveQty
@@ -1615,8 +1615,8 @@ Func AddOns_DepositItemsToStorage($a_i_ModelID, $a_i_ExtraID = -1, $a_i_StackFil
                         $l_b_DoneRemainder = True
                         ExitLoop
                     EndIf
-                Until TimerDiff($l_h_TimeoutRemainder) > (1500 + $l_i_Ping)
-                If Not $l_b_DoneRemainder Then Return SetError(3, 0, False)
+                Until TimerDiff($l_h_TimeoutRemainder) > (5000 + $l_i_Ping)
+                If Not $l_b_DoneRemainder Then Return SetError(3, 0, AddOns_DepositTimeout($a_i_ModelID))
                 StoreNotify_Queue($l_s_RemainderMsg)
 
                 If $a_i_StackFilter <> 1 And $l_i_TargetIdx >= $l_i_TargetCount Then
@@ -1634,6 +1634,13 @@ Func AddOns_DepositItemsToStorage($a_i_ModelID, $a_i_ExtraID = -1, $a_i_StackFil
     If StoreNotify_Enabled() Then StoreNotify_Flush()
     Return True
 EndFunc   ;==>AddOns_DepositItemsToStorage
+
+; A deposit move was not confirmed in time: say so instead of stopping silently, and still post what did get stored.
+Func AddOns_DepositTimeout($a_i_ModelID)
+    AddOns_Out("[WARN] Moving item model " & $a_i_ModelID & " to storage was not confirmed; it stays in the bags for the next visit")
+    If StoreNotify_Enabled() Then StoreNotify_Flush()
+    Return False
+EndFunc   ;==>AddOns_DepositTimeout
 
 ; #FUNCTION# ====================================================================================================================
 ; Name...........: AddOns_GetUseBag
@@ -2031,6 +2038,7 @@ Func AddOns_SellInventory($a_i_IncludeBag1 = True, $a_i_IncludeBag2 = True, $a_i
 
     Local $l_i_Ping = Other_GetPing()
     Local $l_i_Sold = 0
+    Local $l_ai_SoldIDs[0]
 
     For $i = 0 To $l_i_ItemCnt - 1
         Local $l_p_Item = $l_av2_Inv[$i][$GC_I_INVENTORY_PTR]
@@ -2045,10 +2053,50 @@ Func AddOns_SellInventory($a_i_IncludeBag1 = True, $a_i_IncludeBag2 = True, $a_i
         Merchant_SellItem($l_p_Item)
         Sleep(50 + $l_i_Ping)
         $l_i_Sold += 1
+        ReDim $l_ai_SoldIDs[$l_i_Sold]
+        $l_ai_SoldIDs[$l_i_Sold - 1] = $l_av2_Inv[$i][$GC_I_INVENTORY_ITEMID]
     Next
 
-    Return $l_i_Sold
+    ; Sell requests are fire-and-forget: on a busy machine some never go through. Wait for every sold item to leave the
+    ; bags, resend the ones still there (twice, waiting longer each time) and report anything that is left over, so the
+    ; deposit step never mistakes an unsold item for one the farm keeps.
+    Local $l_i_Pending = 0
+    For $l_i_Try = 1 To 3
+        If $l_i_Sold = 0 Then ExitLoop
+        Local $l_m_Left = AddOns_InventoryItemMap($a_i_IncludeBag1, $a_i_IncludeBag2, $a_i_IncludeBag3, $a_i_IncludeBag4)
+        Local $l_h_Wait = TimerInit()
+        Do
+            $l_i_Pending = 0
+            For $l_i_ID In $l_ai_SoldIDs
+                If MapExists($l_m_Left, $l_i_ID) Then $l_i_Pending += 1
+            Next
+            If $l_i_Pending = 0 Then ExitLoop
+            Sleep(100 + $l_i_Ping)
+            $l_m_Left = AddOns_InventoryItemMap($a_i_IncludeBag1, $a_i_IncludeBag2, $a_i_IncludeBag3, $a_i_IncludeBag4)
+        Until TimerDiff($l_h_Wait) > (2000 * $l_i_Try + $l_i_Ping)
+        If $l_i_Pending = 0 Or $l_i_Try = 3 Then ExitLoop
+
+        AddOns_Out("[WARN] " & $l_i_Pending & " item(s) did not sell, retrying")
+        For $l_i_ID In $l_ai_SoldIDs
+            If Not MapExists($l_m_Left, $l_i_ID) Then ContinueLoop
+            Merchant_SellItem($l_i_ID)
+            Sleep(150 + $l_i_Ping)
+        Next
+    Next
+    If $l_i_Pending > 0 Then AddOns_Out("[WARN] " & $l_i_Pending & " item(s) still unsold; they stay in the bags until the next merchant visit")
+
+    Return $l_i_Sold - $l_i_Pending
 EndFunc   ;==>AddOns_SellInventory
+
+; Returns a Map of item ID -> True for every item currently in the selected bags.
+Func AddOns_InventoryItemMap($a_i_IncludeBag1 = True, $a_i_IncludeBag2 = True, $a_i_IncludeBag3 = True, $a_i_IncludeBag4 = True)
+    Local $l_m_IDs[]
+    Local $l_av2_Inv = Item_GetInventoryArray($a_i_IncludeBag1, $a_i_IncludeBag2, $a_i_IncludeBag3, $a_i_IncludeBag4)
+    For $i = 0 To UBound($l_av2_Inv) - 1
+        $l_m_IDs[$l_av2_Inv[$i][$GC_I_INVENTORY_ITEMID]] = True
+    Next
+    Return $l_m_IDs
+EndFunc   ;==>AddOns_InventoryItemMap
 #EndRegion Inventory
 
 #Region Travel
@@ -4818,21 +4866,24 @@ Func StoreNotify_Describe($a_p_Item, $a_i_Quantity = -1)
 
 	If StringLen($l_s_Msg) > 1500 Then $l_s_Msg = StringLeft($l_s_Msg, 1497) & "..."
 
-	StoreNotify_History($l_s_Msg, $l_i_ModelID, $l_s_ModStruct)
-	Return $l_s_Msg
+	; The raw model/modstruct line rides along after a record separator; StoreNotify_Queue writes it to the history only.
+	Return $l_s_Msg & Chr(30) & "model " & $l_i_ModelID & " modstruct " & $l_s_ModStruct
 EndFunc   ;==>StoreNotify_Describe
 
-; Plain-text history next to the bot logs (written when the item is described, i.e. just before it is moved).
-Func StoreNotify_History($a_s_Msg, $a_i_ModelID, $a_s_ModStruct)
+; Plain-text history next to the bot logs, written only once the item really landed in storage.
+Func StoreNotify_History($a_s_Msg, $a_s_Raw)
 	Local $l_h_File = FileOpen(@ScriptDir & "\Log\stored_items_" & StoreNotify_FileKey() & ".log", $FO_APPEND + $FO_CREATEPATH + $FO_UTF8_NOBOM)
 	If $l_h_File = -1 Then Return
-	FileWrite($l_h_File, StringReplace($a_s_Msg, @LF, @CRLF) & @CRLF & "model " & $a_i_ModelID & " modstruct " & $a_s_ModStruct & @CRLF & @CRLF)
+	FileWrite($l_h_File, StringReplace($a_s_Msg, @LF, @CRLF) & @CRLF & $a_s_Raw & @CRLF & @CRLF)
 	FileClose($l_h_File)
 EndFunc   ;==>StoreNotify_History
 
 ; Queues a message built by StoreNotify_Describe once the item really landed in storage.
 Func StoreNotify_Queue($a_s_Msg)
 	If $a_s_Msg = "" Then Return
+	Local $l_as_Parts = StringSplit($a_s_Msg, Chr(30), 2) ; 2 = $STR_NOCOUNT
+	$a_s_Msg = $l_as_Parts[0]
+	StoreNotify_History($a_s_Msg, (UBound($l_as_Parts) > 1 ? $l_as_Parts[1] : ""))
 	Local $l_h_File = FileOpen(StoreNotify_QueuePath(), $FO_APPEND + $FO_CREATEPATH + $FO_UTF8_NOBOM)
 	If $l_h_File = -1 Then Return
 	FileWrite($l_h_File, StoreNotify_JsonEscape($a_s_Msg) & @CRLF)
