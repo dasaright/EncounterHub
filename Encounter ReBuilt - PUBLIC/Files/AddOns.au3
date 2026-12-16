@@ -4593,6 +4593,23 @@ Func AddOns_GWRunning()
 	Return True
 EndFunc
 #EndRegion GWProcess
+#Region TradeGuest
+; GH Guest Inv: when the trade routine starts, invite the character set in the hub (Config\supply.ini [Trade] GuildGuest)
+; to the guild as a guest. Empty name = off.
+Func AddOns_InviteTradeGuest()
+	Local $l_s_Name = StringStripWS(IniRead(Supply_ConfigPath(), "Trade", "GuildGuest", ""), 7)
+	If $l_s_Name = "" Then Return False
+	If StringLen($l_s_Name) > 19 Or StringRegExp($l_s_Name, "[^A-Za-z' -]") Then
+		AddOns_Out("[WARN] GH Guest Inv name '" & $l_s_Name & "' is not a valid character name; no invite sent")
+		Return False
+	EndIf
+	Guild_InviteGuest($l_s_Name)
+	Sleep(250 + Other_GetPing())
+	AddOns_Out("[INFO] Invited " & $l_s_Name & " to the guild as a guest")
+	Return True
+EndFunc   ;==>AddOns_InviteTradeGuest
+#EndRegion TradeGuest
+
 #Region StoreNotify
 ; #STORE NOTIFY# ================================================================================================================
 ; Reports every item the Ministerial farm moves into Xunlai storage to a Discord channel through a webhook.
