@@ -2399,33 +2399,76 @@ def bot_log_state(path):
 class RemoteServer:
     """Tiny HTTP command API for RunsForming (Discord !status/!trade/!resume), reached over Tailscale.
 
-    Idle cost is one blocked socket. Each request is handed to the hub's GUI thread through self.calls and answered
-    from there, so the hub's state is only ever touched on its own thread."""
+    Built on plain sockets: the frozen hub build does not bundle http.server, socketserver or hmac. Idle cost is one
+    blocked accept (2 s timeout so close() is quick). Each request is handed to the hub's GUI thread through
+    self.calls and answered from there, so hub state is only ever touched on its own thread."""
+    ROUTES={('GET','/status'),('GET','/job'),('POST','/trade'),('POST','/resume')}
+
     def __init__(self,host,port,token):
-        from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
-        import hmac
-        remote=self;self.calls=queue.Queue();self.token=token
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self,*args):pass
-            def answer(self,code,payload):
-                body=json.dumps(payload).encode('utf-8')
-                self.send_response(code);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
-            def handle_call(self,method):
-                supplied=self.headers.get('Authorization','')
-                if not hmac.compare_digest(supplied.encode('utf-8'),('Bearer '+remote.token).encode('utf-8')):return self.answer(401,{'error':'unauthorized'})
-                route=(method,self.path.split('?')[0].rstrip('/'))
-                if route not in (('GET','/status'),('GET','/job'),('POST','/trade'),('POST','/resume')):return self.answer(404,{'error':'unknown endpoint'})
-                result=queue.Queue(maxsize=1);remote.calls.put((route,result))
-                try:code,payload=result.get(timeout=15)
-                except queue.Empty:code,payload=503,{'error':'hub busy'}
-                self.answer(code,payload)
-            def do_GET(self):self.handle_call('GET')
-            def do_POST(self):self.handle_call('POST')
-        self.server=ThreadingHTTPServer((host,port),Handler);self.server.daemon_threads=True
-        self.thread=threading.Thread(target=self.server.serve_forever,kwargs={'poll_interval':2},daemon=True);self.thread.start()
+        import socket
+        self.calls=queue.Queue();self.token=('Bearer '+token).encode('utf-8');self.stop_event=threading.Event()
+        self.sock=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+        try:
+            self.sock.bind((host,port));self.sock.listen(8);self.sock.settimeout(2)
+        except OSError:
+            self.sock.close();raise
+        self.port=self.sock.getsockname()[1]
+        self.thread=threading.Thread(target=self.serve,daemon=True);self.thread.start()
+
+    @staticmethod
+    def same(a,b):
+        if len(a)!=len(b):return False
+        diff=0
+        for x,y in zip(a,b):diff|=x^y
+        return diff==0
+
+    def serve(self):
+        import socket
+        while not self.stop_event.is_set():
+            try:conn,_=self.sock.accept()
+            except socket.timeout:continue
+            except OSError:
+                if self.stop_event.is_set():return
+                continue
+            threading.Thread(target=self.handle,args=(conn,),daemon=True).start()
+
+    def handle(self,conn):
+        try:
+            conn.settimeout(10)
+            data=b''
+            while b'\r\n\r\n' not in data and len(data)<16384:
+                chunk=conn.recv(4096)
+                if not chunk:return
+                data+=chunk
+            head=data.split(b'\r\n\r\n',1)[0].decode('latin-1').split('\r\n')
+            parts=head[0].split(' ')
+            if len(parts)<2:return self.answer(conn,400,{'error':'bad request'})
+            headers={}
+            for line in head[1:]:
+                key,_,value=line.partition(':');headers[key.strip().lower()]=value.strip()
+            if not self.same(headers.get('authorization','').encode('utf-8'),self.token):return self.answer(conn,401,{'error':'unauthorized'})
+            route=(parts[0].upper(),parts[1].split('?')[0].rstrip('/'))
+            if route not in self.ROUTES:return self.answer(conn,404,{'error':'unknown endpoint'})
+            result=queue.Queue(maxsize=1);self.calls.put((route,result))
+            try:code,payload=result.get(timeout=15)
+            except queue.Empty:code,payload=503,{'error':'hub busy'}
+            self.answer(conn,code,payload)
+        except OSError:pass
+        finally:
+            try:conn.close()
+            except OSError:pass
+
+    @staticmethod
+    def answer(conn,code,payload):
+        reasons={200:'OK',400:'Bad Request',401:'Unauthorized',404:'Not Found',409:'Conflict',500:'Internal Server Error',503:'Service Unavailable'}
+        body=json.dumps(payload).encode('utf-8')
+        conn.sendall((f'HTTP/1.1 {code} {reasons.get(code,"OK")}\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n'
+            'Connection: close\r\n\r\n').encode('latin-1')+body)
 
     def close(self):
-        self.server.shutdown();self.server.server_close()
+        self.stop_event.set()
+        try:self.sock.close()
+        except OSError:pass
 
 
 class Desktop(QMainWindow):
@@ -2795,8 +2838,9 @@ class Desktop(QMainWindow):
     def start_remote(self):
         settings=read_remote_settings(self.exe.parent/'Config')
         if not settings:return
+        # Never let the optional API stop the hub from starting.
         try:self.remote=RemoteServer(settings['host'],settings['port'],settings['token'])
-        except OSError as exc:self.notice.setText('Remote commands are off: '+str(exc))
+        except Exception as exc:self.remote=None;self.notice.setText('Remote commands are off: '+str(exc))
 
     def remote_bots(self):
         """Rows whose bot is running and finished starting, in table order."""
