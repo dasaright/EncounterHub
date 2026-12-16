@@ -2359,6 +2359,75 @@ def protect_account_password(password):
         ctypes.windll.kernel32.LocalFree(target.data)
 
 
+def read_remote_settings(config_folder):
+    """Remote command API settings from <bot>/Config/remote.ini [Remote]; None when off.
+
+    Token is a shared secret (also in RunsForming's .env); it lives only in that file, never in the repository."""
+    import configparser
+    parser=configparser.ConfigParser(interpolation=None)
+    try:parser.read(Path(config_folder)/'remote.ini',encoding='utf-8')
+    except (OSError,configparser.Error):return None
+    if not parser.has_section('Remote'):return None
+    section=parser['Remote']
+    token=section.get('Token','').strip()
+    if len(token)<24:return None
+    try:port=int(section.get('Port','8765'))
+    except ValueError:return None
+    return {'token':token,'host':section.get('Host','0.0.0.0').strip() or '0.0.0.0','port':port}
+
+
+def bot_log_state(path):
+    """Read the end of a bot log: (state, run number or None, last line). state is trade, paused, pausing, running or unknown."""
+    try:
+        with open(path,'rb') as handle:
+            handle.seek(0,2);size=handle.tell();handle.seek(max(0,size-16384))
+            lines=handle.read().decode('utf-8','replace').splitlines()
+    except OSError:return 'unknown',None,''
+    state='unknown';run=None;last=''
+    for line in lines:
+        if not line.startswith('['):continue
+        last=line.strip()
+        if 'Entering Trade Mode' in line:state='trade'
+        elif 'Bot is now paused' in line or 'Leaving Trade Mode' in line:state='paused'
+        elif 'Will pause after this run' in line:state='pausing'
+        elif 'Bot will now resume' in line or 'Starting run' in line or 'Launching account' in line:state='running'
+        match=re.search(r'Starting run #(\d+)',line)
+        if match:run=int(match.group(1))
+    return state,run,last
+
+
+class RemoteServer:
+    """Tiny HTTP command API for RunsForming (Discord !status/!trade/!resume), reached over Tailscale.
+
+    Idle cost is one blocked socket. Each request is handed to the hub's GUI thread through self.calls and answered
+    from there, so the hub's state is only ever touched on its own thread."""
+    def __init__(self,host,port,token):
+        from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
+        import hmac
+        remote=self;self.calls=queue.Queue();self.token=token
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self,*args):pass
+            def answer(self,code,payload):
+                body=json.dumps(payload).encode('utf-8')
+                self.send_response(code);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
+            def handle_call(self,method):
+                supplied=self.headers.get('Authorization','')
+                if not hmac.compare_digest(supplied.encode('utf-8'),('Bearer '+remote.token).encode('utf-8')):return self.answer(401,{'error':'unauthorized'})
+                route=(method,self.path.split('?')[0].rstrip('/'))
+                if route not in (('GET','/status'),('GET','/job'),('POST','/trade'),('POST','/resume')):return self.answer(404,{'error':'unknown endpoint'})
+                result=queue.Queue(maxsize=1);remote.calls.put((route,result))
+                try:code,payload=result.get(timeout=15)
+                except queue.Empty:code,payload=503,{'error':'hub busy'}
+                self.answer(code,payload)
+            def do_GET(self):self.handle_call('GET')
+            def do_POST(self):self.handle_call('POST')
+        self.server=ThreadingHTTPServer((host,port),Handler);self.server.daemon_threads=True
+        self.thread=threading.Thread(target=self.server.serve_forever,kwargs={'poll_interval':2},daemon=True);self.thread.start()
+
+    def close(self):
+        self.server.shutdown();self.server.server_close()
+
+
 class Desktop(QMainWindow):
     # Reuse only background controller behavior, not Tk layout or callbacks.
     step=engine.Hub.step
@@ -2435,6 +2504,9 @@ class Desktop(QMainWindow):
         if self.broker:self.reconnect()
         self.monitor_worker=threading.Thread(target=self.monitor,daemon=True);self.monitor_worker.start()
         self.timer=QTimer(self);self.timer.timeout.connect(self.tick);self.timer.start(100)
+        self.remote=None;self.remote_job={};self.remote_checked=0.0
+        if start_supervisor:self.start_remote()
+        self.remote_timer=QTimer(self);self.remote_timer.timeout.connect(self.remote_tick);self.remote_timer.start(500)
         if start_supervisor and not self.exe.is_file():QTimer.singleShot(0,self.choose)
         accounts_menu=self.menuBar().addMenu('Accounts')
         remove_account_action=QAction('Remove Account…',self);remove_account_action.triggered.connect(self.remove_account);accounts_menu.addAction(remove_account_action)
@@ -2718,6 +2790,82 @@ class Desktop(QMainWindow):
         if record.get('farm') not in FARMS:record['farm']='Ministerial'
         if not isinstance(record.get('characters'),dict):record['characters']={}
         return record
+
+    # ----- Remote commands from RunsForming (Discord !status, !trade, !resume) ---------------------------------------
+    def start_remote(self):
+        settings=read_remote_settings(self.exe.parent/'Config')
+        if not settings:return
+        try:self.remote=RemoteServer(settings['host'],settings['port'],settings['token'])
+        except OSError as exc:self.notice.setText('Remote commands are off: '+str(exc))
+
+    def remote_bots(self):
+        """Rows whose bot is running and finished starting, in table order."""
+        names=[]
+        for name in sorted(self.rows,key=lambda n:self.rows[n]):
+            s=self.sessions.get(name)
+            if s and s['process'].poll() is None and s['phase']=='done' and not s['stopping']:names.append(name)
+        return names
+
+    def remote_log_state(self,name):
+        return bot_log_state(self.exe.parent/'Log'/(self.tree.set(name,'character')+'.log'))
+
+    def remote_bot_info(self,name,running):
+        character=self.tree.set(name,'character') or self.account_label(name)
+        if name not in running:return {'character':character,'running':False,'state':'stopped','run':None,'last':'','status':self.tree.set(name,'status')}
+        state,run,last=self.remote_log_state(name)
+        return {'character':character,'running':True,'state':state,'run':run,'last':last}
+
+    def remote_status(self):
+        running=set(self.remote_bots())
+        return {'version':engine.VERSION,'guest':clean_guest_name(self.settings.get('gh_guest_name','')) or '',
+            'bots':[self.remote_bot_info(n,running) for n in sorted(self.rows,key=lambda n:self.rows[n])]}
+
+    def remote_job_report(self):
+        job=self.remote_job
+        if not job:return {'goal':None}
+        running=set(self.remote_bots())
+        return {'goal':job['goal'],'finished':job.get('finished',False),'timed_out':job.get('timed_out',False),
+            'guest':clean_guest_name(self.settings.get('gh_guest_name','')) or '',
+            'bots':[self.remote_bot_info(n,running) for n in job['names']]}
+
+    def remote_start(self,goal):
+        names=self.remote_bots()
+        if not names:return 409,{'error':'No bots are running in this hub.'}
+        self.command('Trade Mode' if goal=='trade' else 'Resume',names)
+        now=time.monotonic()
+        self.remote_job={'goal':goal,'names':{n:now for n in names},'done':set(),'deadline':now+(1500 if goal=='trade' else 240)}
+        return 200,{'accepted':[self.tree.set(n,'character') or self.account_label(n) for n in names]}
+
+    def remote_follow_up(self):
+        job=self.remote_job
+        if not job or job.get('finished') or job.get('timed_out'):return
+        now=time.monotonic()
+        if now-self.remote_checked<5:return
+        self.remote_checked=now
+        for name,sent in list(job['names'].items()):
+            if name in job['done']:continue
+            if name not in self.sessions or self.sessions[name]['process'].poll() is not None:job['done'].add(name);continue
+            state=self.remote_log_state(name)[0]
+            if state==job['goal']:job['done'].add(name)
+            elif job['goal']=='trade' and state=='paused' and now-sent>15:
+                # Paused after its run: Trade Mode can start now.
+                self.command('Trade Mode',[name]);job['names'][name]=now
+        if len(job['done'])==len(job['names']):job['finished']=True
+        elif now>job['deadline']:job['timed_out']=True
+
+    def remote_tick(self):
+        if self.remote:
+            while True:
+                try:route,result=self.remote.calls.get_nowait()
+                except queue.Empty:break
+                try:
+                    if route==('GET','/status'):reply=(200,self.remote_status())
+                    elif route==('GET','/job'):reply=(200,self.remote_job_report())
+                    else:reply=self.remote_start('trade' if route[1]=='/trade' else 'running')
+                except Exception as exc:reply=(500,{'error':str(exc)})
+                result.put(reply)
+        try:self.remote_follow_up()
+        except Exception as exc:self.remote_job={};self.notice.setText('Remote follow-up failed: '+str(exc))
 
     def account_label(self,key):
         return self.settings.get('accounts',{}).get(key,{}).get('label') or key
