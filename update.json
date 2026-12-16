@@ -1,7 +1,7 @@
 {
   "format": 1,
-  "version": "2.4.10",
+  "version": "2.4.11",
   "files": {
-    "app_main.py": "0eeb3cbab63dcb317bef47921556702f72c4992121def027f203c70e94894d39"
+    "app_main.py": "dfe6d95bf7849171d3db8038dd9b086d4fba47600e835c52558bb063011a7c24"
   }
 }
