@@ -48,8 +48,8 @@ MATERIAL_LABELS = {
 DEFAULT_CONFIG = {
     "automatic_enabled": False,
     "bank_gold_threshold": 800000,
-    "automatic_profile": "Full Conset",
-    "manual_profile": "Full Conset",
+    "automatic_profile": "Res Scrolls",
+    "manual_profile": "Res Scrolls",
     "minimum_ecto_sell_price": 0,
     "ecto_price": 0,
     "ectos_per_armbrace": 35.0,
@@ -102,7 +102,7 @@ def normalize_config(config=None):
     result["ectos_per_armbrace"] = max(0.01, float(result["ectos_per_armbrace"]))
     for key in ("automatic_profile", "manual_profile"):
         if result[key] not in PROFILES:
-            result[key] = "Full Conset"
+            result[key] = "Res Scrolls"
     result["automatic_enabled"] = bool(result["automatic_enabled"])
     result["market_updated"] = str(result["market_updated"] or "")
     result["market_source"] = str(result["market_source"] or "")
