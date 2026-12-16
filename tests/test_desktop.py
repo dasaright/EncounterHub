@@ -325,6 +325,40 @@ class QtDesktop(unittest.TestCase):
         self.assertTrue(call('GET','/job')[1]['finished'])
         w.sessions.clear();self.assertEqual(call('POST','/trade')[0],409)
 
+    def test_remote_api_stop(self):
+        import threading,time,urllib.request,urllib.error
+        from qt_app import RemoteServer
+        w=self.window;token='s'*32
+        w.remote=RemoteServer('127.0.0.1',0,token);self.addCleanup(w.remote.close)
+        class Process:
+            def poll(self):return None
+        name='Character One';character=w.tree.set(name,'character')
+        session={'process':Process(),'phase':'done','stopping':False};w.sessions[name]=session
+        queued=[]
+        class Requests:
+            def put(self,item):queued.append(item)
+        w.requests=Requests()
+        def call(body):
+            out={}
+            def run():
+                data=json.dumps(body).encode()
+                request=urllib.request.Request(f'http://127.0.0.1:{w.remote.port}/stop',method='POST',data=data,headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'})
+                try:
+                    with urllib.request.urlopen(request,timeout=10) as response:out['r']=(response.status,json.loads(response.read()))
+                except urllib.error.HTTPError as exc:out['r']=(exc.code,json.loads(exc.read()))
+            thread=threading.Thread(target=run);thread.start()
+            deadline=time.monotonic()+10
+            while thread.is_alive() and time.monotonic()<deadline:w.remote_tick();self.app.processEvents();time.sleep(0.02)
+            thread.join(1);return out['r']
+        self.assertEqual(call({})[0],400)
+        self.assertEqual(call({'characters':['Nobody']})[0],404)
+        code,reply=call({'characters':[character]})
+        self.assertEqual((code,reply['stopping']),(200,[character]))
+        self.assertTrue(session['stopping']);self.assertEqual(queued,[('stop',name,session,None)])
+        self.assertEqual(w.tree.set(name,'status'),'Stopping bot first...')
+        code,reply=call({'all':True})
+        self.assertEqual((code,reply['stopping']),(200,[]))  # already stopping, so no longer counted as running
+
     def test_event_items_only_needs_a_pcon(self):
         from PySide6.QtCore import Qt
         from qt_app import FarmOptionsDialog
