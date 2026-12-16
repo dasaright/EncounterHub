@@ -1368,6 +1368,7 @@ Func GUI_SetBotState($a_i_Mode)
     EndIf
     If $l_i_Old <> $GC_I_BOTSTATE_TRADE And $a_i_Mode = $GC_I_BOTSTATE_TRADE Then
         AddOns_Out("[INFO] Entering Trade Mode")
+        $g_b_GuestInvitePending = True
     EndIf
 
     If $l_i_Old = $GC_I_BOTSTATE_RUN And $a_i_Mode = $GC_I_BOTSTATE_IDLE Then

@@ -53,6 +53,7 @@ Global $g_b_PauseRequested = False
 Global $g_b_ForcePauseRequested = False
 Global $g_b_ResumeRequested = False
 Global $g_b_AutoTradeReady = False
+Global $g_b_GuestInvitePending = False ; set on entering Trade Mode, cleared once the GH Guest Inv invite is sent
 Global $g_b_AutoTradeLeave = False
 ; ===============================================================================================================================
 
@@ -2929,6 +2930,10 @@ EndFunc
 ; ===============================================================================================================================
 Func AutoTrade()
 	If Not IsAlive("AutoTrade") Then Return SetError(1, 0, False)
+	If $g_b_GuestInvitePending Then
+		$g_b_GuestInvitePending = False
+		AddOns_InviteTradeGuest()
+	EndIf
 
     Local $l_m_TradeSet = CreateTradeSet()
 	Local $l_ai_TradeModelIDs = MapKeys($l_m_TradeSet)

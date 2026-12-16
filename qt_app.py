@@ -2098,6 +2098,32 @@ def clone_character_section(path,source,name):
     os.replace(temporary,path)
     return True
 
+def clean_guest_name(text):
+    """Normalise a GH Guest Inv name: single spaces, no edges. Returns None when it can't be a character name."""
+    name=' '.join(str(text or '').split())
+    if len(name)>19 or not re.fullmatch(r"[A-Za-z' -]*",name):return None
+    return name
+
+
+class GuestInviteDialog(QDialog):
+    """GH Guest Inv: the character each bot invites as a guild guest when its trade routine starts."""
+    def __init__(self,parent,name,on_save):
+        super().__init__(parent);self.on_save=on_save
+        self.setWindowTitle('GH Guest Inv')
+        layout=QVBoxLayout(self)
+        layout.addWidget(QLabel('Character to invite to the guild hall as a guest when a bot starts its trade routine.\n'
+            'Leave empty to turn guest invites off.'))
+        self.name=QLineEdit(name or '');self.name.setMaxLength(19);self.name.setPlaceholderText('Character name');layout.addWidget(self.name)
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Save|QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.save_name);buttons.rejected.connect(self.reject);layout.addWidget(buttons)
+
+    def save_name(self):
+        name=clean_guest_name(self.name.text())
+        if name is None:
+            QMessageBox.warning(self,'GH Guest Inv','A character name has at most 19 letters, spaces, apostrophes or hyphens.');return
+        self.on_save(name);self.accept()
+
+
 class FarmOptionsDialog(QDialog):
     """One tab per farm plus the global Pcon Pickup tab. Saving calls on_save(supply_config, farm_options)."""
     LABELS={'salvage_dragon_root':'Salvage dragon roots','event_items_only':'Event items only',
@@ -2377,6 +2403,7 @@ class Desktop(QMainWindow):
             button=QPushButton(text);button.clicked.connect(callback);toolbar.addWidget(button)
         self.supply_button=QPushButton('Supply Manager');self.supply_button.clicked.connect(self.open_supply_manager);toolbar.addWidget(self.supply_button)
         self.farm_options_button=QPushButton('Farm Options');self.farm_options_button.clicked.connect(self.open_farm_options);toolbar.addWidget(self.farm_options_button)
+        self.guest_button=QPushButton('GH Guest Inv');self.guest_button.clicked.connect(self.open_guest_invite);toolbar.addWidget(self.guest_button)
         toolbar.addStretch();self.path_label=QLabel(str(self.exe));self.path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse);toolbar.addWidget(self.path_label)
         self.table=QTableWidget(0,len(COLUMNS));self.table.setHorizontalHeaderLabels(CAPTIONS);self.table.setAlternatingRowColors(True)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers);self.table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
@@ -2550,6 +2577,14 @@ class Desktop(QMainWindow):
         self.save();self.write_supply_ini()
         self.notice.setText('Farm Options saved to the selected bot folder.')
 
+    def open_guest_invite(self):
+        GuestInviteDialog(self,self.settings.get('gh_guest_name',''),self.save_guest_invite).exec()
+
+    def save_guest_invite(self,name):
+        self.settings['gh_guest_name']=name
+        self.save();self.write_supply_ini()
+        self.notice.setText(('Trade routine will invite '+name+' as a guild guest.') if name else 'Guild guest invites turned off.')
+
     def supply_config_folder(self):
         folder=self.exe.parent/'Config'
         folder.mkdir(parents=True,exist_ok=True)
@@ -2580,6 +2615,7 @@ class Desktop(QMainWindow):
             'Threshold':str(cfg['fiber_scroll_threshold']),
             'GoldReserve':str(cfg['fiber_gold_reserve'])}
         options=normalize_farm_options(self.settings.get('farm_options',{}))
+        ini['Trade']={'GuildGuest':clean_guest_name(self.settings.get('gh_guest_name','')) or ''}
         ini['Pcons']={'PickUp':','.join(str(model) for model in options['pcons'])}
         for farm in FARM_OPTION_DEFAULTS:
             section=dict(ini[farm]) if farm in ini else {}
