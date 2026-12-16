@@ -946,7 +946,7 @@ Func Supply_Run($manual)
     EndIf
     Sleep(1000)
     Local $profileSection="Character:"&Supply_CharacterName()
-    Local $profile=IniRead(Supply_ConfigPath(),$profileSection,$manual ? "ManualProfile" : "AutomaticProfile","Full Conset")
+    Local $profile=IniRead(Supply_ConfigPath(),$profileSection,$manual ? "ManualProfile" : "AutomaticProfile","Res Scrolls")
     
     If $manual Then
         Local $min=Number(IniRead(Supply_ConfigPath(),"Supply","MinimumEctoSellPrice","0"))
