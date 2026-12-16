@@ -236,6 +236,25 @@ class QtDesktop(unittest.TestCase):
         self.assertEqual(supply['Fiber']['SalvageDragonRoot'],'true')
         self.assertEqual(supply['Fiber']['Threshold'],'7000')
 
+    def test_gh_guest_invite_saves_name_to_supply_ini(self):
+        import configparser
+        from qt_app import GuestInviteDialog,clean_guest_name
+        w=self.window
+        self.assertEqual(w.guest_button.text(),'GH Guest Inv')
+        self.assertEqual(clean_guest_name('  Taco  '),'Taco')
+        self.assertIsNone(clean_guest_name('Bad;Name'))
+        self.assertIsNone(clean_guest_name('x'*20))
+        dialog=GuestInviteDialog(w,w.settings.get('gh_guest_name',''),w.save_guest_invite)
+        dialog.name.setText(' Taco ');dialog.save_name()
+        self.assertEqual(w.settings['gh_guest_name'],'Taco')
+        supply=configparser.ConfigParser();supply.read(w.exe.parent/'Config'/'supply.ini')
+        self.assertEqual(supply['Trade']['GuildGuest'],'Taco')
+        dialog=GuestInviteDialog(w,w.settings['gh_guest_name'],w.save_guest_invite)
+        self.assertEqual(dialog.name.text(),'Taco')
+        dialog.name.setText('');dialog.save_name()
+        supply=configparser.ConfigParser();supply.read(w.exe.parent/'Config'/'supply.ini')
+        self.assertEqual(supply['Trade']['GuildGuest'],'')
+
     def test_event_items_only_needs_a_pcon(self):
         from PySide6.QtCore import Qt
         from qt_app import FarmOptionsDialog
