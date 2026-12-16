@@ -2402,7 +2402,7 @@ class RemoteServer:
     Built on plain sockets: the frozen hub build does not bundle http.server, socketserver or hmac. Idle cost is one
     blocked accept (2 s timeout so close() is quick). Each request is handed to the hub's GUI thread through
     self.calls and answered from there, so hub state is only ever touched on its own thread."""
-    ROUTES={('GET','/status'),('GET','/job'),('POST','/trade'),('POST','/resume')}
+    ROUTES={('GET','/status'),('GET','/job'),('POST','/trade'),('POST','/resume'),('POST','/stop')}
 
     def __init__(self,host,port,token):
         import socket
@@ -2440,7 +2440,8 @@ class RemoteServer:
                 chunk=conn.recv(4096)
                 if not chunk:return
                 data+=chunk
-            head=data.split(b'\r\n\r\n',1)[0].decode('latin-1').split('\r\n')
+            raw_head,_,body=data.partition(b'\r\n\r\n')
+            head=raw_head.decode('latin-1').split('\r\n')
             parts=head[0].split(' ')
             if len(parts)<2:return self.answer(conn,400,{'error':'bad request'})
             headers={}
@@ -2449,7 +2450,16 @@ class RemoteServer:
             if not self.same(headers.get('authorization','').encode('utf-8'),self.token):return self.answer(conn,401,{'error':'unauthorized'})
             route=(parts[0].upper(),parts[1].split('?')[0].rstrip('/'))
             if route not in self.ROUTES:return self.answer(conn,404,{'error':'unknown endpoint'})
-            result=queue.Queue(maxsize=1);self.calls.put((route,result))
+            try:length=min(4096,max(0,int(headers.get('content-length','0') or 0)))
+            except ValueError:length=0
+            while len(body)<length:
+                chunk=conn.recv(4096)
+                if not chunk:break
+                body+=chunk
+            try:payload=json.loads(body[:length].decode('utf-8')) if length else {}
+            except ValueError:return self.answer(conn,400,{'error':'body must be JSON'})
+            if not isinstance(payload,dict):payload={}
+            result=queue.Queue(maxsize=1);self.calls.put((route,payload,result))
             try:code,payload=result.get(timeout=15)
             except queue.Empty:code,payload=503,{'error':'hub busy'}
             self.answer(conn,code,payload)
@@ -2880,6 +2890,28 @@ class Desktop(QMainWindow):
         self.remote_job={'goal':goal,'names':{n:now for n in names},'done':set(),'deadline':now+(1500 if goal=='trade' else 240)}
         return 200,{'accepted':[self.tree.set(n,'character') or self.account_label(n) for n in names]}
 
+    def remote_stop(self,payload):
+        """Stop bots like the Stop button (bot first, then its owned clients) without the confirmation dialog.
+
+        payload: {"all": true} or {"characters": [names]}."""
+        running=self.remote_bots()
+        by_character={(self.tree.set(n,'character') or self.account_label(n)):n for n in self.rows}
+        if payload.get('all'):names=running
+        else:
+            wanted=payload.get('characters') or []
+            if not isinstance(wanted,list) or not wanted:return 400,{'error':'Name the accounts to stop, or all.'}
+            unknown=[c for c in wanted if c not in by_character]
+            if unknown:return 404,{'error':'Unknown account: '+', '.join(map(str,unknown))}
+            names=[by_character[c] for c in wanted]
+        stopping=[n for n in names if n in running]
+        for name in stopping:
+            s=self.sessions[name];s['stopping']=True
+            self.requests.put(('stop',name,s,None))
+            self.tree.set(name,'status','Stopping bot first...')
+            self.paused_accounts.discard(name);self.update_buycons_button(name)
+        label=lambda n:self.tree.set(n,'character') or self.account_label(n)
+        return 200,{'stopping':[label(n) for n in stopping],'not_running':[label(n) for n in names if n not in running]}
+
     def remote_follow_up(self):
         job=self.remote_job
         if not job or job.get('finished') or job.get('timed_out'):return
@@ -2900,11 +2932,12 @@ class Desktop(QMainWindow):
     def remote_tick(self):
         if self.remote:
             while True:
-                try:route,result=self.remote.calls.get_nowait()
+                try:route,payload,result=self.remote.calls.get_nowait()
                 except queue.Empty:break
                 try:
                     if route==('GET','/status'):reply=(200,self.remote_status())
                     elif route==('GET','/job'):reply=(200,self.remote_job_report())
+                    elif route==('POST','/stop'):reply=self.remote_stop(payload)
                     else:reply=self.remote_start('trade' if route[1]=='/trade' else 'running')
                 except Exception as exc:reply=(500,{'error':str(exc)})
                 result.put(reply)
