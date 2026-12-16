@@ -275,12 +275,18 @@ class QtDesktop(unittest.TestCase):
         self.assertEqual(bot_log_state(log)[:2],('running',7))
         self.assertEqual(bot_log_state(Path(self.temp.name)/'missing.log')[0],'unknown')
 
+    def test_remote_start_failure_never_breaks_the_hub(self):
+        w=self.window
+        (Path(self.temp.name)/'Config'/'remote.ini').write_text('[Remote]\nToken='+'x'*32+'\n')
+        with patch('qt_app.RemoteServer',side_effect=ImportError("No module named 'http.server'")):w.start_remote()
+        self.assertIsNone(w.remote);self.assertIn('Remote commands are off',w.notice.text())
+
     def test_remote_api_status_trade_and_resume(self):
         import threading,time,urllib.request,urllib.error
         from qt_app import RemoteServer
         w=self.window;token='t'*32
         w.remote=RemoteServer('127.0.0.1',0,token);self.addCleanup(w.remote.close)
-        port=w.remote.server.server_address[1]
+        port=w.remote.port
         class Process:
             def poll(self):return None
         name='Character One';w.settings['gh_guest_name']='Taco'
