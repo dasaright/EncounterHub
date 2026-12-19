@@ -264,6 +264,9 @@ Global Const $GC_AI_MODELIDS_LOOT_PCONS[] = [ _
     $GC_I_MODELID_CUPCAKE, $GC_I_MODELID_PUMPKIN_PIE, _
     $GC_I_MODELID_GOLDEN_EGG, $GC_I_MODELID_HONEYCOMB _
 ]
+; Never picked up, whatever the other rules say (they drop as gold-rarity items and fill the bags and storage):
+; Stalker's Rations, Bird's Eye Compasses.
+Global Const $GC_AI_MODELIDS_NEVER_PICKUP[] = [38613, 38614]
 Global Const $GC_AI_MODELIDS_LOOT_EVENT_TOKENS[] = [ _
     $GC_I_MODELID_TRICK_OR_TREAT_BAG, $GC_I_MODELID_CC_SHARDS, _
     $GC_I_MODELID_VICTORY_TOKEN, $GC_I_MODELID_LUNAR_TOKEN, _
@@ -2168,6 +2171,10 @@ Func CanPickUp($a_p_Item, $a_m_PickUpSet)
 	Local $l_i_ExtraID = DllStructGetData($s_d_PickUpStruct, "extraID")
     Local $l_i_ModelID = DllStructGetData($s_d_PickUpStruct, "modelID")
     Local $l_i_Rarity = Memory_Read(DllStructGetData($s_d_PickUpStruct, "rarity"), "ushort")
+
+	For $i = 0 To UBound($GC_AI_MODELIDS_NEVER_PICKUP) - 1
+		If $l_i_ModelID = $GC_AI_MODELIDS_NEVER_PICKUP[$i] Then Return False
+	Next
 
 	; Kournans: keep only shields with maximum armor for their requirement, regardless of rarity.
 	; This intentionally overrides the generic gold / pcon / GUI pickup rules for this farm.
