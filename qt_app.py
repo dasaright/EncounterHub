@@ -1988,6 +1988,19 @@ def craft_totals_text(path):
     return '  '.join(f'{short}: {count:,}' for short,count in craft_totals(path).items())
 
 
+def find_deletable(log_dir,item_id):
+    """(file_key, record) for a stored item a bot listed as deletable under item_id, or None."""
+    import configparser
+    for path in sorted(Path(log_dir).glob('deletable_*.ini')):
+        ini=configparser.ConfigParser(interpolation=None)
+        try:
+            ini.read_string(path.read_bytes().decode('utf-8',errors='replace').lstrip('\ufeff'))
+        except (OSError,configparser.Error):continue
+        if ini.has_section(item_id):
+            return path.stem[len('deletable_'):],dict(ini[item_id])
+    return None
+
+
 def normalize_conscrafter(saved=None):
     """ConsCrafter farm settings (Farm Options > ConsCrafter): consumables in priority order, which are checked,
     armbraces a 250 stack sells for, and the profit/gold rules of the standalone ConsCrafter."""
@@ -2514,7 +2527,7 @@ class RemoteServer:
     blocked accept (2 s timeout so close() is quick). Each request is handed to the hub's GUI thread through
     self.calls and answered from there, so hub state is only ever touched on its own thread."""
     ROUTES={('GET','/status'),('GET','/job'),('POST','/trade'),('POST','/resume'),('POST','/stop'),('POST','/start'),
-        ('GET','/state'),('POST','/call')}
+        ('GET','/state'),('POST','/call'),('POST','/delete')}
     MAX_BODY=262144  # Supply Manager / Farm Options settings travel in one /call
 
     def __init__(self,host,port,token):
@@ -3017,6 +3030,22 @@ class Desktop(QMainWindow):
         state,run,last=self.remote_log_state(name)
         return {'character':character,'running':True,'state':state,'run':run,'last':last}
 
+    def remote_delete(self,payload):
+        """Discord's Delete button: queue a stored item for deletion. The bot that stored it records each deletable item
+        in Log\\deletable_<character>.ini under its id, and destroys queued ids (Log\\delete_<character>.queue) at its next
+        outpost visit."""
+        item_id=str((payload or {}).get('id','')).strip().lower()
+        if not re.fullmatch(r'[0-9a-f]{8}',item_id):return 400,{'error':'Send {"id": "<8 hex digits>"}.'}
+        found=find_deletable(self.exe.parent/'Log',item_id)
+        if not found:return 404,{'error':'That item is no longer listed: it was already deleted, or it is unknown to this hub.'}
+        file_key,record=found
+        queue_path=self.exe.parent/'Log'/('delete_'+file_key+'.queue')
+        try:queued=item_id in queue_path.read_text(encoding='utf-8',errors='replace').split()
+        except OSError:queued=False
+        if not queued:
+            with open(queue_path,'a',encoding='utf-8') as handle:handle.write(item_id+'\n')
+        return 200,{'id':item_id,'item':record.get('name',''),'character':record.get('character',file_key),'already_queued':queued}
+
     def remote_status(self):
         running=set(self.remote_bots())
         return {'version':engine.VERSION,'guest':clean_guest_name(self.settings.get('gh_guest_name','')) or '',
@@ -3109,6 +3138,7 @@ class Desktop(QMainWindow):
                     elif route==('POST','/start'):reply=self.remote_launch(payload)
                     elif route==('GET','/state'):reply=(200,self.remote_state())
                     elif route==('POST','/call'):reply=self.remote_call(payload)
+                    elif route==('POST','/delete'):reply=self.remote_delete(payload)
                     else:reply=self.remote_start('trade' if route[1]=='/trade' else 'running')
                 except Exception as exc:reply=(500,{'error':str(exc)})
                 result.put(reply)
