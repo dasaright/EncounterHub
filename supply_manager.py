@@ -222,7 +222,7 @@ def armbrace_equivalent(gold_cost, ecto_price, ectos_per_armbrace):
 
 
 def meets_manual_conset_value_limit(config):
-    """Manual Full Conset may continue only when all three costs <= 80% of one ecto."""
+    """Whether a Full Conset costs at most 80% of one ecto. Informational only: Buy Cons crafts regardless."""
     cfg = normalize_config(config)
     if cfg["ecto_price"] <= 0:
         return False
@@ -406,11 +406,10 @@ if QDialog is not None:
                 f"{'—' if a is None else f'{a:.4f} Arm'}"
             )
             if ecto <= 0:
-                verdict = "Enter an ecto price to evaluate the 80% manual Full Conset limit."
-            elif meets_manual_conset_value_limit(cfg):
-                verdict = f"Manual Full Conset: within 80% limit ({ecto * .8:,.0f}g)."
+                verdict = "Enter an ecto price to compare the Full Conset cost with an ecto."
             else:
-                verdict = f"Manual Full Conset: STOP — cost exceeds 80% of ecto value ({ecto * .8:,.0f}g)."
+                verdict = (f"Full Conset costs {total / ecto:.0%} of an ecto. Buy Cons crafts the selected consumables "
+                           "regardless of profit, to turn surplus gold into consumables.")
             self.economy_label.setText(verdict)
 
         def save_settings(self):
