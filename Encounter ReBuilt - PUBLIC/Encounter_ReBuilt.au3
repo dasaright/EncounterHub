@@ -3810,6 +3810,8 @@ Func Main()
 						Vaettir_Main()
 					Case "Kournans"
 						Kournans_Main()
+					Case "ConsCrafter"
+						Craft_Main()
 					Case Else
 						Quest18()
 				EndSwitch
@@ -3827,7 +3829,12 @@ Func Main()
 					ContinueLoop
 				EndIf
 				GUI_UpdateStatistics()
-				Supply_CheckRequests()
+				; ConsCrafter spends gold on materials by design, so the automatic Buy Cons gold trigger stays off for it.
+				If Farm_Name() = "ConsCrafter" Then
+					Supply_CheckManualRequest()
+				Else
+					Supply_CheckRequests()
+				EndIf
 				If $g_b_PauseRequested Then
 				    $g_b_PauseRequested = False
 				    GUI_SetBotState($GC_I_BOTSTATE_IDLE)

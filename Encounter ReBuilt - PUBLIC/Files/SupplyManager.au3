@@ -1,7 +1,9 @@
 #include-once
 Global Const $GC_I_SUPPLY_TRADER_LOT = 10
 Global Const $GC_I_SUPPLY_STACK = 250
-Global $g_i_SupplyQuoteModel = 0, $g_i_SupplyQuoteID = 0
+Global $g_a_SupplyQuoteModel[8], $g_a_SupplyQuoteID[8] ; trader item IDs cached per material model
+Global $g_i_SupplyEctoQuote = 0 ; last Argus offer for one ecto
+Global $g_b_SupplyStop = False ; set by a routine (ConsCrafter farm) to end ecto selling early
 ; Minimum time between trader transactions: ~6 per second.
 Global Const $GC_I_SUPPLY_TRADE_INTERVAL_MS = 165
 Global $g_h_SupplyLastTrade = 0
@@ -184,35 +186,34 @@ Func Supply_Talk($name)
     Local $timer=TimerInit(),$resend=TimerInit()
     Agent_GoNPC($p)
     While Agent_GetDistance($p)>250 And TimerDiff($timer)<20000
+        ; within talking range but blocked short of 250: stop waiting after 3 s.
+        If Agent_GetDistance($p)<=400 And TimerDiff($timer)>3000 Then ExitLoop
         Sleep(250)
         If TimerDiff($resend)>2000 Then
             Agent_GoNPC($p)
             $resend=TimerInit()
         EndIf
     WEnd
-    If Agent_GetDistance($p)>250 Then
+    ; counters can stop the character just short of 250 (Argus from Shad stops at ~257);
+    ; the trade window still opens, so only give up when clearly out of reach.
+    If Agent_GetDistance($p)>400 Then
         AddOns_Out("[SUPPLY] Could not reach NPC: "&$name&" (player at "&Round(Agent_GetAgentInfo(-2,"X"))&","&Round(Agent_GetAgentInfo(-2,"Y"))&", "&Round(Agent_GetDistance($p))&" away)")
         Return False
     EndIf
     Agent_GoNPC($p)
     Sleep(1000)
+    ; diagnostics, which agent was actually talked to.
+    AddOns_Out("[SUPPLY] Talking to "&$name&": agent "&Agent_GetAgentInfo($p,"ID")&" '"&Agent_GetAgentInfo($p,"Name")&"' at "& _
+        Round(Agent_GetAgentInfo($p,"X"))&","&Round(Agent_GetAgentInfo($p,"Y"))&", "&Round(Agent_GetDistance($p))&" away")
     Return True
 EndFunc
 Func Supply_Count($model)
     Return AddOns_GetInventoryItemCountbyModelID($model,True)
 EndFunc
 Func Supply_Stock($item)
-    Switch $item
-        Case "Essence of Celerity"
-            Return Supply_Count($GC_I_MODELID_ESSENCE_OF_CELERITY)
-        Case "Grail of Might"
-            Return Supply_Count($GC_I_MODELID_GRAIL_OF_MIGHT)
-        Case "Armor of Salvation"
-            Return Supply_Count($GC_I_MODELID_ARMOR_OF_SALVATION)
-        Case "Res Scrolls"
-            Return Supply_Count($GC_I_SUPPLY_RES_SCROLL)
-    EndSwitch
-    Return 0
+    Local $model=0,$npc="",$need[5],$batch=1
+    If Not Supply_Recipe($item,$model,$npc,$need,$batch) Then Return 0
+    Return Supply_Count($model)
 EndFunc
 Func Supply_QuoteSell($itemID, $timeoutMs=3000)
     ; Wait for a NEW quote: the last quote may already be for this same item (e.g. the
@@ -231,7 +232,7 @@ EndFunc
 ; Sell ectos to the rare material trader while the live quote stays at or above
 ; $minimum: ~3 sales per second, carried gold kept around 20k by depositing as it
 ; goes, and sales verified in bulk (every 10) instead of one by one.
-Func Supply_SellEctos($minimum)
+Func Supply_SellEctos($minimum, $goldTarget=0)
     Local $model=$GC_I_MODELID_GLOB_OF_ECTOPLASM
     If Supply_Count($model)=0 Then Return True
     If Not Supply_Talk("Argus") Then Return False
@@ -251,6 +252,12 @@ Func Supply_SellEctos($minimum)
                 ExitLoop 2
             EndIf
             If $sold=0 Then Supply_PublishPrices(0,0,0,0,0,$price)
+            $g_i_SupplyEctoQuote=$price
+            If $goldTarget>0 And Item_GetInventoryInfo("GoldCharacter")+Item_GetInventoryInfo("GoldStorage")>=$goldTarget Then ExitLoop 2
+            If $g_b_SupplyStop Then
+                $stopReason="stop requested"
+                ExitLoop 2
+            EndIf
             If $price<$minimum Then
                 $stopReason="quote "&$price&"g is below the "&$minimum&"g minimum"
                 ExitLoop 2
@@ -298,16 +305,36 @@ EndFunc
 ; item in the global item array (matching model, not in a bag, not on the ground).
 ; Newest IDs are tried first because older entries can be stale.
 Func Supply_TraderItemIDs($model)
-    Local $items=Item_GetItemArray()
     Local $ids[1]=[0]
+    ; the open trade window's own list comes first; it names exactly what is for sale.
+    Local $base=Merchant_GetMerchantItemsBase(), $size=Merchant_GetMerchantItemsSize()
+    If $base<>0 And $size>0 And $size<200 Then
+        For $i=0 To $size-1
+            Local $id=Memory_Read($base+0x4*$i)
+            If $id=0 Then ContinueLoop
+            Local $ip=Item_GetItemPtr($id)
+            If $ip=0 Or Memory_Read($ip+0x2C,"dword")<>$model Then ContinueLoop
+            $ids[0]+=1
+            ReDim $ids[$ids[0]+1]
+            $ids[$ids[0]]=$id
+        Next
+    EndIf
+    Local $listed=$ids[0]
+    ; Then every loose item of the model, newest first (used-up stacks linger here too).
+    Local $items=Item_GetItemArray()
     For $i=$items[0] To 1 Step -1
         Local $p=$items[$i]
         If Memory_Read($p+0x2C,"dword")<>$model Then ContinueLoop
         If Memory_Read($p+0xC,"ptr")<>0 Then ContinueLoop ; in a player bag
         If Memory_Read($p+0x4,"dword")<>0 Then ContinueLoop ; on the ground
+        Local $itemID=Item_ItemID($p), $dup=False
+        For $k=1 To $listed
+            If $ids[$k]=$itemID Then $dup=True
+        Next
+        If $dup Then ContinueLoop
         $ids[0]+=1
         ReDim $ids[$ids[0]+1]
-        $ids[$ids[0]]=Item_ItemID($p)
+        $ids[$ids[0]]=$itemID
     Next
     Return $ids
 EndFunc
@@ -316,21 +343,43 @@ EndFunc
 Func Supply_QuoteBuy($model)
     ; The trader item ID is cached so each lot does not rescan the whole item array;
     ; the cache is refreshed whenever a quote for it fails.
-    If $model=$g_i_SupplyQuoteModel And $g_i_SupplyQuoteID<>0 Then
-        Local $cached=Supply_QuoteItem($g_i_SupplyQuoteID,500)
+    Local $diag=""
+    Local $slot=-1
+    For $c=0 To 7
+        If $g_a_SupplyQuoteModel[$c]=$model Then $slot=$c
+    Next
+    If $slot>=0 And $g_a_SupplyQuoteID[$slot]<>0 Then
+        Local $cached=Supply_QuoteItem($g_a_SupplyQuoteID[$slot],1000)
         If $cached>0 Then Return $cached
+        $diag="cached item "&$g_a_SupplyQuoteID[$slot]&" no quote; "
+    EndIf
+    If $slot<0 Then
+        For $c=0 To 7
+            If $g_a_SupplyQuoteModel[$c]=0 Then
+                $slot=$c
+                ExitLoop
+            EndIf
+        Next
+        If $slot<0 Then $slot=0
+        $g_a_SupplyQuoteModel[$slot]=$model
     EndIf
     Local $ids=Supply_TraderItemIDs($model)
+    $diag&=$ids[0]&" candidate(s)"
+    ; bought-and-used stacks linger in the item array looking like trader items, and the
+    ; real listing can be older than all of them, so try every candidate (400 ms each after the first 3).
     For $n=1 To $ids[0]
-        If $n>3 Then ExitLoop
-        Local $value=Supply_QuoteItem($ids[$n])
+        Local $value=Supply_QuoteItem($ids[$n],($n<=3 ? 1000 : 400))
+        If $n<=12 Then $diag&=($n=1 ? ": " : ", ")&$ids[$n]&"="&$value
+        If $value>0 And $n>1 Then AddOns_Out("[SUPPLY] Quote for model "&$model&" came from candidate "&$n&" of "&$ids[0]&" (item "&$ids[$n]&")")
         If $value>0 Then
-            $g_i_SupplyQuoteModel=$model
-            $g_i_SupplyQuoteID=$ids[$n]
+            $g_a_SupplyQuoteID[$slot]=$ids[$n]
             Return $value
         EndIf
     Next
-    $g_i_SupplyQuoteID=0
+    $g_a_SupplyQuoteID[$slot]=0
+    ; diagnostics for "no quote".
+    AddOns_Out("[SUPPLY] No quote for model "&$model&" ("&$diag&"); last quote id "&Memory_Read($g_i_TraderQuoteID)& _
+        ", last cost item "&Memory_Read($g_i_TraderCostID,"dword")&", item array size "&Item_GetItemArray()[0])
     Return 0
 EndFunc
 Func Supply_QuoteItem($id, $timeoutMs=3000)
@@ -480,6 +529,11 @@ Func Supply_MatSlot($model)
         Case $GC_I_MODELID_FEATHERS
             Return 12
     EndSwitch
+    ; other materials (e.g. ectos) use whichever material-storage slot already holds them.
+    For $s=1 To 40
+        Local $q=Item_GetItemBySlot($GC_I_INVENTORY_MATERIAL_STORAGE,$s)
+        If $q<>0 And Memory_Read($q+0x2C,"dword")=$model Then Return $s
+    Next
     Return 0
 EndFunc
 Func Supply_MatStoragePtr($model)
@@ -1010,3 +1064,557 @@ EndFunc
 Func Supply_GoldThreshold()
     Return Number(IniRead(Supply_ConfigPath(),"Supply","BankGoldThreshold","800000"))
 EndFunc
+
+; Argus's current offer for one carried ecto (0 when none is carried or he gives no quote).
+Func Supply_EctoQuote()
+    Local $items=Item_GetInventoryArray()
+    For $i=0 To UBound($items,$UBOUND_ROWS)-1
+        If $items[$i][$GC_I_INVENTORY_MODELID]<>$GC_I_MODELID_GLOB_OF_ECTOPLASM Then ContinueLoop
+        Local $q=Supply_QuoteSell($items[$i][$GC_I_INVENTORY_ITEMID])
+        If $q>0 Then $g_i_SupplyEctoQuote=$q
+        Return $q
+    Next
+    Return 0
+EndFunc
+
+#Region ConsCrafter farm
+#cs ==============================================================================================================================
+	ConsCrafter farm for Encounter Re:Built (Encounter Hub's Farm column: ConsCrafter).
+
+	Port of the standalone ConsCrafter (dasaright/ConsCrafter) without its window: the hub's Farm Options
+	"ConsCrafter" tab writes the settings below to Config\supply.ini, and the hub's Launch / Pause / Resume /
+	Stop buttons drive it like any other farm.
+
+	One run = one crafting pass at Embark Beach: the checked consumables one at a time, top first, each until its
+	profit per 250 stack (valued in armbraces and ectos) falls below the minimum, Shad runs out of a material, or
+	its limit is reached. Materials are bought until the bags and storage are full, then crafted in one trip;
+	ectos are sold to Argus (never below the break-even price) when gold runs short.
+	With CheckHourly on, the bot then waits until an hour after the run started (at least 10 minutes after it
+	ended) for the traders to restock and runs again; otherwise it goes idle after the run.
+	A pause (Pause, Force Pause, Trade Mode, Buy Cons) works like ConsCrafter's Stop: the current step finishes,
+	what was bought is crafted, everything is stored, then the bot pauses.
+
+	Config\supply.ini (written by Encounter Hub):
+	    [ConsCrafter]
+	    Items=Res Scrolls|Grail of Might        ; checked consumables in priority order
+	    EctoPerArmbrace=26                      ; ectos one armbrace is worth
+	    MinProfitEctos=20                       ; move on below this profit per 250 stack
+	    SellEctos=true                          ; sell ectos to Argus when gold runs short
+	    BankTarget=900000                       ; ...until the bank holds this much
+	    Limit=0                                 ; most of each consumable per run (0 = no limit)
+	    CheckHourly=true
+	    [ConsCrafterArms]
+	    Res Scrolls=3.5                         ; armbraces a 250 stack sells for
+#ce ==============================================================================================================================
+
+Global Const $GC_I_CRAFT_WORKING_GOLD = 20000 ; gold kept carried for trades
+Global Const $GC_I_CRAFT_ECTO_STACK = 200 ; ectos carried for selling, withdrawn in one go
+Global Const $GC_I_CRAFT_RECHECK_MS = 3600000, $GC_I_CRAFT_RECHECK_MIN_GAP_MS = 600000
+
+Global $g_i_Craft_Limit = 0, $g_i_Craft_BankTarget = 900000
+Global $g_f_Craft_EctoPerArm = 26, $g_f_Craft_ArmsPerStack = 5, $g_f_Craft_MinProfit = 20
+Global $g_i_Craft_EctoPrice = 0, $g_a_Craft_LotPrice[5] = [0, 0, 0, 0, 0], $g_f_Craft_LoggedProfit = -99999
+Global $g_i_Craft_Made = 0, $g_i_Craft_ItemMade = 0, $g_i_Craft_GoldSpent = 0, $g_i_Craft_EctosSold = 0, $g_i_Craft_GoldFromEctos = 0
+Global $g_s_Craft_Current = ""
+Global $g_h_Craft_NextRun = 0, $g_i_Craft_WaitMs = 0 ; hourly re-check: a run is due once TimerDiff($g_h_Craft_NextRun) >= $g_i_Craft_WaitMs
+
+#Region Settings
+Func Craft_Setting($a_s_Key, $a_v_Default)
+	Return IniRead(Supply_ConfigPath(), "ConsCrafter", $a_s_Key, $a_v_Default)
+EndFunc
+
+Func Craft_SettingOn($a_s_Key, $a_b_Default)
+	Return StringLower(Craft_Setting($a_s_Key, $a_b_Default ? "true" : "false")) = "true"
+EndFunc
+#EndRegion Settings
+
+#Region Farm entry points
+; Called by Encounter Hub when starting, restarting, or resuming this farm.
+Func Craft_Setup()
+	Friend_SetOfflineStatus()
+	If Map_GetMapID() <> $GC_I_SUPPLY_EMBARK Then
+		AddOns_Out("[CRAFT] Travelling to Embark Beach")
+		If Not Craft_ToEmbark() Then Return SetError(1, 0, False)
+	EndIf
+	AddOns_Out("[CRAFT] Ready at Embark Beach")
+	Return True
+EndFunc
+
+Func Craft_ToEmbark()
+	If Map_GetMapID() = $GC_I_SUPPLY_EMBARK Then Return True
+	If Not Map_TravelTo($GC_I_SUPPLY_EMBARK, 0, 0, 0, True) Then Return FailHeartbeat("Travel to Embark Beach timed out")
+	Sleep(1000)
+	Return IsAlive("Travel to Embark Beach")
+EndFunc
+
+; A pause of any kind ends crafting the way ConsCrafter's Stop button does.
+Func Craft_Stopping()
+	$g_b_SupplyStop = $g_b_PauseRequested Or $g_b_ForcePauseRequested Or Supply_ManualRequestPending()
+	Return $g_b_SupplyStop
+EndFunc
+
+; One main-loop pass: wait out the hourly restock window, or run once.
+Func Craft_Main()
+	AddOns_PurgeHook()
+	If $g_h_Craft_NextRun <> 0 Then
+		If Not Craft_SettingOn("CheckHourly", True) Then
+			$g_h_Craft_NextRun = 0
+		ElseIf TimerDiff($g_h_Craft_NextRun) < $g_i_Craft_WaitMs Then
+			; Short naps so Pause, Trade Mode and Buy Cons are picked up within a second.
+			Local $l_h_Nap = TimerInit()
+			While TimerDiff($l_h_Nap) < 15000 And TimerDiff($g_h_Craft_NextRun) < $g_i_Craft_WaitMs
+				If Craft_Stopping() Then Return True
+				Sleep(500)
+			WEnd
+			If TimerDiff($g_h_Craft_NextRun) < $g_i_Craft_WaitMs Then Return True
+			AddOns_Out("[CRAFT] Hourly check: running again to see if the traders restocked")
+		EndIf
+	EndIf
+	$g_h_Craft_NextRun = 0
+
+	AddOns_Out("[CRAFT] Starting run #" & ($g_i_Count_Runs + 1))
+	Local $l_h_Start = TimerInit()
+	$g_h_Runtime = $l_h_Start
+	Local $l_s_Result = Craft_Run()
+	$g_i_Count_Runs += 1
+	If @error Then $g_i_Count_Fails += 1
+	If $l_s_Result = "stop requested" Then Return True ; the main loop pauses next
+
+	If Craft_SettingOn("CheckHourly", True) Then
+		Local $l_i_Wait = $GC_I_CRAFT_RECHECK_MS - TimerDiff($l_h_Start)
+		If $l_i_Wait < $GC_I_CRAFT_RECHECK_MIN_GAP_MS Then $l_i_Wait = $GC_I_CRAFT_RECHECK_MIN_GAP_MS
+		$g_i_Craft_WaitMs = $l_i_Wait
+		$g_h_Craft_NextRun = TimerInit()
+		AddOns_Out("[CRAFT] Check every hour: next run at " & Craft_ClockIn($l_i_Wait) & " (waiting for trader restock)")
+	Else
+		AddOns_Out("[CRAFT] Run finished and Check every hour is off; the bot is now paused")
+		$g_b_PauseRequested = True
+	EndIf
+	Return True
+EndFunc
+
+; Wall-clock time $ms from now, as HH:MM.
+Func Craft_ClockIn($a_i_Ms)
+	Local $l_i_Mins = @HOUR * 60 + @MIN + Ceiling($a_i_Ms / 60000)
+	Return StringFormat("%02d:%02d", Mod(Floor($l_i_Mins / 60), 24), Mod($l_i_Mins, 60))
+EndFunc
+#EndRegion Farm entry points
+
+#Region Run
+Func Craft_TotalGold()
+	Return Item_GetInventoryInfo("GoldCharacter") + Item_GetInventoryInfo("GoldStorage")
+EndFunc
+
+Func Craft_Gold($a_i_Gold)
+	Return StringRegExpReplace(String(Int($a_i_Gold)), "(\d)(?=(\d{3})+$)", "$1,") & "g"
+EndFunc
+
+Func Craft_Num($a_f)
+	Return StringFormat("%.1f", $a_f)
+EndFunc
+
+; Returns the reason the run ended; @error = 1 when it could not start or work at all.
+Func Craft_Run()
+	Local $l_b_SellEctos = Craft_SettingOn("SellEctos", True)
+	$g_f_Craft_EctoPerArm = Number(Craft_Setting("EctoPerArmbrace", "26"))
+	$g_f_Craft_MinProfit = Number(Craft_Setting("MinProfitEctos", "20"))
+	$g_i_Craft_Limit = Int(Craft_Setting("Limit", "0"))
+	$g_i_Craft_BankTarget = Int(Craft_Setting("BankTarget", "900000"))
+	If $g_i_Craft_BankTarget > 1000000 Then $g_i_Craft_BankTarget = 1000000
+	If $g_f_Craft_EctoPerArm <= 0 Then
+		AddOns_Out("[CRAFT] Set the ectos per armbrace in Farm Options > ConsCrafter first")
+		Return SetError(1, 0, "no ecto value")
+	EndIf
+
+	; The checked consumables, top first, that can reach the minimum profit at all.
+	Local $l_as_Listed = StringSplit(Craft_Setting("Items", "Res Scrolls"), "|", 2)
+	Local $l_as_Items[4], $l_af_Arms[4], $l_i_N = 0
+	For $l_s_Item In $l_as_Listed
+		$l_s_Item = StringStripWS($l_s_Item, 3)
+		If $l_s_Item = "" Or $l_i_N >= 4 Then ContinueLoop
+		Local $l_f_Arms = Number(IniRead(Supply_ConfigPath(), "ConsCrafterArms", $l_s_Item, "0"))
+		Local $l_i_M = 0, $l_s_Npc = "", $l_ai_Need[5], $l_i_Batch = 1
+		If Not Supply_Recipe($l_s_Item, $l_i_M, $l_s_Npc, $l_ai_Need, $l_i_Batch) Then
+			AddOns_Out("[CRAFT] Skipping unknown consumable " & $l_s_Item)
+		ElseIf $l_f_Arms <= 0 Then
+			AddOns_Out("[CRAFT] Skipping " & $l_s_Item & ": set how many armbraces a 250 stack sells for")
+		ElseIf $g_f_Craft_EctoPerArm * $l_f_Arms <= $g_f_Craft_MinProfit Then
+			AddOns_Out("[CRAFT] Skipping " & $l_s_Item & ": a stack sells for " & Craft_Num($g_f_Craft_EctoPerArm * $l_f_Arms) & " ectos, which can never beat the minimum profit of " & Craft_Num($g_f_Craft_MinProfit))
+		Else
+			$l_as_Items[$l_i_N] = $l_s_Item
+			$l_af_Arms[$l_i_N] = $l_f_Arms
+			$l_i_N += 1
+		EndIf
+	Next
+	If $l_i_N = 0 Then
+		AddOns_Out("[CRAFT] Nothing to craft: check at least one consumable and set its armbraces per stack in Farm Options > ConsCrafter")
+		Return SetError(1, 0, "nothing to craft")
+	EndIf
+
+	$g_i_Craft_Made = 0
+	$g_i_Craft_GoldSpent = 0
+	$g_i_Craft_EctosSold = 0
+	$g_i_Craft_GoldFromEctos = 0
+	$g_i_Craft_EctoPrice = 0
+	$g_s_Craft_Current = ""
+	Local $l_s_Plan = ""
+	For $i = 0 To $l_i_N - 1
+		$l_s_Plan &= ($i ? ", then " : "") & $l_as_Items[$i] & " (" & $l_af_Arms[$i] & "a)"
+	Next
+	AddOns_Out("[CRAFT] Crafting " & $l_s_Plan & ($g_i_Craft_Limit > 0 ? ", up to " & $g_i_Craft_Limit & " each" : "") & "; armbrace = " & Craft_Num($g_f_Craft_EctoPerArm) & _
+		" ectos; each moves on below " & Craft_Num($g_f_Craft_MinProfit) & " ectos profit per stack" & _
+		($l_b_SellEctos ? "; when gold runs out, selling ectos until the bank has " & Craft_Gold($g_i_Craft_BankTarget) : "; ectos will not be sold"))
+
+	Local $l_s_Reason = "", $l_b_Ready = True
+	If Not Craft_ToEmbark() Then $l_s_Reason = "could not travel to Embark Beach"
+	If $l_s_Reason = "" And Not Craft_PriceEcto($l_b_SellEctos) Then $l_s_Reason = "could not get an ecto price from Argus (are there ectos in the bags or storage?)"
+	If $l_s_Reason <> "" Then $l_b_Ready = False
+
+	Local $l_s_Done = ""
+	If $l_b_Ready Then
+		For $i = 0 To $l_i_N - 1
+			If Craft_Stopping() Then
+				$l_s_Reason = "stop requested"
+				ExitLoop
+			EndIf
+			$g_s_Craft_Current = $l_as_Items[$i]
+			$g_f_Craft_ArmsPerStack = $l_af_Arms[$i]
+			$g_i_Craft_ItemMade = 0
+			$g_f_Craft_LoggedProfit = -99999
+			For $m = 0 To 4
+				$g_a_Craft_LotPrice[$m] = 0
+			Next
+			AddOns_Out("[CRAFT] == " & $l_as_Items[$i] & " (" & ($i + 1) & " of " & $l_i_N & "), a stack sells for " & $l_af_Arms[$i] & "a = " & Craft_Num($g_f_Craft_EctoPerArm * $l_af_Arms[$i]) & " ectos")
+			$l_s_Reason = ""
+			While $l_s_Reason = ""
+				If Not $g_b_Heartbeat Then
+					$l_s_Reason = "lost the game connection"
+					ExitLoop
+				EndIf
+				$l_s_Reason = Craft_Cycle($l_as_Items[$i], $l_b_SellEctos)
+				SupplyStats_Update()
+			WEnd
+			Craft_StoreLeftovers($l_as_Items[$i])
+			AddOns_Out("[CRAFT] " & $l_as_Items[$i] & " done: " & $l_s_Reason & ". Crafted " & $g_i_Craft_ItemMade & ".")
+			$l_s_Done &= ($l_s_Done = "" ? "" : ", ") & $g_i_Craft_ItemMade & " " & $l_as_Items[$i]
+			If Craft_IsFatal($l_s_Reason) Then ExitLoop
+			If $i < $l_i_N - 1 Then AddOns_Out("[CRAFT] Moving on to " & $l_as_Items[$i + 1])
+		Next
+	EndIf
+	Craft_StoreEctos()
+	$g_s_Craft_Current = ""
+	$g_b_SupplyStop = False
+	Local $l_s_Why = ($l_b_Ready And Not Craft_IsFatal($l_s_Reason)) ? ($l_i_N > 1 ? "all checked consumables are done" : $l_s_Reason) : $l_s_Reason
+	AddOns_Out("[CRAFT] Finished: " & $l_s_Why & ". Crafted " & ($l_s_Done = "" ? "nothing" : $l_s_Done) & ", spent " & Craft_Gold($g_i_Craft_GoldSpent) & " on materials" & _
+		($g_i_Craft_EctosSold > 0 ? ", sold " & $g_i_Craft_EctosSold & " ecto(s) for " & Craft_Gold($g_i_Craft_GoldFromEctos) : "") & ".")
+	If $l_s_Reason = "stop requested" Then Return "stop requested"
+	If Not $l_b_Ready Then Return SetError(1, 0, $l_s_Why)
+	Return $l_s_Why
+EndFunc
+
+; Reasons that end the whole run rather than moving on to the next consumable.
+Func Craft_IsFatal($a_s_Reason)
+	Return $a_s_Reason = "stop requested" Or $a_s_Reason = "lost the game connection" Or StringInStr($a_s_Reason, "could not reach") > 0 Or _
+		StringInStr($a_s_Reason, "could not get back") > 0 Or StringInStr($a_s_Reason, "cannot carry") > 0 Or StringInStr($a_s_Reason, "ecto selling is off") > 0
+EndFunc
+
+; Free bag space: materials go to their material-storage slot first, then full stacks go to the regular storage
+; tabs. Returns True when at least one bag slot was freed.
+Func Craft_Stash(ByRef $a_ai_Need)
+	Local $l_i_Before = AddOns_GetEmptyInventorySlotCount()
+	For $i = 0 To 4
+		If $a_ai_Need[$i] = 0 Then ContinueLoop
+		Supply_DepositMatStorage(Supply_MatModel($i))
+		AddOns_DepositItemsToStorage(Supply_MatModel($i), -1, 1, True, False)
+	Next
+	Sleep(200)
+	Return AddOns_GetEmptyInventorySlotCount() > $l_i_Before
+EndFunc
+
+; Items the owned materials (bags + storage) can make.
+Func Craft_UnitsOwned(ByRef $a_ai_Need)
+	Local $l_i_Units = -1
+	For $i = 0 To 4
+		If $a_ai_Need[$i] = 0 Then ContinueLoop
+		Local $l_i_U = Floor(Supply_MatOwned($i) / $a_ai_Need[$i])
+		If $l_i_Units < 0 Or $l_i_U < $l_i_Units Then $l_i_Units = $l_i_U
+	Next
+	Return $l_i_Units < 0 ? 0 : $l_i_Units
+EndFunc
+
+; One cycle: buy materials until the bags and storage are full (or Shad runs out, the gold runs out, the limit is
+; reached), then make a single trip to the crafter and craft everything. Returns "" to continue, or why to stop.
+Func Craft_Cycle($a_s_Item, $a_b_SellEctos)
+	Local $l_i_Model = 0, $l_s_Npc = "", $need[5], $l_i_Batch = 1
+	If Not Supply_Recipe($a_s_Item, $l_i_Model, $l_s_Npc, $need, $l_i_Batch) Then Return "unknown consumable " & $a_s_Item
+	If Craft_Stopping() Then Return "stop requested"
+	If $g_i_Craft_Limit > 0 And $g_i_Craft_ItemMade >= $g_i_Craft_Limit Then Return "reached the limit of " & $g_i_Craft_Limit
+
+	; Buy in chunks of about one 250-stack of the largest material (10 Res Scrolls, 5 of the others), so the
+	; materials stay balanced and the trader quote stays cached within a chunk.
+	Local $l_i_MaxNeed = 0
+	For $i = 0 To 4
+		If $need[$i] > $l_i_MaxNeed Then $l_i_MaxNeed = $need[$i]
+	Next
+	Local $l_i_Chunk = Floor($GC_I_SUPPLY_STACK / $l_i_MaxNeed)
+	If $l_i_Chunk < 1 Then $l_i_Chunk = 1
+	Local $l_i_MaxUnits = ($g_i_Craft_Limit > 0) ? $g_i_Craft_Limit - $g_i_Craft_ItemMade : 1000000
+
+	Local $l_ai_Owned[5], $l_ai_Bought[5]
+	For $i = 0 To 4
+		$l_ai_Owned[$i] = ($need[$i] = 0) ? 0 : Supply_MatOwned($i)
+		$l_ai_Bought[$i] = 0
+	Next
+	Local $l_i_Units = Craft_UnitsOwned($need)
+	If $l_i_Units > $l_i_MaxUnits Then $l_i_Units = $l_i_MaxUnits
+	Local $l_s_Stop = "", $l_b_Full = False, $l_i_Lots = 0, $l_b_Talked = False
+
+	; 1. Buy until full.
+	While $l_i_Units < $l_i_MaxUnits And $l_s_Stop = "" And Not $l_b_Full
+		Local $l_i_Target = $l_i_Units + $l_i_Chunk
+		If $l_i_Target > $l_i_MaxUnits Then $l_i_Target = $l_i_MaxUnits
+		For $i = 0 To 4
+			If $need[$i] = 0 Then ContinueLoop
+			Local $l_i_Missing = $need[$i] * $l_i_Target - $l_ai_Owned[$i] - $l_ai_Bought[$i] * $GC_I_SUPPLY_TRADER_LOT
+			Local $l_i_LotsNow = ($l_i_Missing > 0) ? Ceiling($l_i_Missing / $GC_I_SUPPLY_TRADER_LOT) : 0
+			For $j = 1 To $l_i_LotsNow
+				If Craft_Stopping() Then
+					$l_s_Stop = "stop requested"
+					ExitLoop 2
+				EndIf
+				If Not $l_b_Talked Then
+					If Not Supply_Talk("Shad") Then
+						$l_s_Stop = "could not reach Shad"
+						ExitLoop 2
+					EndIf
+					$l_b_Talked = True
+					; Price every material first so the profit is known before spending anything.
+					For $m = 0 To 4
+						If $need[$m] = 0 Then ContinueLoop
+						Local $l_i_Q = Supply_QuoteBuy(Supply_MatModel($m))
+						If $l_i_Q > 0 Then $g_a_Craft_LotPrice[$m] = $l_i_Q
+					Next
+					$l_s_Stop = Craft_ProfitGate($need)
+					If $l_s_Stop <> "" Then ExitLoop 2
+				EndIf
+				; Keep two bag slots free: move materials to storage, or stop buying when it is full.
+				If AddOns_GetEmptyInventorySlotCount() <= 2 Then
+					If Not Craft_Stash($need) Then
+						AddOns_Out("[CRAFT] Bags and storage are full; going to craft")
+						$l_b_Full = True
+						ExitLoop 2
+					EndIf
+					If Not Supply_Talk("Shad") Then
+						$l_s_Stop = "could not get back to Shad"
+						ExitLoop 2
+					EndIf
+				EndIf
+				; Shad gives no quote to a character who can't pay, so make sure there is gold first: enough in total
+				; for the fees owed plus a working float, and the float carried.
+				If Craft_TotalGold() < $GC_I_SUPPLY_CRAFT_FEE * $l_i_Target + $GC_I_CRAFT_WORKING_GOLD Then
+					If Not $a_b_SellEctos Then
+						$l_s_Stop = "out of gold (ecto selling is off)"
+						ExitLoop 2
+					EndIf
+					If Not Craft_RefreshGold($g_i_Craft_BankTarget + $GC_I_CRAFT_WORKING_GOLD, $need) Or Craft_TotalGold() < $GC_I_SUPPLY_CRAFT_FEE * $l_i_Target + $GC_I_CRAFT_WORKING_GOLD Then
+						$l_s_Stop = Craft_ProfitGate($need)
+						If $l_s_Stop = "" Then $l_s_Stop = "out of gold and no more ectos could be sold"
+						ExitLoop 2
+					EndIf
+					If Not Supply_Talk("Shad") Then
+						$l_s_Stop = "could not get back to Shad"
+						ExitLoop 2
+					EndIf
+				EndIf
+				If Item_GetInventoryInfo("GoldCharacter") < $GC_I_CRAFT_WORKING_GOLD / 2 Then Supply_KeepGold($GC_I_CRAFT_WORKING_GOLD)
+				Local $l_i_Quote = Supply_QuoteBuy(Supply_MatModel($i))
+				If $l_i_Quote <= 0 Then
+					If Supply_Talk("Shad") Then $l_i_Quote = Supply_QuoteBuy(Supply_MatModel($i))
+				EndIf
+				If $l_i_Quote <= 0 Then
+					$l_s_Stop = "Shad has no " & Supply_MatName($i) & " for sale (out of stock)"
+					ExitLoop 2
+				EndIf
+				$g_a_Craft_LotPrice[$i] = $l_i_Quote
+				$l_s_Stop = Craft_ProfitGate($need)
+				If $l_s_Stop <> "" Then ExitLoop 2
+				; Gold for this lot plus the crafting fees of everything bought so far.
+				Local $l_i_FeeReserve = $GC_I_SUPPLY_CRAFT_FEE * $l_i_Target
+				If Craft_TotalGold() - $l_i_Quote < $l_i_FeeReserve Then
+					If Not $a_b_SellEctos Then
+						$l_s_Stop = "out of gold (ecto selling is off)"
+						ExitLoop 2
+					EndIf
+					; Sell enough for about five more chunks so Argus isn't visited for every lot...
+					Local $l_i_Goal = $l_i_FeeReserve + $GC_I_SUPPLY_CRAFT_FEE * $l_i_Chunk * 5 + $l_i_Quote * Ceiling($l_i_MaxNeed * $l_i_Chunk / $GC_I_SUPPLY_TRADER_LOT) * 2 * 5
+					; ...and at least enough to put the bank target in the bank (about 20k stays carried).
+					If $g_i_Craft_BankTarget + 20000 > $l_i_Goal Then $l_i_Goal = $g_i_Craft_BankTarget + 20000
+					If Not Craft_RefreshGold($l_i_Goal, $need) Then
+						$l_s_Stop = Craft_ProfitGate($need)
+						If $l_s_Stop = "" Then $l_s_Stop = "out of gold and no more ectos could be sold"
+						ExitLoop 2
+					EndIf
+					If Not Supply_Talk("Shad") Then
+						$l_s_Stop = "could not get back to Shad"
+						ExitLoop 2
+					EndIf
+					$l_i_Quote = Supply_QuoteBuy(Supply_MatModel($i))
+					If $l_i_Quote <= 0 Or Craft_TotalGold() - $l_i_Quote < $l_i_FeeReserve Then
+						$l_s_Stop = Craft_ProfitGate($need)
+						If $l_s_Stop = "" Then $l_s_Stop = "out of gold"
+						ExitLoop 2
+					EndIf
+				EndIf
+				If Not Supply_KeepGold($l_i_Quote) Then
+					$l_s_Stop = "cannot carry " & Craft_Gold($l_i_Quote) & " for the next lot"
+					ExitLoop 2
+				EndIf
+				Supply_PaceTrade()
+				Supply_TraderBuy()
+				$l_ai_Bought[$i] += 1
+				$l_i_Lots += 1
+				$g_i_Craft_GoldSpent += $l_i_Quote
+			Next
+		Next
+		If $l_s_Stop = "" And Not $l_b_Full Then $l_i_Units = $l_i_Target
+	WEnd
+	; Wait for the last purchases to land, then count what is really owned.
+	If $l_i_Lots > 0 Then
+		Sleep(1500)
+		Local $l_h_T = TimerInit(), $l_b_Arrived
+		Do
+			Sleep(250)
+			$l_b_Arrived = True
+			For $i = 0 To 4
+				If $need[$i] > 0 And Supply_MatOwned($i) < $l_ai_Owned[$i] + $l_ai_Bought[$i] * $GC_I_SUPPLY_TRADER_LOT Then $l_b_Arrived = False
+			Next
+		Until $l_b_Arrived Or TimerDiff($l_h_T) > 5000
+		If Not $l_b_Arrived Then AddOns_Out("[CRAFT] Some purchases have not arrived yet; crafting what is there")
+		AddOns_Out("[CRAFT] Bought " & $l_i_Lots & " lot(s) of materials")
+	EndIf
+
+	; 2. One trip to the crafter: craft everything the materials cover.
+	Local $l_i_K = Craft_UnitsOwned($need)
+	If $l_i_K > $l_i_MaxUnits Then $l_i_K = $l_i_MaxUnits
+	If $l_i_K > 0 Then
+		Local $l_i_Made = Supply_CraftBulk($a_s_Item, $l_i_K)
+		$g_i_Craft_Made += $l_i_Made
+		$g_i_Craft_ItemMade += $l_i_Made
+		If $l_i_Made = 0 And $l_s_Stop = "" Then $l_s_Stop = "crafting failed (see above)"
+		If $l_i_Made > 0 And StringLeft($l_s_Stop, 6) = "profit" And Craft_UnitsOwned($need) > 0 Then $l_s_Stop = "" ; more in storage: next cycle crafts it
+	ElseIf $l_s_Stop = "" Then
+		$l_s_Stop = $l_b_Full ? "bags and storage are full" : "not enough materials for one " & $a_s_Item
+	EndIf
+
+	; 3. Crafted items go to storage.
+	If Supply_Count($l_i_Model) > 0 Then
+		AddOns_DepositItemsToStorage($l_i_Model, -1, -1, True, False)
+		Supply_WaitGone($l_i_Model, 0, 2000)
+	EndIf
+	Return $l_s_Stop
+EndFunc
+
+; Sell ectos to Argus until bank + carried gold reaches $target. Ectos come from the bags, then from storage.
+; Returns True when gold went up.
+Func Craft_RefreshGold($a_i_Target, ByRef $a_ai_Need)
+	; Never sell an ecto below the price that still leaves the minimum profit.
+	Local $l_i_MinEcto = Craft_BreakEvenEcto($a_ai_Need)
+	Local $l_i_Ecto = $GC_I_MODELID_GLOB_OF_ECTOPLASM
+	Local $l_i_Before = Craft_TotalGold()
+	AddOns_Out("[CRAFT] Gold " & Craft_Gold($l_i_Before) & " is short of " & Craft_Gold($a_i_Target) & "; selling ectos at " & Craft_Gold($l_i_MinEcto) & " or more")
+	While Craft_TotalGold() < $a_i_Target And Not Craft_Stopping()
+		; Carry a working stack of ectos: top the bags up to about 200 in one withdrawal.
+		If Supply_Count($l_i_Ecto) < 20 Then
+			Local $l_i_Got = Supply_WithdrawMat($l_i_Ecto, $GC_I_CRAFT_ECTO_STACK - Supply_Count($l_i_Ecto))
+			If $l_i_Got > 0 Then AddOns_Out("[CRAFT] Took " & $l_i_Got & " ecto(s) from storage")
+			If Supply_Count($l_i_Ecto) = 0 Then
+				AddOns_Out("[CRAFT] No ectos left in the bags or storage")
+				ExitLoop
+			EndIf
+		EndIf
+		Local $l_i_Round = Craft_TotalGold(), $l_i_Carried = Supply_Count($l_i_Ecto)
+		If Not Supply_SellEctos($l_i_MinEcto, $a_i_Target) Then ExitLoop
+		Local $l_i_Sold = $l_i_Carried - Supply_Count($l_i_Ecto)
+		$g_i_Craft_EctosSold += $l_i_Sold
+		$g_i_Craft_GoldFromEctos += Craft_TotalGold() - $l_i_Round
+		If $g_i_SupplyEctoQuote > 0 Then $g_i_Craft_EctoPrice = $g_i_SupplyEctoQuote
+		If $l_i_Sold = 0 Then ExitLoop ; price below the minimum, or gold is capped
+	WEnd
+	Return Craft_TotalGold() > $l_i_Before
+EndFunc
+#EndRegion Run
+
+#Region Profit
+; Gold to make one 250 stack at Shad's current lot prices, plus the crafting fees; 0 while unpriced.
+Func Craft_StackCost(ByRef $a_ai_Need)
+	Local $l_f_Each = $GC_I_SUPPLY_CRAFT_FEE
+	For $i = 0 To 4
+		If $a_ai_Need[$i] = 0 Then ContinueLoop
+		If $g_a_Craft_LotPrice[$i] <= 0 Then Return 0
+		$l_f_Each += $a_ai_Need[$i] * $g_a_Craft_LotPrice[$i] / $GC_I_SUPPLY_TRADER_LOT
+	Next
+	Return $l_f_Each * $GC_I_SUPPLY_STACK
+EndFunc
+
+; Lowest ecto price that still leaves the minimum profit per stack.
+Func Craft_BreakEvenEcto(ByRef $a_ai_Need)
+	Local $l_f_Cost = Craft_StackCost($a_ai_Need), $l_f_Spare = $g_f_Craft_EctoPerArm * $g_f_Craft_ArmsPerStack - $g_f_Craft_MinProfit
+	If $l_f_Cost = 0 Or $l_f_Spare <= 0 Then Return 1
+	Return Ceiling($l_f_Cost / $l_f_Spare)
+EndFunc
+
+; Recompute the profit per stack (logged when it moves by an ecto or more). Returns "" or the reason to stop buying.
+Func Craft_ProfitGate(ByRef $a_ai_Need)
+	Local $l_f_Cost = Craft_StackCost($a_ai_Need)
+	If $l_f_Cost = 0 Or $g_i_Craft_EctoPrice <= 0 Then Return ""
+	Local $l_f_Value = $g_f_Craft_EctoPerArm * $g_f_Craft_ArmsPerStack
+	Local $l_f_CostEctos = $l_f_Cost / $g_i_Craft_EctoPrice, $l_f_Profit = $l_f_Value - $l_f_CostEctos
+	If Abs($l_f_Profit - $g_f_Craft_LoggedProfit) >= 1 Then
+		AddOns_Out("[CRAFT] " & $g_s_Craft_Current & ": profit " & ($l_f_Profit >= 0 ? "+" : "") & Craft_Num($l_f_Profit) & " ectos (" & StringFormat("%.2f", $l_f_Profit / $g_f_Craft_EctoPerArm) & "a) per stack" & _
+			" | cost " & Craft_Gold($l_f_Cost / $GC_I_SUPPLY_STACK) & " each = " & Craft_Num($l_f_CostEctos) & " ectos/stack | ecto " & Craft_Gold($g_i_Craft_EctoPrice) & _
+			" | stack sells for " & Craft_Num($l_f_Value) & " ectos")
+		$g_f_Craft_LoggedProfit = $l_f_Profit
+	EndIf
+	If $l_f_Profit < $g_f_Craft_MinProfit Then Return "profit fell to " & Craft_Num($l_f_Profit) & " ectos per stack (minimum " & Craft_Num($g_f_Craft_MinProfit) & "); stopped buying and crafted what was owned"
+	Return ""
+EndFunc
+
+; Get Argus's current offer for one ecto (takes ectos from storage if none are carried).
+Func Craft_PriceEcto($a_b_SellEctos)
+	Local $l_i_Ecto = $GC_I_MODELID_GLOB_OF_ECTOPLASM
+	If Supply_Count($l_i_Ecto) = 0 Then Supply_WithdrawMat($l_i_Ecto, $a_b_SellEctos ? $GC_I_CRAFT_ECTO_STACK : 1)
+	If Supply_Count($l_i_Ecto) = 0 Then Return False
+	If Not Supply_Talk("Argus") Then Return False
+	Local $l_i_Q = Supply_EctoQuote()
+	If $l_i_Q <= 0 And Supply_Talk("Argus") Then $l_i_Q = Supply_EctoQuote()
+	If $l_i_Q <= 0 Then Return False
+	$g_i_Craft_EctoPrice = $l_i_Q
+	AddOns_Out("[CRAFT] Argus pays " & Craft_Gold($l_i_Q) & " per ecto")
+	Return True
+EndFunc
+#EndRegion Profit
+
+#Region Storage
+; After each consumable: its crafted items and leftover materials into storage.
+Func Craft_StoreLeftovers($a_s_Item)
+	Local $l_i_Model = 0, $l_s_Npc = "", $l_ai_Need[5], $l_i_Batch = 1
+	If Not Supply_Recipe($a_s_Item, $l_i_Model, $l_s_Npc, $l_ai_Need, $l_i_Batch) Then Return
+	For $i = 0 To 4
+		If $l_ai_Need[$i] = 0 Or Supply_BagCount(Supply_MatModel($i)) = 0 Then ContinueLoop
+		Supply_DepositMatStorage(Supply_MatModel($i))
+		If Supply_Count(Supply_MatModel($i)) > 0 Then AddOns_DepositItemsToStorage(Supply_MatModel($i), -1, -1, True, False)
+	Next
+	If Supply_Count($l_i_Model) > 0 Then AddOns_DepositItemsToStorage($l_i_Model, -1, -1, True, False)
+EndFunc
+
+; End of the run: unsold ectos carried for selling go back to storage, and spare gold to the bank.
+Func Craft_StoreEctos()
+	Local $l_i_Ecto = $GC_I_MODELID_GLOB_OF_ECTOPLASM
+	If Supply_Count($l_i_Ecto) > 0 Then
+		Supply_DepositMatStorage($l_i_Ecto)
+		If Supply_Count($l_i_Ecto) > 0 Then AddOns_DepositItemsToStorage($l_i_Ecto, -1, -1, True, False)
+	EndIf
+	Supply_KeepGold()
+EndFunc
+#EndRegion Storage
+#EndRegion ConsCrafter farm
