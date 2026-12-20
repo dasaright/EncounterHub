@@ -159,6 +159,13 @@ def install_desktop():
 def main():
     if os.name != 'nt':
         raise SystemExit('Encounter Hub requires Windows.')
+    if '--remote' in sys.argv:
+        # The window for a hub on another PC: no bots run here, so no administrator rights and no single-hub lock.
+        if getattr(sys, 'frozen', False):
+            prefer_updated_modules()
+        if str(ROOT) not in sys.path:sys.path.insert(0,str(ROOT))
+        import importlib
+        importlib.import_module('qt_app').run_remote();return
     if elevate():
         return
     if getattr(sys, 'frozen', False):
