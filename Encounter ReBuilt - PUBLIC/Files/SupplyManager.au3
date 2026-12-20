@@ -1134,17 +1134,24 @@ EndFunc
 ; Called by Encounter Hub when starting, restarting, or resuming this farm.
 Func Craft_Setup()
 	Friend_SetOfflineStatus()
-	If Map_GetMapID() <> $GC_I_SUPPLY_EMBARK Then
-		AddOns_Out("[CRAFT] Travelling to Embark Beach")
+	If Not Craft_AtEmbarkUS() Then
+		AddOns_Out("[CRAFT] Travelling to Embark Beach (American English district)")
 		If Not Craft_ToEmbark() Then Return SetError(1, 0, False)
 	EndIf
 	AddOns_Out("[CRAFT] Ready at Embark Beach")
 	Return True
 EndFunc
 
+; ConsCrafter works from Embark Beach in the American English district (lowest ping from the US); a character that logs in
+; at Embark Beach in another district (Europe English, say) travels over.
+Func Craft_AtEmbarkUS()
+	Return Map_GetMapID() = $GC_I_SUPPLY_EMBARK And Map_GetCharacterInfo("Region") = $GC_I_DISTRICT_REGION_AMERICA _
+		And Map_GetCharacterInfo("Language") = $GC_I_DISTRICT_LANGUAGE_ENGLISH
+EndFunc
+
 Func Craft_ToEmbark()
-	If Map_GetMapID() = $GC_I_SUPPLY_EMBARK Then Return True
-	If Not Map_TravelTo($GC_I_SUPPLY_EMBARK, 0, 0, 0, True) Then Return FailHeartbeat("Travel to Embark Beach timed out")
+	If Craft_AtEmbarkUS() Then Return True
+	If Not Map_TravelTo($GC_I_SUPPLY_EMBARK, $GC_I_DISTRICT_LANGUAGE_ENGLISH, $GC_I_DISTRICT_REGION_AMERICA, 0, True) Then Return FailHeartbeat("Travel to Embark Beach timed out")
 	Sleep(1000)
 	Return IsAlive("Travel to Embark Beach")
 EndFunc
