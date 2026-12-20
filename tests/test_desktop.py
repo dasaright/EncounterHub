@@ -467,6 +467,11 @@ class QtDesktop(unittest.TestCase):
         w.account_record(key)['farm']='ConsCrafter';session['next_craft_totals']=0
         w.sync_craft_totals(key,session)
         self.assertEqual(w.monitor_events.get_nowait(),(key,'status','Res Scrolls: 1,188  Essence: 0  Armor: 235  Grail: 0'))
+        info=w.remote_bot_info(key,set())
+        self.assertEqual(info['farm'],'ConsCrafter')
+        self.assertEqual(info['crafted'],{'Res Scrolls':1188,'Essence':0,'Armor':235,'Grail':0})
+        w.account_record(key)['farm']='Ministerial'
+        self.assertNotIn('crafted',w.remote_bot_info(key,set()))
 
     def test_farm_options_normalize(self):
         from qt_app import normalize_farm_options
