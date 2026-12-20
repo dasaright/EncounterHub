@@ -1969,19 +1969,23 @@ CONSCRAFTER_DEFAULTS={'order':['Res Scrolls','Essence of Celerity','Armor of Sal
 CRAFT_SHORT={'Res Scrolls':'Res Scrolls','Essence of Celerity':'Essence','Armor of Salvation':'Armor','Grail of Might':'Grail'}
 
 
-def craft_totals_text(path):
-    """Status text from a ConsCrafter bot's Log\\crafted_<character>.ini: 'Res Scrolls: 120  Essence: 0 …'; '' if none."""
+def craft_totals(path):
+    """All-time totals from a ConsCrafter bot's Log\\crafted_<character>.ini, {'Res Scrolls':120,…}; {} if none."""
     import configparser
     ini=configparser.ConfigParser(interpolation=None)
     try:
-        if not ini.read(path,encoding='utf-8') or not ini.has_section('Totals'):return ''
-    except (OSError,configparser.Error,UnicodeDecodeError):return ''
-    parts=[]
+        if not ini.read(path,encoding='utf-8') or not ini.has_section('Totals'):return {}
+    except (OSError,configparser.Error,UnicodeDecodeError):return {}
+    totals={}
     for item,short in CRAFT_SHORT.items():
-        try:count=int(ini['Totals'].get(item,'0') or 0)
-        except ValueError:count=0
-        parts.append(f'{short}: {count:,}')
-    return '  '.join(parts)
+        try:totals[short]=int(ini['Totals'].get(item,'0') or 0)
+        except ValueError:totals[short]=0
+    return totals
+
+
+def craft_totals_text(path):
+    """Status text: 'Res Scrolls: 120  Essence: 0 …'; '' if none."""
+    return '  '.join(f'{short}: {count:,}' for short,count in craft_totals(path).items())
 
 
 def normalize_conscrafter(saved=None):
@@ -3002,6 +3006,12 @@ class Desktop(QMainWindow):
         return bot_log_state(self.exe.parent/'Log'/(self.tree.set(name,'character')+'.log'))
 
     def remote_bot_info(self,name,running):
+        info=self.remote_bot_state(name,running)
+        if self.account_record(name).get('farm')=='ConsCrafter':
+            info['farm']='ConsCrafter';info['crafted']=craft_totals(self.craft_totals_path(name))
+        return info
+
+    def remote_bot_state(self,name,running):
         character=self.tree.set(name,'character') or self.account_label(name)
         if name not in running:return {'character':character,'running':False,'state':'stopped','run':None,'last':'','status':self.tree.set(name,'status')}
         state,run,last=self.remote_log_state(name)
@@ -3180,8 +3190,12 @@ class Desktop(QMainWindow):
         s['next_craft_totals']=time.monotonic()+10
         if self.account_record(name).get('farm')!='ConsCrafter':return
         character=s.get('character') or self.session_character(name)
-        text=craft_totals_text(self.exe.parent/'Log'/('crafted_'+self.supply_file_key(character)+'.ini'))
+        text=craft_totals_text(self.craft_totals_path(name,character))
         if text:self.report(name,'status',text)
+
+    def craft_totals_path(self,name,character=None):
+        character=character or (self.sessions.get(name) or {}).get('character') or self.session_character(name)
+        return self.exe.parent/'Log'/('crafted_'+self.supply_file_key(character)+'.ini')
 
     def remote_handlers(self):
         rows=lambda names:[n for n in (names if isinstance(names,list) else []) if isinstance(n,str) and n in self.rows]  # noqa: E731
