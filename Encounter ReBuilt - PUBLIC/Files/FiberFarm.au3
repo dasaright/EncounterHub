@@ -16,7 +16,7 @@
 
 	Config\farms.ini (written by Encounter Hub):
 	    [Farms]
-	    <character name>=Fiber | Ministerial
+	    <character name>=Fiber | Vaettir | Kournans | ConsCrafter | Ministerial
 #ce ==============================================================================================================================
 
 Global Const $GC_S_FARM_INI = @ScriptDir & "\Config\farms.ini"
@@ -52,6 +52,8 @@ Func Farm_Name()
 			Return "Vaettir"
 		Case "kournans"
 			Return "Kournans"
+		Case "conscrafter"
+			Return "ConsCrafter"
 	EndSwitch
 	Return "Ministerial"
 EndFunc
@@ -83,6 +85,8 @@ Func Farm_SetupFunc()
 			Return "Vaettir_Setup"
 		Case "Kournans"
 			Return "Kournans_Setup"
+		Case "ConsCrafter"
+			Return "Craft_Setup"
 	EndSwitch
 	Return "SetupEncounter"
 EndFunc
