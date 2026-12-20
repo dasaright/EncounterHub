@@ -2774,7 +2774,8 @@ Func CreateTradeSet()
         $l_m_TradeSet[$GC_I_MODELID_MINISTERIAL_COMMENDATION] = $GC_I_EXTRAID_ANY
     EndIf
 
-	If $l_b_EctoChecked Then
+	; ConsCrafter accounts keep their ectos: they are its working capital for buying materials.
+	If $l_b_EctoChecked And Farm_Name() <> "ConsCrafter" Then
         $l_m_TradeSet[$GC_I_MODELID_GLOB_OF_ECTOPLASM] = $GC_I_EXTRAID_ANY
     EndIf
 
