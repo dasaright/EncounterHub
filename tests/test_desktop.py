@@ -325,6 +325,45 @@ class QtDesktop(unittest.TestCase):
         self.assertTrue(call('GET','/job')[1]['finished'])
         w.sessions.clear();self.assertEqual(call('POST','/trade')[0],409)
 
+    def test_remote_window_mirrors_and_drives_the_hub(self):
+        import time
+        from qt_app import RemoteServer,RemoteDesktop,RemoteHub,QtDialogs
+        w=self.window;token='r'*32
+        w.remote=RemoteServer('127.0.0.1',0,token);self.addCleanup(w.remote.close)
+        sent=[];w.command=lambda command,names=None:sent.append((command,list(names or [])))
+        launched=[];w.launch=lambda names:launched.append(list(names))
+        with patch.dict(os.environ,{'LOCALAPPDATA':self.temp.name}):
+            remote=RemoteDesktop(RemoteHub(f'http://127.0.0.1:{w.remote.port}',token),{'url':'x','token':token})
+        self.addCleanup(remote.close)
+        def pump(until,limit=10):
+            deadline=time.monotonic()+limit
+            while not until() and time.monotonic()<deadline:w.remote_tick();self.app.processEvents();time.sleep(0.02)
+            self.assertTrue(until())
+        pump(lambda:'Character One' in remote.row_widgets)
+        widgets=remote.row_widgets['Character One']
+        self.assertEqual(widgets['farm'].currentText(),'Ministerial');self.assertTrue(remote.connected)
+        self.assertEqual(remote.state['logins']['Character One'].keys(),{'gw_exe','email'})
+        with patch.dict(os.environ,{'LOCALAPPDATA':self.temp.name}):
+            widgets['check'].click()
+            remote.bulk_command('Trade Mode')
+            pump(lambda:sent==[('Trade Mode',['Character One'])])
+            remote.bulk('launch');pump(lambda:launched==[['Character One']])
+            widgets['pause'].click();pump(lambda:('Pause',['Character One']) in sent)
+            remote.call('save_guest_invite','Taco');pump(lambda:w.settings.get('gh_guest_name')=='Taco')
+            remote.call('save_guest_invite','not a name 123');pump(lambda:'Sending' not in remote.notice.text())
+            self.assertEqual(w.settings['gh_guest_name'],'Taco')
+            widgets['farm'].setCurrentText('Fiber');pump(lambda:w.row_widgets['Character One']['farm'].currentText()=='Fiber')
+            pump(lambda:remote.state.get('rows') and remote.state['rows'][0]['farm']['value']=='Fiber')
+        holder={}
+        def unknown():
+            try:remote.client.call('nope')
+            except OSError as exc:holder['error']=str(exc)
+        thread=threading.Thread(target=unknown);thread.start();pump(lambda:not thread.is_alive())
+        self.assertIn('unknown method',holder['error'])
+        bad=RemoteHub(f'http://127.0.0.1:{w.remote.port}','wrong'*8)
+        with self.assertRaises(OSError):bad.state()
+        self.assertIsNone(QtDialogs.capture)
+
     def test_remote_api_stop(self):
         import threading,time,urllib.request,urllib.error
         from qt_app import RemoteServer

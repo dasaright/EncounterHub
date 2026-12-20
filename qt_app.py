@@ -2225,14 +2225,25 @@ class FarmOptionsDialog(QDialog):
 
 
 class QtDialogs:
+    # While a remote window's call runs, messages are collected for it instead of popping up on an unattended hub,
+    # and questions count as yes (the remote window asked its user before sending the call).
+    capture=None
     @staticmethod
-    def askyesno(title,text):return QMessageBox.question(None,title,text)==QMessageBox.StandardButton.Yes
+    def askyesno(title,text):
+        if QtDialogs.capture is not None:return True
+        return QMessageBox.question(None,title,text)==QMessageBox.StandardButton.Yes
     @staticmethod
-    def showinfo(title,text):QMessageBox.information(None,title,text)
+    def showinfo(title,text):
+        if QtDialogs.capture is not None:QtDialogs.capture.append(text);return
+        QMessageBox.information(None,title,text)
     @staticmethod
-    def showwarning(title,text):QMessageBox.warning(None,title,text)
+    def showwarning(title,text):
+        if QtDialogs.capture is not None:QtDialogs.capture.append(text);return
+        QMessageBox.warning(None,title,text)
     @staticmethod
-    def showerror(title,text):QMessageBox.critical(None,title,text)
+    def showerror(title,text):
+        if QtDialogs.capture is not None:QtDialogs.capture.append(text);return
+        QMessageBox.critical(None,title,text)
 
 class TableAdapter:
     def __init__(self,desktop):self.desktop=desktop;self.hidden={}
@@ -2402,7 +2413,9 @@ class RemoteServer:
     Built on plain sockets: the frozen hub build does not bundle http.server, socketserver or hmac. Idle cost is one
     blocked accept (2 s timeout so close() is quick). Each request is handed to the hub's GUI thread through
     self.calls and answered from there, so hub state is only ever touched on its own thread."""
-    ROUTES={('GET','/status'),('GET','/job'),('POST','/trade'),('POST','/resume'),('POST','/stop'),('POST','/start')}
+    ROUTES={('GET','/status'),('GET','/job'),('POST','/trade'),('POST','/resume'),('POST','/stop'),('POST','/start'),
+        ('GET','/state'),('POST','/call')}
+    MAX_BODY=262144  # Supply Manager / Farm Options settings travel in one /call
 
     def __init__(self,host,port,token):
         import socket
@@ -2450,7 +2463,7 @@ class RemoteServer:
             if not self.same(headers.get('authorization','').encode('utf-8'),self.token):return self.answer(conn,401,{'error':'unauthorized'})
             route=(parts[0].upper(),parts[1].split('?')[0].rstrip('/'))
             if route not in self.ROUTES:return self.answer(conn,404,{'error':'unknown endpoint'})
-            try:length=min(4096,max(0,int(headers.get('content-length','0') or 0)))
+            try:length=min(self.MAX_BODY,max(0,int(headers.get('content-length','0') or 0)))
             except ValueError:length=0
             while len(body)<length:
                 chunk=conn.recv(4096)
@@ -2573,8 +2586,15 @@ class Desktop(QMainWindow):
             QtDialogs.showinfo('Add Accounts','Stop active account sessions before adding new accounts.');return
         dialog=AddAccountsDialog(self)
         if dialog.exec()!=QDialog.DialogCode.Accepted:return
-        records=dialog.records()
-        if not records:return
+        self.apply_new_accounts(dialog.records())
+
+    def apply_new_accounts(self,records):
+        """Validate and write new account logins (from Add Accounts here, or a remote window)."""
+        records=[{key:str(record.get(key,'') or '') for key in ('character','gw_exe','email','password')}
+                 for record in (records or []) if isinstance(record,dict)]
+        if not records:return False
+        if any(self.account_busy(key) for key in self.rows):
+            QtDialogs.showinfo('Add Accounts','Stop active account sessions before adding new accounts.');return False
         try:
             # Validate the whole batch before writing any new sections.
             known={name.casefold() for names in self.account_characters.values() for name in names}
@@ -2599,9 +2619,11 @@ class Desktop(QMainWindow):
             for record in records:record['protected_password']=protect_account_password(record['password'])
             self.write_new_accounts(records)
         except (OSError,ValueError) as exc:
-            QtDialogs.showerror('Could not add accounts',str(exc));return
+            QtDialogs.showerror('Could not add accounts',str(exc));return False
         self.load_names();self.save()
         self.notice.setText(f'Added {len(records)} account character(s). Configure each farm and profession in the hub.')
+        return True
+
     def remove_account(self):
         if not self.account_characters:return
         dialog=RemoveAccountDialog(self,self.account_characters)
@@ -2617,9 +2639,17 @@ class Desktop(QMainWindow):
             'Permanently remove '+label+' and all '+str(len(names))+' character(s)?\n\n'+
             ', '.join(names)+'\n\nThis removes their characters.ini entries and saved Encounter Hub account/character settings.'):
             return
+        self.apply_remove_account(key)
+
+    def apply_remove_account(self,key):
+        names=list(self.account_characters.get(key,[]))
+        if not names:return False
+        if self.account_busy(key):
+            QtDialogs.showinfo('Remove Account','Stop this account session before removing the account.');return False
+        label=self.account_label(key)
         try:remove_character_sections(self.characters_ini(),names)
         except (OSError,ValueError) as exc:
-            QtDialogs.showerror('Could not remove account',str(exc));return
+            QtDialogs.showerror('Could not remove account',str(exc));return False
         self.settings.get('accounts',{}).pop(key,None)
         self.settings['account_order']=[item for item in self.settings.get('account_order',[]) if item!=key]
         self.settings.get('account_supply_profiles',{}).pop(key,None)
@@ -2627,16 +2657,22 @@ class Desktop(QMainWindow):
         for name in names:self.settings.get('characters',{}).pop(name,None)
         self.load_names();self.save()
         self.notice.setText('Removed account '+label+' and '+str(len(names))+' character(s).')
+        return True
 
     def edit_account(self):
         if not self.account_characters:return
         dialog=EditAccountDialog(self,self.account_characters)
         if dialog.exec()!=QDialog.DialogCode.Accepted:return
-        values=dialog.values();key=values['key']
-        if not key:return
+        self.apply_edit_account(dialog.values())
+
+    def apply_edit_account(self,values):
+        if not isinstance(values,dict):return False
+        key=values.get('key')
+        if key not in self.account_characters:return False
         if self.account_busy(key):
-            QtDialogs.showinfo('Edit Account','Stop this account session before editing its login details.');return
-        exe=Path(values['gw_exe']);email=values['email']
+            QtDialogs.showinfo('Edit Account','Stop this account session before editing its login details.');return False
+        exe=Path(str(values.get('gw_exe','') or ''));email=str(values.get('email','') or '').strip()
+        values={**values,'password':str(values.get('password','') or '')}
         try:
             if not exe.is_absolute() or exe.name.casefold()!='gw.exe':raise ValueError('Select a valid absolute path to Gw.exe.')
             if not exe.is_file() or not exe.with_name('Gw.dat').is_file():raise ValueError(f'Gw.exe and Gw.dat must both exist in {exe.parent}.')
@@ -2654,7 +2690,8 @@ class Desktop(QMainWindow):
                 if key in self.checked:self.checked.remove(key);self.checked.add(new_key)
             self.load_names();self.save()
             self.notice.setText(f'Updated account login for {len(names)} character(s).')
-        except (OSError,ValueError) as exc:QtDialogs.showerror('Could not edit account',str(exc))
+            return True
+        except (OSError,ValueError) as exc:QtDialogs.showerror('Could not edit account',str(exc));return False
 
     def update_account_login(self,names,email,exe,password):
         path=self.characters_ini();text,encoding=read_ini_text(path);lines=text.splitlines(keepends=True)
@@ -2959,11 +2996,116 @@ class Desktop(QMainWindow):
                     elif route==('GET','/job'):reply=(200,self.remote_job_report())
                     elif route==('POST','/stop'):reply=self.remote_stop(payload)
                     elif route==('POST','/start'):reply=self.remote_launch(payload)
+                    elif route==('GET','/state'):reply=(200,self.remote_state())
+                    elif route==('POST','/call'):reply=self.remote_call(payload)
                     else:reply=self.remote_start('trade' if route[1]=='/trade' else 'running')
                 except Exception as exc:reply=(500,{'error':str(exc)})
                 result.put(reply)
         try:self.remote_follow_up()
         except Exception as exc:self.remote_job={};self.notice.setText('Remote follow-up failed: '+str(exc))
+
+    # ----- Remote window: another PC shows this hub and drives it (EncounterHub.exe --remote) ------------------------
+    REMOTE_ROW_ACTIONS=('pause','resume','trade','stop','launch','buycons')
+    REMOTE_COMMANDS=('Pause','Force Pause','Resume','Trade Mode','Open Lockboxes')
+
+    def remote_state(self):
+        """Everything the hub window shows, for a remote window to draw the same table, dialogs and Characters tab."""
+        try:sections=parse_characters(read_ini_text(self.characters_ini())[0])
+        except OSError:sections={}
+        rows=[]
+        for key in sorted(self.rows,key=lambda n:self.rows[n]):
+            widgets=self.row_widgets.get(key,{})
+            row={'key':key,'label':self.account_label(key),'running':self.account_busy(key),'checked':key in self.checked,
+                 'character_text':self.tree.set(key,'character')}
+            for column in ('status','command','storage','res_scrolls','cons'):row[column]=self.tree.set(key,column)
+            for column in ('character','farm','automatic','manual'):
+                combo=widgets.get(column)
+                if combo is not None:
+                    row[column]={'value':combo.currentText(),'items':[combo.itemText(i) for i in range(combo.count())],
+                                 'enabled':combo.isEnabled(),'tip':combo.toolTip()}
+            for column in ('render','ontop'):
+                box=widgets.get(column)
+                if box is not None:row[column]={'checked':box.isChecked(),'enabled':box.isEnabled()}
+            for column in self.REMOTE_ROW_ACTIONS:
+                button=widgets.get(column)
+                if button is not None:row[column]={'text':button.text(),'enabled':button.isEnabled()}
+            rows.append(row)
+        logins={}
+        for key,names in self.account_characters.items():
+            record=sections.get(names[0],{}) if names else {}
+            logins[key]={'gw_exe':record.get('filepath',''),'email':record.get('email','')}  # never the password
+        characters=[]
+        for key,names in self.account_characters.items():
+            for name in sorted(names):
+                characters.append({'name':name,'profession':self.character_profession(name),'account':key,
+                                   'label':self.account_label(key),'used':[farm for farm in FARMS if self.row_character(key,farm)==name]})
+        return {'version':engine.VERSION,'notice':self.notice.text(),'path':str(self.exe),
+                'update':{'available':bool(self.update_available),'busy':bool(self.busy_update)},
+                'rows':rows,'accounts':{key:self.account_label(key) for key in self.account_characters},
+                'account_characters':self.account_characters,'logins':logins,'characters':characters,
+                'settings':{'supply':normalize_config(self.settings.get('supply',{})),
+                            'farm_options':normalize_farm_options(self.settings.get('farm_options',{})),
+                            'gh_guest_name':self.settings.get('gh_guest_name','')}}
+
+    def remote_set_combo(self,key,column,value):
+        """Pick a row dropdown value as if clicked here; the dropdown's own handler saves it."""
+        combo=self.row_widgets.get(key,{}).get(column)
+        if column not in ('character','farm','automatic','manual') or combo is None or combo.findText(str(value))<0:return False
+        if not combo.isEnabled():
+            self.notice.setText(self.account_label(key)+': that setting is locked while the bot runs.');return False
+        combo.setCurrentText(str(value));return True
+
+    def remote_rename(self,key,text):
+        widget=self.row_widgets.get(key,{}).get('account')
+        if widget is None or not str(text).strip():return False
+        widget.setText(str(text).strip());self.rename_account(key,str(text));return True
+
+    def remote_handlers(self):
+        rows=lambda names:[n for n in (names if isinstance(names,list) else []) if isinstance(n,str) and n in self.rows]  # noqa: E731
+        is_row=lambda name:isinstance(name,str) and name in self.rows  # noqa: E731
+        def launch(names):
+            names=rows(names);self.launch(names);return bool(names)
+        def stop(names):
+            names=rows(names);self.stop(names);return bool(names)
+        def command(name,names):
+            if name not in self.REMOTE_COMMANDS:return False
+            self.command(name,rows(names));return True
+        def row_action(name,key):
+            if not is_row(name) or key not in self.REMOTE_ROW_ACTIONS:return False
+            self.row_action(name,key);return True
+        def checkbox(name,key,checked):
+            if not is_row(name) or key not in ('render','ontop'):return False
+            self.checkbox(name,key,bool(checked));return True
+        def saved(function,*kinds):
+            def run(*args):
+                if len(args)!=len(kinds) or not all(isinstance(a,k) for a,k in zip(args,kinds)):return False
+                result=function(*args);return result is not False
+            return run
+        return {'launch':launch,'stop':stop,'command':command,'row_action':row_action,'checkbox':checkbox,
+                'set_combo':lambda key,column,value:is_row(key) and self.remote_set_combo(key,column,value),
+                'rename_account':lambda key,text:is_row(key) and self.remote_rename(key,text),
+                'save_supply_config':saved(self.save_supply_config,dict),
+                'save_farm_options':saved(self.save_farm_options,dict,dict),
+                'save_guest_invite':lambda name:clean_guest_name(name) is not None and self.save_guest_invite(clean_guest_name(name)) is None,
+                'set_profession':saved(self.set_profession,str,str),
+                'add_character':saved(lambda name,profession,key:self.add_character(name,profession,key),str,str,str),
+                'remove_character':saved(lambda key,name:self.remove_character(key,name,confirm=False),str,str),
+                'add_accounts':saved(self.apply_new_accounts,list),
+                'edit_account':saved(self.apply_edit_account,dict),
+                'remove_account':saved(self.apply_remove_account,str),
+                'check_update':lambda:self.check_update() is None,
+                'update_now':lambda:self.update_now() is None}
+
+    def remote_call(self,payload):
+        method=payload.get('method');args=payload.get('args',[])
+        if not isinstance(args,list):return 400,{'error':'args must be a list'}
+        handler=self.remote_handlers().get(method)
+        if handler is None:return 404,{'error':'unknown method: '+str(method)}
+        messages=[];QtDialogs.capture=messages
+        try:result=handler(*args)
+        except TypeError as exc:return 400,{'error':'bad arguments for '+str(method)+': '+str(exc)}
+        finally:QtDialogs.capture=None
+        return 200,{'ok':result is not False,'notice':self.notice.text(),'messages':messages}
 
     def account_label(self,key):
         return self.settings.get('accounts',{}).get(key,{}).get('label') or key
@@ -3586,3 +3728,418 @@ def run(status):
     icon_path=write_app_icon(ROOT)
     threading.Thread(target=refresh_shortcut_icons,args=(icon_path,),daemon=True).start()
     window=Desktop(status);window.show();app.exec()
+
+
+# ----- Remote window: this PC shows and drives a hub on another PC (EncounterHub.exe --remote) ----------------------
+def remote_client_path():
+    return Path(os.environ.get('LOCALAPPDATA',str(Path.home())))/'EncounterHub'/'remote_client.json'
+
+
+def load_remote_client():
+    """{"url": "http://<laptop>:8765", "token": "...", "selected": [...], "column_widths": {...}}; the token is secret."""
+    try:data=json.loads(remote_client_path().read_text('utf-8'))
+    except (OSError,ValueError):data={}
+    return data if isinstance(data,dict) else {}
+
+
+def save_remote_client(data):
+    path=remote_client_path();path.parent.mkdir(parents=True,exist_ok=True)
+    temporary=path.with_suffix('.tmp');temporary.write_text(json.dumps(data,indent=2),'utf-8');os.replace(temporary,path)
+
+
+class RemoteHub:
+    """Client for another hub's remote API: GET /state and POST /call, with the shared Bearer token."""
+    def __init__(self,url,token):
+        import urllib.request
+        self.url=str(url).rstrip('/');self.token=str(token)
+        self.opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))  # tailnet addresses never go via a proxy
+
+    def request(self,method,path,payload=None,timeout=20):
+        import urllib.request,urllib.error
+        data=json.dumps(payload).encode('utf-8') if payload is not None else (b'' if method=='POST' else None)
+        request=urllib.request.Request(self.url+path,data=data,method=method,
+            headers={'Authorization':'Bearer '+self.token,'Content-Type':'application/json'})
+        try:
+            with self.opener.open(request,timeout=timeout) as response:return json.loads(response.read().decode('utf-8'))
+        except urllib.error.HTTPError as exc:
+            try:detail=json.loads(exc.read().decode('utf-8')).get('error')
+            except (ValueError,AttributeError,OSError):detail=None
+            raise OSError(detail or 'HTTP '+str(exc.code)) from exc
+        except urllib.error.URLError as exc:raise OSError(str(exc.reason)) from exc
+        except (TimeoutError,ValueError) as exc:raise OSError(str(exc) or 'timed out') from exc
+
+    def state(self):return self.request('GET','/state')
+
+    def call(self,method,*args):return self.request('POST','/call',{'method':method,'args':list(args)})
+
+
+class RemoteConnectDialog(QDialog):
+    def __init__(self,parent,config):
+        super().__init__(parent)
+        self.setWindowTitle('Connect to a remote Encounter Hub');self.resize(520,180)
+        layout=QVBoxLayout(self);form=QFormLayout();layout.addLayout(form)
+        self.url=QLineEdit(config.get('url',''));self.url.setPlaceholderText('http://<laptop Tailscale IP>:8765');form.addRow('Hub address',self.url)
+        self.token=QLineEdit(config.get('token',''));self.token.setEchoMode(QLineEdit.EchoMode.Password)
+        self.token.setPlaceholderText('Token= from the remote hub\'s Encounter ReBuilt\\Config\\remote.ini');form.addRow('Token',self.token)
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Save|QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept);buttons.rejected.connect(self.reject);layout.addWidget(buttons)
+
+    def values(self):return {'url':self.url.text().strip(),'token':self.token.text().strip()}
+
+
+class RemoteEditAccountDialog(EditAccountDialog):
+    """Edit Account for the remote hub: the login details come from its /state (never its passwords)."""
+    def load_account(self):
+        key=self.account.currentData()
+        if not key:return
+        login=self.parent().state.get('logins',{}).get(key,{})
+        self.exe.setText(login.get('gw_exe',''));self.email.setText(login.get('email',''));self.password.clear()
+
+
+class RemoteDesktop(QMainWindow):
+    """The Encounter Hub window for a hub running on another PC: same table, buttons and dialogs, drawn from that hub's
+    /state every couple of seconds; every click is sent to it as a /call and runs there."""
+    POLL_MS=2000
+    minimum_column=Desktop.minimum_column
+    column_resized=Desktop.column_resized
+    fit_columns=Desktop.fit_columns
+    auto_fit=Desktop.auto_fit
+
+    def resizeEvent(self,event):
+        super().resizeEvent(event)
+        if hasattr(self,'table') and not self.custom_columns:QTimer.singleShot(0,self.auto_fit)
+
+    def __init__(self,client,config,name='Laptop'):
+        super().__init__()
+        self.client=client;self.config=config;self.settings=config;self.place=name
+        self.state={};self.rows={};self.row_widgets={};self.order=[];self.account_characters={};self.characters_signature=None
+        self.checked=set(config.get('selected',[]));self.events=queue.Queue();self.fetching=False;self.connected=None;self.last_notice=None
+        self.setWindowIcon(app_icon());self.setWindowTitle('Encounter Hub — '+name);self.resize(1400,640);self.setMinimumSize(900,460)
+        self.tabs=QTabWidget();self.setCentralWidget(self.tabs)
+        central=QWidget();self.tabs.addTab(central,'Bots');outer=QVBoxLayout(central);outer.setContentsMargins(16,16,16,16);outer.setSpacing(12)
+        top=QHBoxLayout();outer.addLayout(top)
+        self.brand_icon=QLabel();self.brand_icon.setPixmap(app_icon().pixmap(40,40));top.addWidget(self.brand_icon)
+        title=QLabel('Encounter Hub — '+name);title.setStyleSheet('font-size:24px;font-weight:600;color:#52d4ba;');top.addWidget(title)
+        self.link=QLabel('Connecting…');self.link.setStyleSheet('margin-left:16px;');top.addWidget(self.link);top.addStretch()
+        updates=QVBoxLayout();top.addLayout(updates)
+        self.check_button=QPushButton('Check for Updates');self.check_button.clicked.connect(lambda:self.call('check_update'));updates.addWidget(self.check_button)
+        self.update_button=QPushButton('Update Now');self.update_button.setProperty('primary',True);self.update_button.setEnabled(False)
+        self.update_button.clicked.connect(self.update_now);updates.addWidget(self.update_button)
+        toolbar=QHBoxLayout();outer.addLayout(toolbar)
+        for text,callback in [('Add Accounts',self.add_accounts),('Edit Account',self.edit_account),('Remove Account',self.remove_account),
+                              ('Select All',lambda:self.select_all(True)),('Clear Selection',lambda:self.select_all(False)),
+                              ('Supply Manager',self.open_supply_manager),('Farm Options',self.open_farm_options),('GH Guest Inv',self.open_guest_invite)]:
+            button=QPushButton(text);button.clicked.connect(callback);toolbar.addWidget(button)
+        toolbar.addStretch();self.path_label=QLabel('');self.path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse);toolbar.addWidget(self.path_label)
+        self.table=QTableWidget(0,len(COLUMNS));self.table.setHorizontalHeaderLabels(CAPTIONS);self.table.setAlternatingRowColors(True)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers);self.table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.table.verticalHeader().setVisible(False);self.table.verticalHeader().setDefaultSectionSize(46)
+        self.table.setShowGrid(False);outer.addWidget(self.table,1)
+        header=self.table.horizontalHeader();header.setMinimumSectionSize(60)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive);header.setStretchLastSection(False)
+        saved=config.get('column_widths',{});self.custom_columns=bool(saved);self.resizing_columns=True
+        defaults=(60,120,200,125,210,245,150,140,82,82,82,82,82,105,155,145,125,110,75)
+        for index,key in enumerate(COLUMNS):
+            width=saved.get(key,defaults[index]) if isinstance(saved,dict) else defaults[index]
+            header.resizeSection(index,max(self.minimum_column(index),int(width)))
+        self.resizing_columns=False
+        self.width_save=QTimer(self);self.width_save.setSingleShot(True);self.width_save.timeout.connect(self.save)
+        header.sectionResized.connect(self.column_resized)
+        fit=QPushButton('Fit Columns');fit.clicked.connect(self.fit_columns);toolbar.insertWidget(3,fit)
+        if not self.custom_columns:QTimer.singleShot(0,self.auto_fit)
+        footer=QHBoxLayout();outer.addLayout(footer)
+        for text,callback in [('Launch Selected',lambda:self.bulk('launch')),('Pause Selected',lambda:self.bulk_command('Pause')),
+                              ('Resume Selected',lambda:self.bulk_command('Resume')),('Stop Selected',lambda:self.bulk('stop')),
+                              ('Trade Mode',lambda:self.bulk_command('Trade Mode')),('Open Lockboxes',lambda:self.bulk_command('Open Lockboxes'))]:
+            button=QPushButton(text);button.clicked.connect(callback);footer.addWidget(button)
+        footer.addStretch()
+        self.notice=QLabel('Connecting to '+client.url+' …');self.notice.setWordWrap(True);outer.addWidget(self.notice)
+        self.build_character_tab()
+        menu=self.menuBar().addMenu('Connection')
+        change=QAction('Change hub address or token…',self);change.triggered.connect(self.change_connection);menu.addAction(change)
+        refresh=QAction('Refresh now',self);refresh.triggered.connect(self.poll);menu.addAction(refresh)
+        self.timer=QTimer(self);self.timer.timeout.connect(self.drain);self.timer.start(100)
+        self.poller=QTimer(self);self.poller.timeout.connect(self.poll);self.poller.start(self.POLL_MS)
+        self.poll()
+
+    # ----- talking to the remote hub (worker threads; results come back through self.events) ------------------------
+    def poll(self):
+        if self.fetching:return
+        self.fetching=True
+        def work():
+            try:self.events.put(('state',self.client.state()))
+            except OSError as exc:self.events.put(('offline',str(exc)))
+        threading.Thread(target=work,daemon=True).start()
+
+    def call(self,method,*args,done=None):
+        self.notice.setText('Sending to the '+self.place.lower()+'…')
+        def work():
+            try:self.events.put(('called',(method,self.client.call(method,*args),done)))
+            except OSError as exc:self.events.put(('failed',(method,str(exc),done)))
+        threading.Thread(target=work,daemon=True).start()
+
+    def drain(self):
+        while True:
+            try:kind,value=self.events.get_nowait()
+            except queue.Empty:return
+            if kind=='state':
+                self.fetching=False;self.set_link(True)
+                try:self.apply_state(value)
+                except (KeyError,TypeError,ValueError) as exc:self.notice.setText('The remote hub sent an unexpected answer: '+str(exc))
+            elif kind=='offline':
+                self.fetching=False;self.set_link(False,value)
+            elif kind=='called':
+                method,result,done=value
+                messages=result.get('messages') or []
+                self.notice.setText(result.get('notice') or ('Done.' if result.get('ok') else 'The '+self.place.lower()+' did not accept that.'))
+                self.last_notice=result.get('notice')
+                if messages:QMessageBox.information(self,'Encounter Hub — '+self.place,'\n\n'.join(messages))
+                if done:done(result)
+                QTimer.singleShot(250,self.poll)
+            elif kind=='failed':
+                method,error,done=value
+                self.notice.setText('Could not send to the '+self.place.lower()+': '+error);self.set_link(False,error)
+
+    def set_link(self,up,error=''):
+        if up==self.connected and up:return
+        self.connected=up
+        if up:self.link.setText('● Connected to '+self.client.url);self.link.setStyleSheet('margin-left:16px;color:#3fb950;')
+        else:
+            self.link.setText('● Not connected');self.link.setStyleSheet('margin-left:16px;color:#f85149;')
+            self.link.setToolTip(error);self.notice.setText('Cannot reach the hub at '+self.client.url+': '+error+'. Retrying every few seconds.')
+        for widgets in self.row_widgets.values():
+            for key,widget in widgets.items():
+                if key!='check':widget.setEnabled(bool(up) and widget.property('remote_enabled') is not False)
+
+    # ----- drawing the remote state ------------------------------------------------------------------------------
+    def apply_state(self,state):
+        self.state=state
+        self.account_characters={key:list(names) for key,names in state.get('account_characters',{}).items()}
+        keys=[row['key'] for row in state.get('rows',[])]
+        if keys!=self.order:self.rebuild(state['rows'])
+        for row in state.get('rows',[]):self.update_row(row)
+        if state.get('notice') and state['notice']!=self.last_notice:self.notice.setText(state['notice']);self.last_notice=state['notice']
+        update=state.get('update',{})
+        self.update_button.setEnabled(bool(update.get('available')) and not update.get('busy'))
+        self.check_button.setEnabled(not update.get('busy'))
+        self.path_label.setText(self.place+' hub '+str(state.get('version',''))+'  ·  '+str(state.get('path','')))
+        self.refresh_character_tab()
+
+    def rebuild(self,rows):
+        self.table.setRowCount(0);self.rows.clear();self.row_widgets.clear();self.order=[row['key'] for row in rows]
+        self.checked&=set(self.order)
+        for row in rows:self.add_row(row)
+
+    def add_row(self,data):
+        key=data['key'];row=self.table.rowCount();self.table.insertRow(row);self.rows[key]=row
+        widgets={}
+        account=QLineEdit(data.get('label') or key);account.setFrame(False);account.setToolTip('Account name (click to rename)')
+        account.editingFinished.connect(lambda k=key,w=account:self.rename(k,w.text()))
+        self.table.setCellWidget(row,COLUMNS.index('account'),account);widgets['account']=account
+        for column in ('character','farm','automatic','manual'):
+            combo=QComboBox();combo.currentTextChanged.connect(lambda value,k=key,c=column:self.combo_changed(k,c,value))
+            self.table.setCellWidget(row,COLUMNS.index(column),combo);widgets[column]=combo
+        for column in ('check','render','ontop'):
+            checkbox=QCheckBox();holder=QWidget();layout=QHBoxLayout(holder);layout.setContentsMargins(4,0,4,0)
+            layout.setAlignment(Qt.AlignmentFlag.AlignCenter);layout.addWidget(checkbox)
+            self.table.setCellWidget(row,COLUMNS.index(column),holder);widgets[column]=checkbox
+            checkbox.clicked.connect(lambda checked,c=column,k=key:self.checkbox(k,c,checked))
+        widgets['check'].setChecked(key in self.checked)
+        for column in Desktop.REMOTE_ROW_ACTIONS:
+            button=QPushButton('Buy Cons' if column=='buycons' else column.title());button.setMinimumWidth(58)
+            self.table.setCellWidget(row,COLUMNS.index(column),button);widgets[column]=button
+            button.clicked.connect(lambda checked=False,c=column,k=key:self.row_action(k,c))
+        for column in ('status','command','storage','res_scrolls','cons'):self.table.setItem(row,COLUMNS.index(column),QTableWidgetItem(''))
+        self.row_widgets[key]=widgets
+
+    def update_row(self,data):
+        key=data['key'];widgets=self.row_widgets.get(key)
+        if widgets is None:return
+        row=self.rows[key]
+        for column in ('status','command','storage','res_scrolls','cons'):
+            item=self.table.item(row,COLUMNS.index(column))
+            if item and item.text()!=str(data.get(column,'')):item.setText(str(data.get(column,'')))
+        account=widgets['account']
+        if not account.hasFocus() and account.text()!=data.get('label'):account.setText(data.get('label') or key)
+        for column in ('character','farm','automatic','manual'):
+            combo=widgets[column];info=data.get(column) or {}
+            if combo.view().isVisible():continue  # the user has this list open
+            items=info.get('items') or ([data['character_text']] if column=='character' and data.get('character_text') else [])
+            with QSignalBlocker(combo):
+                if [combo.itemText(i) for i in range(combo.count())]!=items:combo.clear();combo.addItems(items)
+                if info.get('value') is not None and combo.currentText()!=info['value']:combo.setCurrentText(info['value'])
+            self.enable(combo,info.get('enabled',False));combo.setToolTip(info.get('tip',''))
+        for column in ('render','ontop'):
+            box=widgets[column];info=data.get(column) or {}
+            with QSignalBlocker(box):box.setChecked(bool(info.get('checked')))
+            self.enable(box,info.get('enabled',False))
+        for column in Desktop.REMOTE_ROW_ACTIONS:
+            button=widgets[column];info=data.get(column) or {}
+            if info.get('text') and button.text()!=info['text']:button.setText(info['text'])
+            self.enable(button,info.get('enabled',True))
+
+    def enable(self,widget,enabled):
+        widget.setProperty('remote_enabled',bool(enabled));widget.setEnabled(bool(enabled) and bool(self.connected))
+
+    # ----- actions -----------------------------------------------------------------------------------------------
+    def selected(self):return [key for key in self.order if key in self.checked]
+
+    def save(self):
+        self.config['selected']=sorted(self.checked)
+        try:save_remote_client(self.config)
+        except OSError as exc:self.notice.setText('Could not save remote window settings: '+str(exc))
+
+    def checkbox(self,key,column,checked):
+        if column=='check':
+            if checked:self.checked.add(key)
+            else:self.checked.discard(key)
+            self.save();return
+        self.row_widgets[key][column].setEnabled(False);self.call('checkbox',key,column,bool(checked))
+
+    def select_all(self,checked):
+        self.checked=set(self.order) if checked else set()
+        for widgets in self.row_widgets.values():
+            with QSignalBlocker(widgets['check']):widgets['check'].setChecked(checked)
+        self.save()
+
+    def combo_changed(self,key,column,value):
+        if value:self.call('set_combo',key,column,value)
+
+    def rename(self,key,text):
+        current=next((row.get('label') for row in self.state.get('rows',[]) if row['key']==key),None)
+        if text.strip() and text.strip()!=current:self.call('rename_account',key,text.strip())
+
+    def row_action(self,key,column):
+        if column=='stop' and not QtDialogs.askyesno('Stop bot and clients','Stop '+self.account_label(key)+' on the '+self.place.lower()+
+                                                      ', then close only its owned Guild Wars clients?'):return
+        self.call('row_action',key,column)
+
+    def bulk(self,action):
+        names=self.selected()
+        if not names:self.notice.setText('Select one or more accounts first.');return
+        if action=='stop' and not QtDialogs.askyesno('Stop bots and clients','Stop the selected bots on the '+self.place.lower()+
+                                                     ', then close only their owned Guild Wars clients?'):return
+        self.call(action,names)
+
+    def bulk_command(self,command):
+        names=self.selected()
+        if not names:self.notice.setText('Select one or more accounts first.');return
+        self.call('command',command,names)
+
+    def update_now(self):
+        if QtDialogs.askyesno('Update the '+self.place.lower()+' hub','Install the update on the '+self.place.lower()+'? Its bots keep running; '
+                              'the hub there restarts.'):self.call('update_now')
+
+    def account_label(self,key):return self.state.get('accounts',{}).get(key) or key
+
+    # ----- dialogs: the same windows as the local hub, saved on the remote hub --------------------------------------
+    def remote_settings(self):return self.state.get('settings',{})
+
+    def open_supply_manager(self):
+        if not self.state:return
+        SupplyDialog(self,self.remote_settings().get('supply',{}),lambda config:self.call('save_supply_config',normalize_config(config))).exec()
+
+    def open_farm_options(self):
+        if not self.state:return
+        FarmOptionsDialog(self,self.remote_settings().get('supply',{}),self.remote_settings().get('farm_options',{}),
+                          lambda supply,options:self.call('save_farm_options',supply,options)).exec()
+
+    def open_guest_invite(self):
+        if not self.state:return
+        GuestInviteDialog(self,self.remote_settings().get('gh_guest_name',''),lambda name:self.call('save_guest_invite',name)).exec()
+
+    def add_accounts(self):
+        if not self.state:return
+        dialog=AddAccountsDialog(self);dialog.setWindowTitle('Add Accounts on the '+self.place.lower()+' (paths are on the '+self.place.lower()+')')
+        if dialog.exec()==QDialog.DialogCode.Accepted and dialog.records():self.call('add_accounts',dialog.records())
+
+    def edit_account(self):
+        if not self.account_characters:return
+        dialog=RemoteEditAccountDialog(self,self.account_characters)
+        if dialog.exec()==QDialog.DialogCode.Accepted and dialog.values().get('key'):self.call('edit_account',dialog.values())
+
+    def remove_account(self):
+        if not self.account_characters:return
+        dialog=RemoveAccountDialog(self,self.account_characters)
+        if dialog.exec()!=QDialog.DialogCode.Accepted or not dialog.key():return
+        key=dialog.key();names=self.account_characters.get(key,[])
+        if QtDialogs.askyesno('Remove Account','Permanently remove '+self.account_label(key)+' and all '+str(len(names))+
+                              ' character(s) from the '+self.place.lower()+'?\n\n'+', '.join(names)):self.call('remove_account',key)
+
+    def change_connection(self):
+        dialog=RemoteConnectDialog(self,self.config)
+        if dialog.exec()!=QDialog.DialogCode.Accepted:return
+        values=dialog.values()
+        if not values['url'] or not values['token']:return
+        self.config.update(values);self.save();self.client=RemoteHub(values['url'],values['token']);self.connected=None;self.poll()
+
+    # ----- Characters tab ------------------------------------------------------------------------------------------
+    def build_character_tab(self):
+        page=QWidget();self.tabs.addTab(page,'Characters')
+        layout=QVBoxLayout(page);layout.setContentsMargins(16,16,16,16);layout.setSpacing(12)
+        intro=QLabel('Characters available to each account on the '+self.place.lower()+'. Farms choose their character from this list: '
+                     'Fiber plays the account\'s Ranger, Vaettir its Assassin, Kournans its Elementalist, and Ministerial its main character.')
+        intro.setWordWrap(True);layout.addWidget(intro)
+        form=QHBoxLayout();layout.addLayout(form)
+        self.new_character_name=QLineEdit();self.new_character_name.setPlaceholderText('Character name')
+        self.new_character_profession=QComboBox();self.new_character_profession.addItems(PROFESSIONS[1:])
+        self.new_character_account=QComboBox()
+        add=QPushButton('Add Character');add.setProperty('primary',True);add.clicked.connect(self.add_character)
+        self.new_character_name.returnPressed.connect(self.add_character)
+        for label,widget in (('Name',self.new_character_name),('Profession',self.new_character_profession),('Account',self.new_character_account)):
+            form.addWidget(QLabel(label));form.addWidget(widget,2 if widget is self.new_character_name else 1)
+        form.addWidget(add)
+        self.character_table=QTableWidget(0,5)
+        self.character_table.setHorizontalHeaderLabels(('Character','Profession','Account','Used by','Remove'))
+        self.character_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.character_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.character_table.verticalHeader().setVisible(False);self.character_table.verticalHeader().setDefaultSectionSize(42)
+        self.character_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(self.character_table,1)
+
+    def refresh_character_tab(self):
+        characters=self.state.get('characters',[]);accounts=self.state.get('accounts',{})
+        signature=json.dumps([characters,accounts],sort_keys=True)
+        if signature==self.characters_signature:return
+        self.characters_signature=signature
+        with QSignalBlocker(self.new_character_account):
+            current=self.new_character_account.currentData();self.new_character_account.clear()
+            for key,label in accounts.items():self.new_character_account.addItem(label,key)
+            index=self.new_character_account.findData(current)
+            if index>=0:self.new_character_account.setCurrentIndex(index)
+        self.character_table.setRowCount(0)
+        for entry in characters:
+            row=self.character_table.rowCount();self.character_table.insertRow(row)
+            self.character_table.setItem(row,0,QTableWidgetItem(entry['name']))
+            profession=QComboBox();profession.addItems(PROFESSIONS);profession.setCurrentText(entry.get('profession','Unknown'))
+            profession.currentTextChanged.connect(lambda value,n=entry['name']:self.call('set_profession',n,value))
+            self.character_table.setCellWidget(row,1,profession)
+            self.character_table.setItem(row,2,QTableWidgetItem(entry.get('label','')))
+            self.character_table.setItem(row,3,QTableWidgetItem(', '.join(entry.get('used') or []) or '—'))
+            remove=QPushButton('Remove');remove.clicked.connect(lambda checked=False,n=entry['name'],k=entry['account']:self.remove_character(k,n))
+            self.character_table.setCellWidget(row,4,remove)
+
+    def add_character(self):
+        name=self.new_character_name.text().strip();key=self.new_character_account.currentData()
+        if not CHARACTER_NAME.fullmatch(name):self.notice.setText('"'+name+'" is not a valid Guild Wars character name.');return
+        if not key:self.notice.setText('Choose an account first.');return
+        self.call('add_character',name,self.new_character_profession.currentText(),key,done=lambda result:result.get('ok') and self.new_character_name.clear())
+
+    def remove_character(self,key,name):
+        if QtDialogs.askyesno('Remove character','Remove '+name+' from the character list and characters.ini on the '+self.place.lower()+'?'):
+            self.call('remove_character',key,name)
+
+
+def run_remote():
+    """EncounterHub.exe --remote: open the window for the hub on another PC (address and token in remote_client.json)."""
+    app=QApplication.instance() or QApplication(sys.argv)
+    app.setApplicationName('Encounter Hub');app.setStyle('Fusion');app.setStyleSheet(STYLE)
+    if sys.platform=='win32':ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('EncounterHub.Remote')
+    app.setWindowIcon(app_icon())
+    config=load_remote_client()
+    if not config.get('url') or not config.get('token'):
+        dialog=RemoteConnectDialog(None,config)
+        if dialog.exec()!=QDialog.DialogCode.Accepted:return
+        config.update(dialog.values());save_remote_client(config)
+        if not config.get('url') or not config.get('token'):return
+    window=RemoteDesktop(RemoteHub(config['url'],config['token']),config,config.get('name') or 'Laptop');window.show();app.exec()
