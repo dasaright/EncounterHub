@@ -1969,18 +1969,29 @@ CONSCRAFTER_DEFAULTS={'order':['Res Scrolls','Essence of Celerity','Armor of Sal
 CRAFT_SHORT={'Res Scrolls':'Res Scrolls','Essence of Celerity':'Essence','Armor of Salvation':'Armor','Grail of Might':'Grail'}
 
 
-def craft_totals(path):
-    """All-time totals from a ConsCrafter bot's Log\\crafted_<character>.ini, {'Res Scrolls':120,…}; {} if none."""
+def craft_section(path,section):
+    """{'Res Scrolls':n,'Essence':n,'Armor':n,'Grail':n} from one section of a bot's Log ini; {} if missing."""
     import configparser
     ini=configparser.ConfigParser(interpolation=None)
     try:
-        if not ini.read(path,encoding='utf-8') or not ini.has_section('Totals'):return {}
+        if not ini.read(path,encoding='utf-8') or not ini.has_section(section):return {}
     except (OSError,configparser.Error,UnicodeDecodeError):return {}
-    totals={}
+    values={}
     for item,short in CRAFT_SHORT.items():
-        try:totals[short]=int(ini['Totals'].get(item,'0') or 0)
-        except ValueError:totals[short]=0
-    return totals
+        try:values[short]=int(ini[section].get(item,'0') or 0)
+        except ValueError:values[short]=0
+    return values
+
+
+def craft_totals(path):
+    """All-time totals from a ConsCrafter bot's Log\\crafted_<character>.ini, {'Res Scrolls':120,…}; {} if none."""
+    return craft_section(path,'Totals')
+
+
+def craft_average_costs(path):
+    """Average gold per crafted item ([Spent] / [Costed]), only for items with a recorded cost."""
+    spent,costed=craft_section(path,'Spent'),craft_section(path,'Costed')
+    return {short:round(spent.get(short,0)/count) for short,count in costed.items() if count>0}
 
 
 def craft_totals_text(path):
@@ -3021,7 +3032,9 @@ class Desktop(QMainWindow):
     def remote_bot_info(self,name,running):
         info=self.remote_bot_state(name,running)
         if self.account_record(name).get('farm')=='ConsCrafter':
-            info['farm']='ConsCrafter';info['crafted']=craft_totals(self.craft_totals_path(name))
+            path=self.craft_totals_path(name)
+            info['farm']='ConsCrafter';info['crafted']=craft_totals(path);info['avg_cost']=craft_average_costs(path)
+            info['stock']=craft_section(path.with_name('stock_'+path.name[len('crafted_'):]),'Stock')
         return info
 
     def remote_bot_state(self,name,running):

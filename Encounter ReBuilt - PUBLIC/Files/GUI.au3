@@ -957,6 +957,20 @@ Func SupplyStats_Update()
     If $l_i_Armor < $l_i_Cons Then $l_i_Cons = $l_i_Armor
     GUICtrlSetData($g_i_CtrlID_Label_ResScrolls, $l_i_ResScrolls)
     GUICtrlSetData($g_i_CtrlID_Label_Cons, $l_i_Cons)
+    ; Encounter Hub reads Log\stock_<character>.ini for Discord's !status; written only when a count changes and only once
+    ; storage is loaded (before that every count reads 0).
+    Static $l_s_LastStock = ""
+    If Map_GetMapID() = 0 Or Item_GetBagPtr($GC_I_INVENTORY_STORAGE1) = 0 Then Return
+    Local $l_s_Stock = $l_i_ResScrolls & "|" & $l_i_Essence & "|" & $l_i_Armor & "|" & $l_i_Grail
+    If $l_s_Stock = $l_s_LastStock Then Return
+    $l_s_LastStock = $l_s_Stock
+    Local $l_s_Path = @ScriptDir & "\Log\stock_" & Supply_CharacterFileKey() & ".ini"
+    DirCreate(@ScriptDir & "\Log")
+    IniWrite($l_s_Path, "Stock", "Res Scrolls", $l_i_ResScrolls)
+    IniWrite($l_s_Path, "Stock", "Essence of Celerity", $l_i_Essence)
+    IniWrite($l_s_Path, "Stock", "Armor of Salvation", $l_i_Armor)
+    IniWrite($l_s_Path, "Stock", "Grail of Might", $l_i_Grail)
+    IniWrite($l_s_Path, "Stock", "Updated", @YEAR & "-" & @MON & "-" & @MDAY & " " & @HOUR & ":" & @MIN)
 EndFunc
 
 ; #FUNCTION# ====================================================================================================================
