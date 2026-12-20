@@ -420,6 +420,40 @@ class QtDesktop(unittest.TestCase):
         with patch('qt_app.QMessageBox.warning') as warning:dialog.save_settings()
         warning.assert_called_once();self.assertNotIn('farm_options',w.settings)
 
+    def test_conscrafter_farm_settings_reach_supply_ini_and_farms_ini(self):
+        import configparser
+        from PySide6.QtCore import Qt
+        from qt_app import FarmOptionsDialog,normalize_conscrafter
+        w=self.window;key='Character One'
+        self.assertEqual(normalize_conscrafter({'order':['Grail of Might','bogus'],'selected':['Grail of Might','x'],'arms':{'Res Scrolls':'2.5'},
+            'bank_target':5_000_000,'limit':-3})['order'][0],'Grail of Might')
+        normal=normalize_conscrafter({'selected':['Grail of Might'],'bank_target':5_000_000,'limit':-3,'arms':{'Res Scrolls':'x'}})
+        self.assertEqual((normal['selected'],normal['bank_target'],normal['limit'],normal['arms']['Res Scrolls']),(['Grail of Might'],1_000_000,0,5.0))
+        dialog=FarmOptionsDialog(w,w.settings.get('supply',{}),w.settings.get('farm_options',{}),w.save_farm_options)
+        tabs=dialog.findChild(__import__('PySide6.QtWidgets',fromlist=['QTabWidget']).QTabWidget)
+        self.assertIn('ConsCrafter',[tabs.tabText(i) for i in range(tabs.count())])
+        first=dialog.craft_list.takeItem(0);dialog.craft_list.addItem(first)  # Res Scrolls dragged to the bottom
+        for i in range(dialog.craft_list.count()):dialog.craft_list.item(i).setCheckState(Qt.CheckState.Checked)
+        dialog.craft_arms['Grail of Might'].setValue(2.5);dialog.craft_profit.setValue(0);dialog.craft_hourly.setChecked(False)
+        dialog.save_settings()
+        craft=w.settings['farm_options']['ConsCrafter']
+        self.assertEqual(craft['order'][-1],'Res Scrolls');self.assertEqual(craft['selected'],craft['order'])
+        supply=configparser.ConfigParser();supply.read(w.exe.parent/'Config'/'supply.ini')
+        self.assertEqual(supply['ConsCrafter']['Items'],'Essence of Celerity|Armor of Salvation|Grail of Might|Res Scrolls')
+        self.assertEqual((supply['ConsCrafter']['MinProfitEctos'],supply['ConsCrafter']['CheckHourly']),('0','false'))
+        self.assertEqual(supply['ConsCrafterArms']['grail of might'],'2.5')
+        # ConsCrafter plays the account's main character, which stays selectable.
+        w.add_character('Second Character','Ranger',key)
+        w.row_widgets[key]['farm'].setCurrentText('ConsCrafter')
+        self.assertTrue(w.row_widgets[key]['character'].isEnabled())
+        w.row_widgets[key]['character'].setCurrentText('Second Character')
+        self.assertEqual(w.row_character(key),'Second Character')
+        farms=configparser.ConfigParser();farms.optionxform=str;farms.read(w.exe.parent/'Config'/'farms.ini')
+        self.assertEqual(farms['Farms']['Second Character'],'ConsCrafter')
+        log=w.exe.parent/'Log';log.mkdir(exist_ok=True);(log/'Second Character.log').write_text('[10:00] [CRAFT] Starting run #1\n'*3)
+        result=w.bot_log(key,50)
+        self.assertEqual(result['character'],'Second Character');self.assertIn('[CRAFT] Starting run #1',result['text'])
+
     def test_farm_options_normalize(self):
         from qt_app import normalize_farm_options
         result=normalize_farm_options({'pcons':['28436',99,'x',28436],'Vaettir':{'event_items_only':0,'golds':'Melt'}})

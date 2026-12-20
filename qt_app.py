@@ -15,7 +15,7 @@ from PySide6.QtCore import Qt, QTimer, QSignalBlocker, QByteArray, QBuffer, QIOD
 from PySide6.QtGui import QIcon, QPixmap, QImageReader, QAction
 from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,
     QCheckBox,QComboBox,QTableWidget,QTableWidgetItem,QHeaderView,QAbstractItemView,QFileDialog,QMessageBox,QLineEdit,QTabWidget,
-    QDialog,QFormLayout,QGroupBox,QSpinBox,QListWidget,QListWidgetItem,QScrollArea,QDialogButtonBox)
+    QDialog,QFormLayout,QGroupBox,QSpinBox,QListWidget,QListWidgetItem,QScrollArea,QDialogButtonBox,QDoubleSpinBox,QPlainTextEdit)
 import app_main as engine
 from supervisor import ensure, RemoteProcess, command_line
 from supply_manager import SupplyDialog, normalize_config, PROFILES, MARKET_FILE, read_market_prices, apply_market_prices
@@ -1913,7 +1913,9 @@ COLUMNS=('check','account','character','farm','status','command','render','ontop
 CAPTIONS=('Select','Account','Character','Farm','Bot Status','Command','Disable Rendering','Always on Top','Pause','Resume','Trade','Stop','Launch','Buy Cons','Automatically Craft','Manually Craft','Put in Storage','Res Scrolls','Cons')
 FLEXIBLE=('character','status','command')
 # Farm routines the bot can run. The bot reads each character's farm from Config\farms.ini.
-FARMS=('Ministerial','Fiber','Vaettir','Kournans')
+FARMS=('Ministerial','Fiber','Vaettir','Kournans','ConsCrafter')
+# Farms that play the account's main character (any profession); the others are profession-locked.
+SELECTABLE_FARMS=('Ministerial','ConsCrafter')
 PROFESSIONS=('Unknown','Warrior','Ranger','Monk','Necromancer','Mesmer','Elementalist','Assassin','Ritualist','Paragon','Dervish')
 # Farms that need a specific profession pick that account's character of that profession (Character Manager).
 # Ministerial runs on the account's main character.
@@ -1958,6 +1960,35 @@ FARM_OPTION_KEYS={'salvage_dragon_root':'SalvageDragonRoot','golds':'Golds','eve
     'pickup_mesmer_tomes':'PickUpMesmerTomes'}
 
 
+CRAFT_ITEMS=('Essence of Celerity','Grail of Might','Armor of Salvation','Res Scrolls')
+CONSCRAFTER_DEFAULTS={'order':['Res Scrolls','Essence of Celerity','Armor of Salvation','Grail of Might'],'selected':['Res Scrolls'],
+    'arms':{'Res Scrolls':5.0,'Essence of Celerity':0.0,'Armor of Salvation':0.0,'Grail of Might':0.0},
+    'ecto_per_arm':26.0,'min_profit':20.0,'sell_ectos':True,'bank_target':900000,'limit':0,'check_hourly':True}
+
+
+def normalize_conscrafter(saved=None):
+    """ConsCrafter farm settings (Farm Options > ConsCrafter): consumables in priority order, which are checked,
+    armbraces a 250 stack sells for, and the profit/gold rules of the standalone ConsCrafter."""
+    saved=saved if isinstance(saved,dict) else {}
+    def number(key,low,high,kind=float):
+        try:value=kind(saved.get(key,CONSCRAFTER_DEFAULTS[key]))
+        except (TypeError,ValueError):value=CONSCRAFTER_DEFAULTS[key]
+        return min(high,max(low,value))
+    order=[item for item in (saved.get('order') if isinstance(saved.get('order'),list) else []) if item in CRAFT_ITEMS]
+    order=list(dict.fromkeys(order+[item for item in CONSCRAFTER_DEFAULTS['order'] if item not in order]))
+    chosen=saved.get('selected',CONSCRAFTER_DEFAULTS['selected'])
+    selected=[item for item in order if isinstance(chosen,list) and item in chosen]
+    raw=saved.get('arms') if isinstance(saved.get('arms'),dict) else {}
+    arms={}
+    for item in CRAFT_ITEMS:
+        try:arms[item]=min(1000.0,max(0.0,float(raw.get(item,CONSCRAFTER_DEFAULTS['arms'][item]))))
+        except (TypeError,ValueError):arms[item]=CONSCRAFTER_DEFAULTS['arms'][item]
+    return {'order':order,'selected':selected,'arms':arms,'ecto_per_arm':number('ecto_per_arm',0.0,1000.0),
+            'min_profit':number('min_profit',-1000.0,1000.0),'sell_ectos':bool(saved.get('sell_ectos',True)),
+            'bank_target':number('bank_target',0,1_000_000,int),'limit':number('limit',0,1_000_000,int),
+            'check_hourly':bool(saved.get('check_hourly',True))}
+
+
 def normalize_farm_options(options=None):
     """settings.json farm_options: the global pcon pickup list plus per-farm options.
     Fiber's Res Scroll settings stay in the supply config."""
@@ -1978,6 +2009,7 @@ def normalize_farm_options(options=None):
             if key=='golds':values[key]=value if value in GOLDS_MODES else default
             else:values[key]=bool(value)
         result[farm]=values
+    result['ConsCrafter']=normalize_conscrafter(options.get('ConsCrafter'))
     return result
 
 
@@ -2164,6 +2196,8 @@ class FarmOptionsDialog(QDialog):
         layout.addStretch();tabs.addTab(vaettir,'Vaettir')
         self.event_only=self.checks['Vaettir']['event_items_only']
 
+        tabs.addTab(self.conscrafter_tab(),'ConsCrafter')
+
         pcons=QWidget();layout=QVBoxLayout(pcons)
         note=QLabel('Every farm (Ministerial, Fiber and Vaettir) picks up the ticked items.');note.setWordWrap(True)
         layout.addWidget(note)
@@ -2186,6 +2220,49 @@ class FarmOptionsDialog(QDialog):
         save=QPushButton('Save Settings');save.setProperty('primary',True);save.clicked.connect(self.save_settings)
         close=QPushButton('Close');close.clicked.connect(self.reject)
         buttons.addWidget(save);buttons.addWidget(close);root.addLayout(buttons)
+
+    def conscrafter_tab(self):
+        """The standalone ConsCrafter's Market panel: checked consumables are crafted one at a time, top first."""
+        craft=self.options['ConsCrafter'];page=QWidget();layout=QVBoxLayout(page)
+        note=QLabel('Crafts at Embark Beach: the checked consumables one at a time, top first (drag to reorder), each until '
+                    'its profit per 250 stack falls below the minimum, Shad runs out, or its limit is reached. Pause, Trade Mode '
+                    'and Buy Cons finish the current step, craft what was bought and store everything first.')
+        note.setWordWrap(True);layout.addWidget(note)
+        box=QGroupBox('Consumables');grid=QFormLayout(box)
+        self.craft_list=QListWidget();self.craft_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.craft_list.setDefaultDropAction(Qt.DropAction.MoveAction);self.craft_list.setMaximumHeight(124)
+        for item in craft['order']:
+            entry=QListWidgetItem('≡  '+item);entry.setData(Qt.ItemDataRole.UserRole,item)
+            entry.setFlags(Qt.ItemFlag.ItemIsEnabled|Qt.ItemFlag.ItemIsUserCheckable|Qt.ItemFlag.ItemIsSelectable|Qt.ItemFlag.ItemIsDragEnabled)
+            entry.setCheckState(Qt.CheckState.Checked if item in craft['selected'] else Qt.CheckState.Unchecked)
+            self.craft_list.addItem(entry)
+        grid.addRow(self.craft_list)
+        self.craft_arms={}
+        for item in CRAFT_ITEMS:
+            spin=QDoubleSpinBox();spin.setRange(0,1000);spin.setDecimals(1);spin.setSingleStep(0.5);spin.setValue(craft['arms'][item])
+            spin.setSuffix(' armbraces');grid.addRow(item+' — a 250 stack sells for',spin);self.craft_arms[item]=spin
+        layout.addWidget(box)
+        box=QGroupBox('Profit and gold');form=QFormLayout(box)
+        self.craft_ecto=QDoubleSpinBox();self.craft_ecto.setRange(0,1000);self.craft_ecto.setDecimals(1);self.craft_ecto.setValue(craft['ecto_per_arm'])
+        self.craft_profit=QDoubleSpinBox();self.craft_profit.setRange(-1000,1000);self.craft_profit.setDecimals(1);self.craft_profit.setValue(craft['min_profit'])
+        self.craft_sell=QCheckBox('Sell ectos to Argus when gold runs short (never below break-even)');self.craft_sell.setChecked(craft['sell_ectos'])
+        self.craft_bank=QSpinBox();self.craft_bank.setRange(0,1_000_000);self.craft_bank.setSingleStep(50_000);self.craft_bank.setGroupSeparatorShown(True)
+        self.craft_bank.setValue(craft['bank_target'])
+        self.craft_limit=QSpinBox();self.craft_limit.setRange(0,1_000_000);self.craft_limit.setSpecialValueText('No limit');self.craft_limit.setValue(craft['limit'])
+        self.craft_hourly=QCheckBox('Check every hour (wait for trader restock, then run again)');self.craft_hourly.setChecked(craft['check_hourly'])
+        form.addRow('Ectos per armbrace',self.craft_ecto);form.addRow('Minimum profit per stack (ectos)',self.craft_profit)
+        form.addRow(self.craft_sell);form.addRow('Sell ectos until the bank holds',self.craft_bank)
+        form.addRow('Most of each consumable per run',self.craft_limit);form.addRow(self.craft_hourly)
+        layout.addWidget(box);layout.addStretch()
+        return page
+
+    def conscrafter_values(self):
+        order=[self.craft_list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.craft_list.count())]
+        selected=[self.craft_list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.craft_list.count())
+                  if self.craft_list.item(i).checkState()==Qt.CheckState.Checked]
+        return normalize_conscrafter({'order':order,'selected':selected,'arms':{k:s.value() for k,s in self.craft_arms.items()},
+            'ecto_per_arm':self.craft_ecto.value(),'min_profit':self.craft_profit.value(),'sell_ectos':self.craft_sell.isChecked(),
+            'bank_target':self.craft_bank.value(),'limit':self.craft_limit.value(),'check_hourly':self.craft_hourly.isChecked()})
 
     def option_box(self,farm,title,keys):
         box=QGroupBox(title);form=QFormLayout(box)
@@ -2220,6 +2297,7 @@ class FarmOptionsDialog(QDialog):
         for farm,checks in self.checks.items():
             options[farm]={key:check.isChecked() for key,check in checks.items()}
             options[farm]['golds']=self.golds[farm].currentText()
+        options['ConsCrafter']=self.conscrafter_values()
         self.on_save(normalize_config(supply),normalize_farm_options(options))
         self.accept()
 
@@ -2785,6 +2863,11 @@ class Desktop(QMainWindow):
                 if key=='event_items_only':value=value and bool(options['pcons'])
                 section[FARM_OPTION_KEYS[key]]=value if isinstance(value,str) else str(value).lower()
             ini[farm]=section
+        craft=options['ConsCrafter']
+        ini['ConsCrafter']={'Items':'|'.join(craft['selected']),'EctoPerArmbrace':f"{craft['ecto_per_arm']:g}",
+            'MinProfitEctos':f"{craft['min_profit']:g}",'SellEctos':str(craft['sell_ectos']).lower(),
+            'BankTarget':str(craft['bank_target']),'Limit':str(craft['limit']),'CheckHourly':str(craft['check_hourly']).lower()}
+        ini['ConsCrafterArms']={item:f"{value:g}" for item,value in craft['arms'].items()}
         # Profiles are chosen per account; the bot looks them up by the logged-in character.
         for key,names in getattr(self,'account_characters',{}).items():
             profiles=self.account_supply_profiles.get(key,{})
@@ -3060,6 +3143,18 @@ class Desktop(QMainWindow):
         if widget is None or not str(text).strip():return False
         widget.setText(str(text).strip());self.rename_account(key,str(text));return True
 
+    def bot_log(self,key,lines=300):
+        """The newest lines of a row's bot log (what the bot window's log pane shows), for the remote window."""
+        character=self.session_character(key)
+        path=self.exe.parent/'Log'/(character+'.log')
+        try:
+            with path.open('rb') as handle:
+                handle.seek(0,2);size=handle.tell();handle.seek(max(0,size-131072))
+                text=handle.read().decode('utf-8','replace')
+        except OSError:text=''
+        rows=text.splitlines()[-max(20,min(2000,int(lines))):]
+        return {'character':character,'text':'\n'.join(rows),'running':self.account_busy(key)}
+
     def remote_handlers(self):
         rows=lambda names:[n for n in (names if isinstance(names,list) else []) if isinstance(n,str) and n in self.rows]  # noqa: E731
         is_row=lambda name:isinstance(name,str) and name in self.rows  # noqa: E731
@@ -3093,6 +3188,7 @@ class Desktop(QMainWindow):
                 'add_accounts':saved(self.apply_new_accounts,list),
                 'edit_account':saved(self.apply_edit_account,dict),
                 'remove_account':saved(self.apply_remove_account,str),
+                'bot_log':lambda key,lines=300:self.bot_log(key,lines) if is_row(key) and isinstance(lines,int) else False,
                 'check_update':lambda:self.check_update() is None,
                 'update_now':lambda:self.update_now() is None}
 
@@ -3105,7 +3201,8 @@ class Desktop(QMainWindow):
         try:result=handler(*args)
         except TypeError as exc:return 400,{'error':'bad arguments for '+str(method)+': '+str(exc)}
         finally:QtDialogs.capture=None
-        return 200,{'ok':result is not False,'notice':self.notice.text(),'messages':messages}
+        return 200,{'ok':result is not False,'notice':self.notice.text(),'messages':messages,
+                    'result':result if isinstance(result,(dict,list,str)) else None}
 
     def account_label(self,key):
         return self.settings.get('accounts',{}).get(key,{}).get('label') or key
@@ -3123,7 +3220,7 @@ class Desktop(QMainWindow):
         names=self.account_characters.get(key,[]) if hasattr(self,'account_characters') else []
         need=FARM_PROFESSION.get(farm)
         if need:return next((n for n in names if self.character_profession(n)==need),'')
-        main=record['characters'].get('Ministerial')
+        main=record['characters'].get('Ministerial')  # the account's main character (Ministerial and ConsCrafter)
         return main if main in names else (names[0] if names else '')
 
     def session_character(self,key):
@@ -3192,8 +3289,9 @@ class Desktop(QMainWindow):
         farms={}
         for key in self.account_characters:
             record=self.account_record(key)
-            # The selected farm is written last, so it wins when one character serves two farms.
-            for farm in [f for f in FARMS if f!=record['farm']]+[record['farm']]:
+            # The selected farm is written last, so it wins when one character serves two farms. ConsCrafter is written
+            # only when selected: otherwise the main character keeps the farm it has always defaulted to (Ministerial).
+            for farm in [f for f in FARMS if f not in (record['farm'],'ConsCrafter')]+[record['farm']]:
                 character=self.row_character(key,farm)
                 if character:farms[character]=farm
         ini['Farms']=farms
@@ -3206,12 +3304,12 @@ class Desktop(QMainWindow):
         """Choose which account character runs Ministerial; profession-locked farms ignore this."""
         record=self.account_record(key)
         session=self.sessions.get(key)
-        if record['farm']!='Ministerial' or (session and not session['stopping'] and session['process'].poll() is None):
+        if record['farm'] not in SELECTABLE_FARMS or (session and not session['stopping'] and session['process'].poll() is None):
             self.refresh_character(key);return
         if character not in self.account_characters.get(key,[]):return
         record['characters']['Ministerial']=character
         self.save();self.refresh_character(key);self.write_farms_ini()
-        self.notice.setText(self.account_label(key)+' — Ministerial character: '+character)
+        self.notice.setText(self.account_label(key)+' — '+record['farm']+' character: '+character)
 
     def refresh_character(self,key):
         """Show a selectable character for Ministerial and profession-locked picks for other farms."""
@@ -3226,18 +3324,18 @@ class Desktop(QMainWindow):
                 if character:combo.setCurrentText(character)
             session=self.sessions.get(key)
             running=bool(session and not session['stopping'] and session['process'].poll() is None)
-            combo.setEnabled(record['farm']=='Ministerial' and not running and bool(names))
-            combo.setToolTip('Choose any character for Ministerial. Encounter ReBuilt handles the selected profession.' if record['farm']=='Ministerial'
+            combo.setEnabled(record['farm'] in SELECTABLE_FARMS and not running and bool(names))
+            combo.setToolTip('Choose any character for '+record['farm']+'.' if record['farm'] in SELECTABLE_FARMS
                              else 'Locked to this account\'s '+need+'.')
         self.tree.set(key,'character',character or ('No '+need+' — add one in Characters' if need else '—'))
         item=self.table.item(self.rows[key],COLUMNS.index('character'))
-        if item:item.setToolTip('Choose any account character for Ministerial.' if not need else 'Chosen automatically: '+need+' of this account.')
+        if item:item.setToolTip('Choose any account character for '+record['farm']+'.' if not need else 'Chosen automatically: '+need+' of this account.')
 
     def build_character_tab(self):
         page=QWidget();self.tabs.addTab(page,'Characters')
         layout=QVBoxLayout(page);layout.setContentsMargins(16,16,16,16);layout.setSpacing(12)
         intro=QLabel('Characters available to each account. Farms choose their character from this list: '
-                     'Fiber plays the account\'s Ranger, Vaettir its Assassin, Kournans its Elementalist, and Ministerial its main character. '
+                     'Fiber plays the account\'s Ranger, Vaettir its Assassin, Kournans its Elementalist, and Ministerial and ConsCrafter its main character. '
                      'Adding a character copies that account\'s login in characters.ini.')
         intro.setWordWrap(True);layout.addWidget(intro)
         form=QHBoxLayout();layout.addLayout(form)
@@ -3850,9 +3948,11 @@ class RemoteDesktop(QMainWindow):
         footer=QHBoxLayout();outer.addLayout(footer)
         for text,callback in [('Launch Selected',lambda:self.bulk('launch')),('Pause Selected',lambda:self.bulk_command('Pause')),
                               ('Resume Selected',lambda:self.bulk_command('Resume')),('Stop Selected',lambda:self.bulk('stop')),
-                              ('Trade Mode',lambda:self.bulk_command('Trade Mode')),('Open Lockboxes',lambda:self.bulk_command('Open Lockboxes'))]:
+                              ('Trade Mode',lambda:self.bulk_command('Trade Mode')),('Open Lockboxes',lambda:self.bulk_command('Open Lockboxes')),
+                              ('Show Log',self.show_logs)]:
             button=QPushButton(text);button.clicked.connect(callback);footer.addWidget(button)
         footer.addStretch()
+        self.log_windows={}
         self.notice=QLabel('Connecting to '+client.url+' …');self.notice.setWordWrap(True);outer.addWidget(self.notice)
         self.build_character_tab()
         menu=self.menuBar().addMenu('Connection')
@@ -4026,6 +4126,15 @@ class RemoteDesktop(QMainWindow):
         if not names:self.notice.setText('Select one or more accounts first.');return
         self.call('command',command,names)
 
+    def show_logs(self):
+        names=self.selected() or self.order[:1]
+        if not names:self.notice.setText('Select an account first.');return
+        for key in names:
+            window=self.log_windows.get(key)
+            if window is None or not window.isVisible():
+                window=RemoteLogDialog(self,key);self.log_windows[key]=window
+            window.show();window.raise_();window.activateWindow()
+
     def update_now(self):
         if QtDialogs.askyesno('Update the '+self.place.lower()+' hub','Install the update on the '+self.place.lower()+'? Its bots keep running; '
                               'the hub there restarts.'):self.call('update_now')
@@ -4078,7 +4187,7 @@ class RemoteDesktop(QMainWindow):
         page=QWidget();self.tabs.addTab(page,'Characters')
         layout=QVBoxLayout(page);layout.setContentsMargins(16,16,16,16);layout.setSpacing(12)
         intro=QLabel('Characters available to each account on the '+self.place.lower()+'. Farms choose their character from this list: '
-                     'Fiber plays the account\'s Ranger, Vaettir its Assassin, Kournans its Elementalist, and Ministerial its main character.')
+                     'Fiber plays the account\'s Ranger, Vaettir its Assassin, Kournans its Elementalist, and Ministerial and ConsCrafter its main character.')
         intro.setWordWrap(True);layout.addWidget(intro)
         form=QHBoxLayout();layout.addLayout(form)
         self.new_character_name=QLineEdit();self.new_character_name.setPlaceholderText('Character name')
@@ -4128,6 +4237,49 @@ class RemoteDesktop(QMainWindow):
     def remove_character(self,key,name):
         if QtDialogs.askyesno('Remove character','Remove '+name+' from the character list and characters.ini on the '+self.place.lower()+'?'):
             self.call('remove_character',key,name)
+
+
+class RemoteLogDialog(QDialog):
+    """Live view of one bot's log on the remote hub (the bot window's log pane), refreshed every 3 seconds, with the
+    row's Pause / Resume / Stop buttons; for ConsCrafter it shows the crafting progress, profit and gold lines."""
+    def __init__(self,parent,key):
+        super().__init__(parent);self.desktop=parent;self.key=key;self.fetching=False;self.follow=True
+        self.setWindowTitle('Log — '+parent.account_label(key)+' ('+parent.place+')');self.resize(980,560)
+        self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint,True)
+        layout=QVBoxLayout(self)
+        self.title=QLabel('');self.title.setStyleSheet('font-weight:600;font-size:15px;');layout.addWidget(self.title)
+        self.text=QPlainTextEdit();self.text.setReadOnly(True);self.text.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.text.setStyleSheet('font-family:Consolas,monospace;font-size:12px;');layout.addWidget(self.text,1)
+        row=QHBoxLayout();layout.addLayout(row)
+        for caption,column in (('Pause','pause'),('Resume','resume'),('Stop','stop')):
+            button=QPushButton(caption);button.clicked.connect(lambda checked=False,c=column:parent.row_action(key,c));row.addWidget(button)
+        row.addStretch()
+        self.status=QLabel('');row.addWidget(self.status)
+        self.events=queue.Queue()
+        self.timer=QTimer(self);self.timer.timeout.connect(self.tick);self.timer.start(250)
+        self.poller=QTimer(self);self.poller.timeout.connect(self.fetch);self.poller.start(3000);self.fetch()
+
+    def fetch(self):
+        if self.fetching or not self.isVisible() and self.text.toPlainText():return
+        self.fetching=True;client=self.desktop.client
+        def work():
+            try:self.events.put(('log',client.call('bot_log',self.key,400)))
+            except OSError as exc:self.events.put(('error',str(exc)))
+        threading.Thread(target=work,daemon=True).start()
+
+    def tick(self):
+        try:kind,value=self.events.get_nowait()
+        except queue.Empty:return
+        self.fetching=False
+        if kind=='error':self.status.setText('Cannot reach the hub: '+value);return
+        result=value.get('result') or {}
+        self.title.setText(str(result.get('character',''))+('  ·  running' if result.get('running') else '  ·  not running'))
+        text=str(result.get('text',''))
+        if text!=self.text.toPlainText():
+            bar=self.text.verticalScrollBar();at_end=bar.value()>=bar.maximum()-4;keep=bar.value()
+            self.text.setPlainText(text)
+            bar.setValue(bar.maximum() if at_end else keep)
+        self.status.setText('Updated '+time.strftime('%H:%M:%S'))
 
 
 def run_remote():
