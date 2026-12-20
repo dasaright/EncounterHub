@@ -217,7 +217,7 @@ Func Supply_Stock($item)
 EndFunc
 Func Supply_QuoteSell($itemID, $timeoutMs=3000)
     ; Wait for a NEW quote: the last quote may already be for this same item (e.g. the
-    ; Full Conset price check), so matching the item ID alone can return a stale price.
+    ; Full Conset price estimate), so matching the item ID alone can return a stale price.
     Local $old=Memory_Read($g_i_TraderQuoteID)
     DllStructSetData($g_d_RequestQuoteSell,2,$itemID)
     Core_Enqueue($g_p_RequestQuoteSell,8)
@@ -429,8 +429,10 @@ Func Supply_ManualConsetOK()
     Local $ecto=Supply_QuoteSell($ectoID)
     Supply_PublishPrices($bones,0,$dust,$feathers,$iron,$ecto)
     Local $cost=10*$dust+5*$feathers+5*$bones+10*$iron+750
-    AddOns_Out("[SUPPLY] Full Conset estimate "&$cost&"g vs ecto "&$ecto&"g")
-    Return $ecto>0 And $cost<=($ecto*0.8)
+    ; Buy Cons exists to turn surplus gold into consumables and keep farming, so it crafts even at a "loss";
+    ; the estimate is only logged. (The ConsCrafter farm has its own profit gate.)
+    AddOns_Out("[SUPPLY] Full Conset estimate "&$cost&"g vs ecto "&$ecto&"g; crafting regardless of profit")
+    Return True
 EndFunc
 ; ---------------------------------------------------------------------------------------------
 ; Bulk supply production
