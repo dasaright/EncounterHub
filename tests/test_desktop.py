@@ -454,6 +454,16 @@ class QtDesktop(unittest.TestCase):
         result=w.bot_log(key,50)
         self.assertEqual(result['character'],'Second Character');self.assertIn('[CRAFT] Starting run #1',result['text'])
 
+    def test_remote_delete_queues_a_listed_stored_item(self):
+        w=self.window;logs=w.exe.parent/'Log';logs.mkdir(exist_ok=True)
+        (logs/'deletable_Cinco De T A C O.ini').write_text('[0a1b2c3d]\nName=Quicksilver\nCharacter=Cinco De T A C O\nModel=2243\nQty=1\n')
+        self.assertEqual(w.remote_delete({'id':'nope'})[0],400)
+        self.assertEqual(w.remote_delete({'id':'ffffffff'})[0],404)
+        status,body=w.remote_delete({'id':'0A1B2C3D'})
+        self.assertEqual((status,body['item'],body['character'],body['already_queued']),(200,'Quicksilver','Cinco De T A C O',False))
+        self.assertTrue(w.remote_delete({'id':'0a1b2c3d'})[1]['already_queued'])
+        self.assertEqual((logs/'delete_Cinco De T A C O.queue').read_text().split(),['0a1b2c3d'])
+
     def test_conscrafter_rows_show_crafted_totals_in_status(self):
         import queue
         from qt_app import craft_totals_text
