@@ -4889,7 +4889,10 @@ Func StoreNotify_Describe($a_p_Item, $a_i_Quantity = -1)
 	If StringLen($l_s_Msg) > 1500 Then $l_s_Msg = StringLeft($l_s_Msg, 1497) & "..."
 
 	; The raw model/modstruct line rides along after a record separator; StoreNotify_Queue writes it to the history only.
-	Return $l_s_Msg & Chr(30) & "model " & $l_i_ModelID & " modstruct " & $l_s_ModStruct
+	Local $l_s_Out = $l_s_Msg & Chr(30) & "model " & $l_i_ModelID & " modstruct " & $l_s_ModStruct
+	; Items Discord may delete carry their record as a third part: model, mod struct, quantity, name.
+	If StoreNotify_Deletable($l_i_ModelID, $l_s_Full) Then $l_s_Out &= Chr(30) & $l_i_ModelID & Chr(31) & $l_s_ModStruct & Chr(31) & $a_i_Quantity & Chr(31) & ($a_i_Quantity > 1 ? $a_i_Quantity & "x " : "") & $l_s_Full
+	Return $l_s_Out
 EndFunc   ;==>StoreNotify_Describe
 
 ; Plain-text history next to the bot logs, written only once the item really landed in storage.
@@ -4906,11 +4909,18 @@ Func StoreNotify_Queue($a_s_Msg)
 	Local $l_as_Parts = StringSplit($a_s_Msg, Chr(30), 2) ; 2 = $STR_NOCOUNT
 	$a_s_Msg = $l_as_Parts[0]
 	StoreNotify_History($a_s_Msg, (UBound($l_as_Parts) > 1 ? $l_as_Parts[1] : ""))
+	Local $l_s_ID = ""
+	If UBound($l_as_Parts) > 2 Then $l_s_ID = StoreNotify_AddDeletable($l_as_Parts[2])
+	StoreNotify_QueueLine(StoreNotify_JsonEscape($a_s_Msg), $l_s_ID)
+EndFunc   ;==>StoreNotify_Queue
+
+; Appends one escaped message to the queue; with an id it is posted on its own with a Delete button.
+Func StoreNotify_QueueLine($a_s_Escaped, $a_s_ID = "")
 	Local $l_h_File = FileOpen(StoreNotify_QueuePath(), $FO_APPEND + $FO_CREATEPATH + $FO_UTF8_NOBOM)
 	If $l_h_File = -1 Then Return
-	FileWrite($l_h_File, StoreNotify_JsonEscape($a_s_Msg) & @CRLF)
+	FileWrite($l_h_File, ($a_s_ID = "" ? "" : "@del " & $a_s_ID & " ") & $a_s_Escaped & @CRLF)
 	FileClose($l_h_File)
-EndFunc   ;==>StoreNotify_Queue
+EndFunc   ;==>StoreNotify_QueueLine
 
 ; JSON string escaping; everything outside printable ASCII becomes \uXXXX so the request body is pure ASCII.
 Func StoreNotify_JsonEscape($a_s_Text)
@@ -4969,12 +4979,21 @@ Func StoreNotify_Flush()
 
 	Local $l_i_Total = UBound($l_as_Lines), $l_i_Next = 0, $l_i_Sent = 0
 	While $l_i_Next < $l_i_Total
-		Local $l_s_Content = "", $l_i_End = $l_i_Next, $l_i_Count = 0
+		Local $l_s_Content = "", $l_i_End = $l_i_Next, $l_i_Count = 0, $l_s_DeleteID = ""
 		While $l_i_End < $l_i_Total
 			Local $l_s_Entry = StringStripWS($l_as_Lines[$l_i_End], 3)
 			If $l_s_Entry = "" Then
 				$l_i_End += 1
 				ContinueLoop
+			EndIf
+			; An item with a Delete button is posted on its own: the button belongs to exactly one item.
+			If StringLeft($l_s_Entry, 5) = "@del " Then
+				If $l_s_Content <> "" Then ExitLoop
+				$l_s_DeleteID = StringMid($l_s_Entry, 6, 8)
+				$l_s_Content = StringTrimLeft($l_s_Entry, 14)
+				$l_i_Count = 1
+				$l_i_End += 1
+				ExitLoop
 			EndIf
 			Local $l_s_Joined = ($l_s_Content = "" ? $l_s_Entry : $l_s_Content & "\n\n" & $l_s_Entry)
 			If $l_s_Content <> "" And StringLen($l_s_Joined) > $GC_I_STORENOTIFY_MAX_MESSAGE Then ExitLoop
@@ -4988,7 +5007,17 @@ Func StoreNotify_Flush()
 		EndIf
 
 		Local $l_s_Body = '{"username":"Encounter Hub","content":"' & $l_s_Content & '","allowed_mentions":{"parse":[]}}'
-		Local $l_i_Status = StoreNotify_Post($l_s_Url, $l_s_Body)
+		Local $l_i_Status
+		If $l_s_DeleteID <> "" Then
+			; Buttons need a webhook owned by the RunsForming bot (it answers the clicks). Any other webhook refuses
+			; them with 400, so the item is then posted without a button instead of staying queued.
+			Local $l_s_Buttons = ',"components":[{"type":1,"components":[{"type":2,"style":4,"label":"Delete",' & _
+				'"emoji":{"name":"\ud83d\uddd1\ufe0f"},"custom_id":"ehdel:' & $l_s_DeleteID & '"}]}]}'
+			$l_i_Status = StoreNotify_Post($l_s_Url & (StringInStr($l_s_Url, "?") ? "&" : "?") & "with_components=true", StringTrimRight($l_s_Body, 1) & $l_s_Buttons)
+			If $l_i_Status = 400 Then $l_i_Status = StoreNotify_Post($l_s_Url, $l_s_Body)
+		Else
+			$l_i_Status = StoreNotify_Post($l_s_Url, $l_s_Body)
+		EndIf
 		If $l_i_Status < 200 Or $l_i_Status >= 300 Then
 			AddOns_Out("[WARN] Discord stored-item post failed (status " & $l_i_Status & "), " & ($l_i_Total - $l_i_Next) & " line(s) stay queued")
 			ExitLoop
@@ -5015,4 +5044,155 @@ Func StoreNotify_Flush()
 	If $l_i_Sent > 0 Then AddOns_Out("[INFO] Posted " & $l_i_Sent & " stored item(s) to Discord")
 	Return $l_i_Sent
 EndFunc   ;==>StoreNotify_Flush
+#Region StoreDelete
+; Discord's Delete button (RunsForming bot) -> Encounter Hub POST /delete -> Log\delete_<character>.queue -> this bot destroys
+; the item from Xunlai storage at its next outpost visit. Deletable items are listed in Log\deletable_<character>.ini under
+; an 8-hex-digit id: Name, Character, Model, Mod (weapon mod struct), Qty, Stored.
+
+; Ministerial Commendations, consumables (cons, scrolls, pcons) and basic materials never get a Delete button.
+Func StoreNotify_Deletable($a_i_ModelID, $a_s_Name)
+	Switch $a_i_ModelID
+		Case $GC_I_MODELID_MINISTERIAL_COMMENDATION, $GC_I_SUPPLY_RES_SCROLL, $GC_I_MODELID_ARMOR_OF_SALVATION, _
+			$GC_I_MODELID_ESSENCE_OF_CELERITY, $GC_I_MODELID_GRAIL_OF_MIGHT, $GC_I_MODELID_BONES, $GC_I_MODELID_DUST, _
+			$GC_I_MODELID_FEATHERS, $GC_I_MODELID_PLANT_FIBRES, $GC_I_MODELID_IRON
+			Return False
+	EndSwitch
+	For $i = 0 To UBound($GC_AI_MODELIDS_TRADE_PCONS) - 1
+		If $GC_AI_MODELIDS_TRADE_PCONS[$i] = $a_i_ModelID Then Return False
+	Next
+	If StringInStr($a_s_Name, "Scroll") Then Return False
+	Return True
+EndFunc   ;==>StoreNotify_Deletable
+
+Func StoreNotify_DeletablePath()
+	Return @ScriptDir & "\Log\deletable_" & StoreNotify_FileKey() & ".ini"
+EndFunc   ;==>StoreNotify_DeletablePath
+
+Func StoreNotify_DeleteQueuePath()
+	Return @ScriptDir & "\Log\delete_" & StoreNotify_FileKey() & ".queue"
+EndFunc   ;==>StoreNotify_DeleteQueuePath
+
+; Records a stored item (model|mod|qty|name, Chr(31)-separated) and returns its new id.
+Func StoreNotify_AddDeletable($a_s_Record)
+	Local $l_as_F = StringSplit($a_s_Record, Chr(31), 2)
+	If UBound($l_as_F) < 4 Then Return ""
+	Local $l_s_Path = StoreNotify_DeletablePath(), $l_s_ID
+	DirCreate(@ScriptDir & "\Log")
+	Do
+		$l_s_ID = StringLower(Hex(Random(0, 0x7FFFFFFF, 1), 8))
+	Until IniRead($l_s_Path, $l_s_ID, "Model", "") = ""
+	IniWrite($l_s_Path, $l_s_ID, "Name", StringReplace($l_as_F[3], @LF, " "))
+	IniWrite($l_s_Path, $l_s_ID, "Character", Supply_CharacterName())
+	IniWrite($l_s_Path, $l_s_ID, "Model", $l_as_F[0])
+	IniWrite($l_s_Path, $l_s_ID, "Mod", $l_as_F[1])
+	IniWrite($l_s_Path, $l_s_ID, "Qty", $l_as_F[2])
+	IniWrite($l_s_Path, $l_s_ID, "Stored", @YEAR & "-" & @MON & "-" & @MDAY & " " & @HOUR & ":" & @MIN)
+	Return $l_s_ID
+EndFunc   ;==>StoreNotify_AddDeletable
+
+; Called from the main loop: destroys queued items once the bot is in an outpost. Cheap when nothing is queued.
+Func StoreNotify_ProcessDeletes()
+	Local $l_s_Queue = StoreNotify_DeleteQueuePath()
+	If Not FileExists($l_s_Queue) Then Return
+	If Not Map_GetInstanceInfo("IsOutpost") Or Map_GetMapID() = 0 Then Return
+	If Item_GetBagPtr($GC_I_INVENTORY_STORAGE1) = 0 Then Return ; storage not loaded yet
+	Local $l_as_IDs = FileReadToArray($l_s_Queue)
+	If @error Then
+		FileDelete($l_s_Queue)
+		Return
+	EndIf
+	Local $l_s_Keep = ""
+	For $i = 0 To UBound($l_as_IDs) - 1
+		Local $l_s_ID = StringLower(StringStripWS($l_as_IDs[$i], 8))
+		If Not StringRegExp($l_s_ID, "^[0-9a-f]{8}$") Then ContinueLoop
+		If $l_s_Keep <> "" Then
+			$l_s_Keep &= $l_s_ID & @CRLF
+			ContinueLoop
+		EndIf
+		If StoreNotify_DeleteOne($l_s_ID) = -1 Then $l_s_Keep &= $l_s_ID & @CRLF ; no free bag slot: try again later
+	Next
+	FileDelete($l_s_Queue)
+	If $l_s_Keep <> "" Then
+		Local $l_h_File = FileOpen($l_s_Queue, $FO_OVERWRITE + $FO_UTF8_NOBOM)
+		If $l_h_File <> -1 Then
+			FileWrite($l_h_File, $l_s_Keep)
+			FileClose($l_h_File)
+		EndIf
+	EndIf
+	StoreNotify_Flush()
+EndFunc   ;==>StoreNotify_ProcessDeletes
+
+; Returns 1 deleted, 0 failed (reported, request dropped), -1 no free bag slot (request kept).
+Func StoreNotify_DeleteOne($a_s_ID)
+	Local $l_s_Path = StoreNotify_DeletablePath()
+	Local $l_s_Name = IniRead($l_s_Path, $a_s_ID, "Name", "")
+	Local $l_i_Model = Int(IniRead($l_s_Path, $a_s_ID, "Model", "0"))
+	Local $l_s_Mod = IniRead($l_s_Path, $a_s_ID, "Mod", "")
+	Local $l_i_Qty = Int(IniRead($l_s_Path, $a_s_ID, "Qty", "1"))
+	If $l_i_Model = 0 Then Return 0
+	If $l_i_Qty < 1 Then $l_i_Qty = 1
+
+	; Find it in storage: a weapon by model + mod struct; a stack by model, preferring one of exactly the stored size.
+	Local $l_av2_Stg = Item_GetStorageArray()
+	Local $l_p_Item = 0, $l_i_ItemQty = 0
+	For $j = 0 To UBound($l_av2_Stg) - 1
+		If $l_av2_Stg[$j][$GC_I_INVENTORY_MODELID] <> $l_i_Model Then ContinueLoop
+		Local $l_p_Cand = $l_av2_Stg[$j][$GC_I_INVENTORY_PTR], $l_i_CandQty = $l_av2_Stg[$j][$GC_I_INVENTORY_QUANTITY]
+		If $l_s_Mod <> "" Then
+			If StringTrimLeft(String(Item_GetModStruct(Ptr($l_p_Cand))), 2) <> $l_s_Mod Then ContinueLoop
+			$l_p_Item = $l_p_Cand
+			$l_i_ItemQty = $l_i_CandQty
+			ExitLoop
+		EndIf
+		If $l_i_CandQty < $l_i_Qty Then ContinueLoop
+		If $l_p_Item = 0 Or $l_i_CandQty = $l_i_Qty Then
+			$l_p_Item = $l_p_Cand
+			$l_i_ItemQty = $l_i_CandQty
+		EndIf
+		If $l_i_CandQty = $l_i_Qty Then ExitLoop
+	Next
+	If $l_p_Item = 0 Then
+		AddOns_Out("[WARN] Delete: " & $l_s_Name & " is no longer in storage; nothing deleted")
+		IniDelete($l_s_Path, $a_s_ID)
+		StoreNotify_QueueLine(StoreNotify_JsonEscape(ChrW(0x26A0) & " Couldn't delete **" & $l_s_Name & "** (" & Supply_CharacterName() & "): it is no longer in storage. Nothing was deleted."))
+		Return 0
+	EndIf
+
+	Local $l_ai_Slot = AddOns_GetEmptyInventorySlot()
+	If $l_ai_Slot[0] = 0 Then
+		AddOns_Out("[WARN] Delete: no free bag slot for " & $l_s_Name & "; trying again at the next outpost visit")
+		Return -1
+	EndIf
+
+	; Take only the stored amount out of a bigger stack, then destroy it from the bags.
+	Local $l_i_Ping = Other_GetPing()
+	Item_MoveItem_($l_p_Item, $l_ai_Slot[0], $l_ai_Slot[1], ($l_s_Mod = "" And $l_i_ItemQty > $l_i_Qty) ? $l_i_Qty : 0)
+	Local $l_p_Bag = 0, $l_h_Timer = TimerInit()
+	Do
+		Sleep(50 + $l_i_Ping)
+		$l_p_Bag = Item_GetItemBySlot($l_ai_Slot[0], $l_ai_Slot[1])
+	Until $l_p_Bag <> 0 Or TimerDiff($l_h_Timer) > 5000 + $l_i_Ping
+	If $l_p_Bag = 0 Or Item_GetItemInfoByPtr($l_p_Bag, "ModelID") <> $l_i_Model Then
+		AddOns_Out("[WARN] Delete: moving " & $l_s_Name & " out of storage was not confirmed; nothing deleted")
+		StoreNotify_QueueLine(StoreNotify_JsonEscape(ChrW(0x26A0) & " Couldn't delete **" & $l_s_Name & "** (" & Supply_CharacterName() & "): moving it out of storage failed. Press Delete to try again."), $a_s_ID)
+		Return 0
+	EndIf
+	Item_DestroyItem($l_p_Bag)
+	$l_h_Timer = TimerInit()
+	Do
+		Sleep(50 + $l_i_Ping)
+	Until Item_GetItemBySlot($l_ai_Slot[0], $l_ai_Slot[1]) = 0 Or TimerDiff($l_h_Timer) > 5000 + $l_i_Ping
+	If Item_GetItemBySlot($l_ai_Slot[0], $l_ai_Slot[1]) <> 0 Then
+		AddOns_Out("[WARN] Delete: destroying " & $l_s_Name & " was not confirmed; it is in the bags")
+		StoreNotify_QueueLine(StoreNotify_JsonEscape(ChrW(0x26A0) & " Couldn't delete **" & $l_s_Name & "** (" & Supply_CharacterName() & "): destroying it was not confirmed; it is in the bags now."))
+		IniDelete($l_s_Path, $a_s_ID)
+		Return 0
+	EndIf
+	IniDelete($l_s_Path, $a_s_ID)
+	AddOns_Out("[INFO] Deleted " & $l_s_Name & " from storage (Discord request)")
+	StoreNotify_QueueLine(StoreNotify_JsonEscape(ChrW(0xD83D) & ChrW(0xDDD1) & " Deleted **" & $l_s_Name & "** (" & Supply_CharacterName() & ")"))
+	Return 1
+EndFunc   ;==>StoreNotify_DeleteOne
+#EndRegion StoreDelete
+
 #EndRegion StoreNotify

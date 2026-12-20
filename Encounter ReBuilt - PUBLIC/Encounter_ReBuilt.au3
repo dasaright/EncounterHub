@@ -3789,6 +3789,9 @@ Func Main()
         ; Keep hub inventory columns current while running, paused, or trading.
         SupplyStats_Update()
 
+        ; Stored items Discord asked to delete go at the first outpost visit.
+        StoreNotify_ProcessDeletes()
+
         ; A manual Buy Cons request has absolute priority over auto-trade leave and other routines.
         If Supply_CheckManualRequest() Then
             $g_b_ForcePauseRequested=False
