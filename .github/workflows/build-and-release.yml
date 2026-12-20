@@ -23,24 +23,43 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Skip when a newer commit is already on main
+        id: fresh
+        shell: bash
+        run: |
+          # Runs queue (see concurrency above). A queued run still builds its own, older commit, and its manifest push
+          # would be rejected because main moved on. The newer run builds and releases everything, so stop here.
+          git fetch --quiet origin main
+          newer=$(git log --format=%s "$GITHUB_SHA"..origin/main | grep -v '\[skip ci\]' | head -1 || true)
+          if [ -n "$newer" ]; then
+            echo "Superseded by a newer commit on main: $newer"
+            echo "stale=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "stale=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Set up Python
+        if: steps.fresh.outputs.stale != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
       - name: Install dependencies
+        if: steps.fresh.outputs.stale != 'true'
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install pyinstaller
 
       - name: Compile AutoIt bot (Au3Check + Aut2Exe)
+        if: steps.fresh.outputs.stale != 'true'
         shell: pwsh
         run: |
           choco install autoit --no-progress -y
           git clone --depth 1 https://github.com/GwAu3-Projects/GwAu3.git "$env:RUNNER_TEMP\GwAu3"
           powershell -ExecutionPolicy Bypass -File tools/build_bot.ps1 -GwAu3Root "$env:RUNNER_TEMP\GwAu3"
       - name: Regenerate and commit update manifests
+        if: steps.fresh.outputs.stale != 'true'
         shell: bash
         run: |
           python tools/build_manifest.py
@@ -53,6 +72,7 @@ jobs:
           fi
 
       - name: Read release version
+        if: steps.fresh.outputs.stale != 'true'
         id: version
         shell: pwsh
         run: |
@@ -69,7 +89,7 @@ jobs:
           }
 
       - name: Build Windows desktop
-        if: steps.version.outputs.publish == 'true'
+        if: steps.fresh.outputs.stale != 'true' && steps.version.outputs.publish == 'true'
         shell: pwsh
         run: |
           python -c "from qt_app import write_app_icon; write_app_icon('.')"
@@ -83,7 +103,7 @@ jobs:
           "$hash  EncounterHub-Windows.zip" | Set-Content -NoNewline "EncounterHub-Windows.zip.sha256"
 
       - name: Publish versioned release
-        if: steps.version.outputs.publish == 'true'
+        if: steps.fresh.outputs.stale != 'true' && steps.version.outputs.publish == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.version.outputs.value }}
