@@ -1,11 +1,11 @@
 {
   "format": 1,
-  "version": "2.7.0",
+  "version": "2.7.1",
   "files": {
-    "app_main.py": "20a1ccd7701508182a5357ef6fc1b7a1751c2ebad73085fdd47ee3d107e0ff2b",
+    "app_main.py": "3f5cb7a124d4c826758d2b7f37f71c1b6688819912832e16810331a6bb763694",
     "hub.py": "e7df11cbd33c9168c634a3095c57cae8e5ffa290a56f145b1e946f93c7102fff",
     "Launch Hub.vbs": "af63f551350e43648b46cf0cadb64b18c4673ff87139185825477164db4b306f",
     "Launch Hub.cmd": "0279557dbdffc21832440d5b7396efac5d4eda7f25f8b77a9467bb6aad526238",
-    "update.json": "b7110721f138a773fe4ee6ed8385ec1253cd4b6e99051e5f347ab75b64ea39b6"
+    "update.json": "10acc8b270bd710b1d23f32b1ae80ff581520da88258aee9c0daeb0458246e24"
   }
 }
