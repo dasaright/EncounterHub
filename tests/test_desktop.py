@@ -480,6 +480,12 @@ class QtDesktop(unittest.TestCase):
         info=w.remote_bot_info(key,set())
         self.assertEqual(info['farm'],'ConsCrafter')
         self.assertEqual(info['crafted'],{'Res Scrolls':1188,'Essence':0,'Armor':235,'Grail':0})
+        self.assertEqual((info['avg_cost'],info['stock']),({},{}))
+        (logs/'crafted_Character One.ini').write_text('[Totals]\nRes Scrolls=1188\nArmor of Salvation=235\n[Costed]\nArmor of Salvation=100\n[Spent]\nArmor of Salvation=385000\n')
+        (logs/'stock_Character One.ini').write_text('[Stock]\nRes Scrolls=12\nEssence of Celerity=900\nArmor of Salvation=40\nGrail of Might=7\nUpdated=2026-12-20 10:00\n')
+        info=w.remote_bot_info(key,set())
+        self.assertEqual(info['avg_cost'],{'Armor':3850})
+        self.assertEqual(info['stock'],{'Res Scrolls':12,'Essence':900,'Armor':40,'Grail':7})
         w.account_record(key)['farm']='Ministerial'
         self.assertNotIn('crafted',w.remote_bot_info(key,set()))
 

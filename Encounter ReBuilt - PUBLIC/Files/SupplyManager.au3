@@ -1509,7 +1509,7 @@ Func Craft_Cycle($a_s_Item, $a_b_SellEctos)
 		Local $l_i_Made = Supply_CraftBulk($a_s_Item, $l_i_K)
 		$g_i_Craft_Made += $l_i_Made
 		$g_i_Craft_ItemMade += $l_i_Made
-		If $l_i_Made > 0 Then Craft_AddTotal($a_s_Item, $l_i_Made)
+		If $l_i_Made > 0 Then Craft_AddTotal($a_s_Item, $l_i_Made, Craft_StackCost($need) / $GC_I_SUPPLY_STACK)
 		If $l_i_Made = 0 And $l_s_Stop = "" Then $l_s_Stop = "crafting failed (see above)"
 		If $l_i_Made > 0 And StringLeft($l_s_Stop, 6) = "profit" And Craft_UnitsOwned($need) > 0 Then $l_s_Stop = "" ; more in storage: next cycle crafts it
 	ElseIf $l_s_Stop = "" Then
@@ -1610,10 +1610,25 @@ Func Craft_TotalsPath()
 	Return @ScriptDir & "\Log\crafted_" & Supply_CharacterFileKey() & ".ini"
 EndFunc
 
-Func Craft_AddTotal($a_s_Item, $a_i_Made)
+; $a_f_CostEach: gold per item at Shad's current lot prices plus the crafting fee (0 when unknown). [Costed] counts the items
+; that have a cost and [Spent] their gold, so the average cost is Spent / Costed; Log\craft_history_<character>.csv keeps
+; one line per craft: time, item, made, gold each, ecto price.
+Func Craft_AddTotal($a_s_Item, $a_i_Made, $a_f_CostEach = 0)
 	Local $l_s_Path = Craft_TotalsPath()
 	DirCreate(@ScriptDir & "\Log")
 	IniWrite($l_s_Path, "Totals", $a_s_Item, Int(IniRead($l_s_Path, "Totals", $a_s_Item, "0")) + $a_i_Made)
+	If $a_f_CostEach > 0 Then
+		IniWrite($l_s_Path, "Costed", $a_s_Item, Int(IniRead($l_s_Path, "Costed", $a_s_Item, "0")) + $a_i_Made)
+		IniWrite($l_s_Path, "Spent", $a_s_Item, Int(IniRead($l_s_Path, "Spent", $a_s_Item, "0")) + Round($a_i_Made * $a_f_CostEach))
+	EndIf
+	Local $l_s_Csv = @ScriptDir & "\Log\craft_history_" & Supply_CharacterFileKey() & ".csv"
+	Local $l_b_New = Not FileExists($l_s_Csv)
+	Local $l_h_Csv = FileOpen($l_s_Csv, $FO_APPEND + $FO_UTF8_NOBOM)
+	If $l_h_Csv <> -1 Then
+		If $l_b_New Then FileWrite($l_h_Csv, "time,item,made,gold_each,ecto_price" & @CRLF)
+		FileWrite($l_h_Csv, @YEAR & "-" & @MON & "-" & @MDAY & " " & @HOUR & ":" & @MIN & "," & $a_s_Item & "," & $a_i_Made & "," & Round($a_f_CostEach) & "," & $g_i_Craft_EctoPrice & @CRLF)
+		FileClose($l_h_Csv)
+	EndIf
 	Local $l_s_Line = ""
 	For $l_s_Name In StringSplit("Res Scrolls|Essence of Celerity|Armor of Salvation|Grail of Might", "|", 2)
 		$l_s_Line &= ($l_s_Line = "" ? "" : ", ") & $l_s_Name & " " & IniRead($l_s_Path, "Totals", $l_s_Name, "0")
