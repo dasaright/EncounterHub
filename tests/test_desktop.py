@@ -454,6 +454,20 @@ class QtDesktop(unittest.TestCase):
         result=w.bot_log(key,50)
         self.assertEqual(result['character'],'Second Character');self.assertIn('[CRAFT] Starting run #1',result['text'])
 
+    def test_conscrafter_rows_show_crafted_totals_in_status(self):
+        import queue
+        from qt_app import craft_totals_text
+        w=self.window;key='Character One'
+        self.assertEqual(craft_totals_text(Path(self.temp.name)/'missing.ini'),'')
+        logs=w.exe.parent/'Log';logs.mkdir(exist_ok=True)
+        (logs/'crafted_Character One.ini').write_text('[Totals]\nRes Scrolls=1188\nArmor of Salvation=235\n')
+        self.assertEqual(craft_totals_text(logs/'crafted_Character One.ini'),'Res Scrolls: 1,188  Essence: 0  Armor: 235  Grail: 0')
+        w.monitor_events=queue.Queue();session={'phase':'done','pending':None,'stopping':False,'character':key}
+        w.sync_craft_totals(key,session);self.assertTrue(w.monitor_events.empty())  # Ministerial rows keep their status
+        w.account_record(key)['farm']='ConsCrafter';session['next_craft_totals']=0
+        w.sync_craft_totals(key,session)
+        self.assertEqual(w.monitor_events.get_nowait(),(key,'status','Res Scrolls: 1,188  Essence: 0  Armor: 235  Grail: 0'))
+
     def test_farm_options_normalize(self):
         from qt_app import normalize_farm_options
         result=normalize_farm_options({'pcons':['28436',99,'x',28436],'Vaettir':{'event_items_only':0,'golds':'Melt'}})

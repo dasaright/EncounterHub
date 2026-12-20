@@ -1502,6 +1502,7 @@ Func Craft_Cycle($a_s_Item, $a_b_SellEctos)
 		Local $l_i_Made = Supply_CraftBulk($a_s_Item, $l_i_K)
 		$g_i_Craft_Made += $l_i_Made
 		$g_i_Craft_ItemMade += $l_i_Made
+		If $l_i_Made > 0 Then Craft_AddTotal($a_s_Item, $l_i_Made)
 		If $l_i_Made = 0 And $l_s_Stop = "" Then $l_s_Stop = "crafting failed (see above)"
 		If $l_i_Made > 0 And StringLeft($l_s_Stop, 6) = "profit" And Craft_UnitsOwned($need) > 0 Then $l_s_Stop = "" ; more in storage: next cycle crafts it
 	ElseIf $l_s_Stop = "" Then
@@ -1595,6 +1596,24 @@ Func Craft_PriceEcto($a_b_SellEctos)
 	Return True
 EndFunc
 #EndRegion Profit
+
+#Region Totals
+; All-time crafted totals per character, Log\crafted_<character>.ini [Totals]; Encounter Hub shows them in Status.
+Func Craft_TotalsPath()
+	Return @ScriptDir & "\Log\crafted_" & Supply_CharacterFileKey() & ".ini"
+EndFunc
+
+Func Craft_AddTotal($a_s_Item, $a_i_Made)
+	Local $l_s_Path = Craft_TotalsPath()
+	DirCreate(@ScriptDir & "\Log")
+	IniWrite($l_s_Path, "Totals", $a_s_Item, Int(IniRead($l_s_Path, "Totals", $a_s_Item, "0")) + $a_i_Made)
+	Local $l_s_Line = ""
+	For $l_s_Name In StringSplit("Res Scrolls|Essence of Celerity|Armor of Salvation|Grail of Might", "|", 2)
+		$l_s_Line &= ($l_s_Line = "" ? "" : ", ") & $l_s_Name & " " & IniRead($l_s_Path, "Totals", $l_s_Name, "0")
+	Next
+	AddOns_Out("[CRAFT] Crafted totals: " & $l_s_Line)
+EndFunc
+#EndRegion Totals
 
 #Region Storage
 ; After each consumable: its crafted items and leftover materials into storage.
