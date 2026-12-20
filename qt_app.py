@@ -1966,6 +1966,24 @@ CONSCRAFTER_DEFAULTS={'order':['Res Scrolls','Essence of Celerity','Armor of Sal
     'ecto_per_arm':26.0,'min_profit':20.0,'sell_ectos':True,'bank_target':900000,'limit':0,'check_hourly':True}
 
 
+CRAFT_SHORT={'Res Scrolls':'Res Scrolls','Essence of Celerity':'Essence','Armor of Salvation':'Armor','Grail of Might':'Grail'}
+
+
+def craft_totals_text(path):
+    """Status text from a ConsCrafter bot's Log\\crafted_<character>.ini: 'Res Scrolls: 120  Essence: 0 …'; '' if none."""
+    import configparser
+    ini=configparser.ConfigParser(interpolation=None)
+    try:
+        if not ini.read(path,encoding='utf-8') or not ini.has_section('Totals'):return ''
+    except (OSError,configparser.Error,UnicodeDecodeError):return ''
+    parts=[]
+    for item,short in CRAFT_SHORT.items():
+        try:count=int(ini['Totals'].get(item,'0') or 0)
+        except ValueError:count=0
+        parts.append(f'{short}: {count:,}')
+    return '  '.join(parts)
+
+
 def normalize_conscrafter(saved=None):
     """ConsCrafter farm settings (Farm Options > ConsCrafter): consumables in priority order, which are checked,
     armbraces a 250 stack sells for, and the profit/gold rules of the standalone ConsCrafter."""
@@ -3154,6 +3172,16 @@ class Desktop(QMainWindow):
         except OSError:text=''
         rows=text.splitlines()[-max(20,min(2000,int(lines))):]
         return {'character':character,'text':'\n'.join(rows),'running':self.account_busy(key)}
+
+    def sync_craft_totals(self,name,s):
+        """Running ConsCrafter rows show the account's crafted totals in Status (checked every 10 seconds)."""
+        if s.get('phase')!='done' or s.get('pending') or s.get('stopping'):return
+        if time.monotonic()<s.get('next_craft_totals',0):return
+        s['next_craft_totals']=time.monotonic()+10
+        if self.account_record(name).get('farm')!='ConsCrafter':return
+        character=s.get('character') or self.session_character(name)
+        text=craft_totals_text(self.exe.parent/'Log'/('crafted_'+self.supply_file_key(character)+'.ini'))
+        if text:self.report(name,'status',text)
 
     def remote_handlers(self):
         rows=lambda names:[n for n in (names if isinstance(names,list) else []) if isinstance(n,str) and n in self.rows]  # noqa: E731

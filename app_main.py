@@ -13,7 +13,7 @@ import time
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
-VERSION = '2.6.1'
+VERSION = '2.6.2'
 
 
 def command_action(command, buttons):
@@ -717,6 +717,8 @@ class Hub:
             return
         self.sync_storage(name,s)
         self.sync_supply_counts(name,s)
+        craft_totals=getattr(self,'sync_craft_totals',None)
+        if craft_totals:craft_totals(name,s)
         # A running bot with no command needs only a cheap process liveness check.
         if s['phase']=='done':self.sync_options(name,s)
         if s['phase']=='done' and not s['pending']:return
