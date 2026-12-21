@@ -951,6 +951,7 @@ Func SupplyStats_Update()
     Local $l_i_Essence = AddOns_GetTotalItemCountbyModelID($GC_I_MODELID_ESSENCE_OF_CELERITY)
     Local $l_i_Grail = AddOns_GetTotalItemCountbyModelID($GC_I_MODELID_GRAIL_OF_MIGHT)
     Local $l_i_Armor = AddOns_GetTotalItemCountbyModelID($GC_I_MODELID_ARMOR_OF_SALVATION)
+    Local $l_i_Jadeite = AddOns_GetTotalItemCountbyModelID($GC_I_MODELID_JADEITE_SUMMONING_STONE)
     ; One complete conset requires one of each consumable.
     Local $l_i_Cons = $l_i_Essence
     If $l_i_Grail < $l_i_Cons Then $l_i_Cons = $l_i_Grail
@@ -961,7 +962,7 @@ Func SupplyStats_Update()
     ; storage is loaded (before that every count reads 0).
     Static $l_s_LastStock = ""
     If Map_GetMapID() = 0 Or Item_GetBagPtr($GC_I_INVENTORY_STORAGE1) = 0 Then Return
-    Local $l_s_Stock = $l_i_ResScrolls & "|" & $l_i_Essence & "|" & $l_i_Armor & "|" & $l_i_Grail
+    Local $l_s_Stock = $l_i_ResScrolls & "|" & $l_i_Essence & "|" & $l_i_Armor & "|" & $l_i_Grail & "|" & $l_i_Jadeite
     If $l_s_Stock = $l_s_LastStock Then Return
     $l_s_LastStock = $l_s_Stock
     Local $l_s_Path = @ScriptDir & "\Log\stock_" & Supply_CharacterFileKey() & ".ini"
@@ -970,6 +971,7 @@ Func SupplyStats_Update()
     IniWrite($l_s_Path, "Stock", "Essence of Celerity", $l_i_Essence)
     IniWrite($l_s_Path, "Stock", "Armor of Salvation", $l_i_Armor)
     IniWrite($l_s_Path, "Stock", "Grail of Might", $l_i_Grail)
+    IniWrite($l_s_Path, "Stock", "Jadeite Summoning Stone", $l_i_Jadeite)
     IniWrite($l_s_Path, "Stock", "Updated", @YEAR & "-" & @MON & "-" & @MDAY & " " & @HOUR & ":" & @MIN)
 EndFunc
 

@@ -1960,13 +1960,14 @@ FARM_OPTION_KEYS={'salvage_dragon_root':'SalvageDragonRoot','golds':'Golds','eve
     'pickup_mesmer_tomes':'PickUpMesmerTomes'}
 
 
-CRAFT_ITEMS=('Essence of Celerity','Grail of Might','Armor of Salvation','Res Scrolls')
-CONSCRAFTER_DEFAULTS={'order':['Res Scrolls','Essence of Celerity','Armor of Salvation','Grail of Might'],'selected':['Res Scrolls'],
-    'arms':{'Res Scrolls':5.0,'Essence of Celerity':0.0,'Armor of Salvation':0.0,'Grail of Might':0.0},
-    'ecto_per_arm':26.0,'min_profit':20.0,'sell_ectos':True,'bank_target':900000,'limit':0,'check_hourly':True}
+CRAFT_ITEMS=('Essence of Celerity','Grail of Might','Armor of Salvation','Res Scrolls','Jadeite Summoning Stone')
+CONSCRAFTER_DEFAULTS={'order':['Res Scrolls','Essence of Celerity','Armor of Salvation','Grail of Might','Jadeite Summoning Stone'],'selected':['Res Scrolls'],
+    'arms':{'Res Scrolls':5.0,'Essence of Celerity':0.0,'Armor of Salvation':0.0,'Grail of Might':0.0,'Jadeite Summoning Stone':0.0},
+    'ecto_per_arm':26.0,'min_profit':20.0,'sell_ectos':True,'bank_target':900000,'limit':0,'check_hourly':True,'sp_reserve':0}
 
 
-CRAFT_SHORT={'Res Scrolls':'Res Scrolls','Essence of Celerity':'Essence','Armor of Salvation':'Armor','Grail of Might':'Grail'}
+CRAFT_SHORT={'Res Scrolls':'Res Scrolls','Essence of Celerity':'Essence','Armor of Salvation':'Armor','Grail of Might':'Grail',
+    'Jadeite Summoning Stone':'Jadeite'}
 
 
 def craft_section(path,section):
@@ -1980,6 +1981,7 @@ def craft_section(path,section):
     for item,short in CRAFT_SHORT.items():
         try:values[short]=int(ini[section].get(item,'0') or 0)
         except ValueError:values[short]=0
+    if not values.get('Jadeite'):values.pop('Jadeite',None)  # only shown once an account has made or holds some
     return values
 
 
@@ -2032,7 +2034,7 @@ def normalize_conscrafter(saved=None):
     return {'order':order,'selected':selected,'arms':arms,'ecto_per_arm':number('ecto_per_arm',0.0,1000.0),
             'min_profit':number('min_profit',-1000.0,1000.0),'sell_ectos':bool(saved.get('sell_ectos',True)),
             'bank_target':number('bank_target',0,1_000_000,int),'limit':number('limit',0,1_000_000,int),
-            'check_hourly':bool(saved.get('check_hourly',True))}
+            'check_hourly':bool(saved.get('check_hourly',True)),'sp_reserve':number('sp_reserve',0,1_000_000,int)}
 
 
 def normalize_farm_options(options=None):
@@ -2271,12 +2273,14 @@ class FarmOptionsDialog(QDialog):
         """The standalone ConsCrafter's Market panel: checked consumables are crafted one at a time, top first."""
         craft=self.options['ConsCrafter'];page=QWidget();layout=QVBoxLayout(page)
         note=QLabel('Crafts at Embark Beach: the checked consumables one at a time, top first (drag to reorder), each until '
-                    'its profit per 250 stack falls below the minimum, Shad runs out, or its limit is reached. Pause, Trade Mode '
-                    'and Buy Cons finish the current step, craft what was bought and store everything first.')
+                    'its profit per 250 stack falls below the minimum, a trader runs out, or its limit is reached. Pause, Trade Mode '
+                    'and Buy Cons finish the current step, craft what was bought and store everything first. Jadeite Summoning '
+                    'Stones also need Jadeite Shards and Monstrous Eyes from Argus, 1 platinum and 1 skill point each; they are '
+                    'crafted by Alaris in The Deep (a Passage Scroll to the Deep is bought from Magi Ket for each trip).')
         note.setWordWrap(True);layout.addWidget(note)
         box=QGroupBox('Consumables');grid=QFormLayout(box)
         self.craft_list=QListWidget();self.craft_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
-        self.craft_list.setDefaultDropAction(Qt.DropAction.MoveAction);self.craft_list.setMaximumHeight(124)
+        self.craft_list.setDefaultDropAction(Qt.DropAction.MoveAction);self.craft_list.setMaximumHeight(152)
         for item in craft['order']:
             entry=QListWidgetItem('≡  '+item);entry.setData(Qt.ItemDataRole.UserRole,item)
             entry.setFlags(Qt.ItemFlag.ItemIsEnabled|Qt.ItemFlag.ItemIsUserCheckable|Qt.ItemFlag.ItemIsSelectable|Qt.ItemFlag.ItemIsDragEnabled)
@@ -2298,7 +2302,9 @@ class FarmOptionsDialog(QDialog):
         self.craft_hourly=QCheckBox('Check every 6 hours (wait for trader restock, then run again)');self.craft_hourly.setChecked(craft['check_hourly'])
         form.addRow('Ectos per armbrace',self.craft_ecto);form.addRow('Minimum profit per stack (ectos)',self.craft_profit)
         form.addRow(self.craft_sell);form.addRow('Sell ectos until the bank holds',self.craft_bank)
+        self.craft_sp=QSpinBox();self.craft_sp.setRange(0,1_000_000);self.craft_sp.setGroupSeparatorShown(True);self.craft_sp.setValue(craft['sp_reserve'])
         form.addRow('Most of each consumable per run',self.craft_limit);form.addRow(self.craft_hourly)
+        form.addRow('Skill points to keep (Jadeite stones use 1 each)',self.craft_sp)
         layout.addWidget(box);layout.addStretch()
         return page
 
@@ -2308,7 +2314,8 @@ class FarmOptionsDialog(QDialog):
                   if self.craft_list.item(i).checkState()==Qt.CheckState.Checked]
         return normalize_conscrafter({'order':order,'selected':selected,'arms':{k:s.value() for k,s in self.craft_arms.items()},
             'ecto_per_arm':self.craft_ecto.value(),'min_profit':self.craft_profit.value(),'sell_ectos':self.craft_sell.isChecked(),
-            'bank_target':self.craft_bank.value(),'limit':self.craft_limit.value(),'check_hourly':self.craft_hourly.isChecked()})
+            'bank_target':self.craft_bank.value(),'limit':self.craft_limit.value(),'check_hourly':self.craft_hourly.isChecked(),
+            'sp_reserve':self.craft_sp.value()})
 
     def option_box(self,farm,title,keys):
         box=QGroupBox(title);form=QFormLayout(box)
@@ -2912,7 +2919,8 @@ class Desktop(QMainWindow):
         craft=options['ConsCrafter']
         ini['ConsCrafter']={'Items':'|'.join(craft['selected']),'EctoPerArmbrace':f"{craft['ecto_per_arm']:g}",
             'MinProfitEctos':f"{craft['min_profit']:g}",'SellEctos':str(craft['sell_ectos']).lower(),
-            'BankTarget':str(craft['bank_target']),'Limit':str(craft['limit']),'CheckHourly':str(craft['check_hourly']).lower()}
+            'BankTarget':str(craft['bank_target']),'Limit':str(craft['limit']),'CheckHourly':str(craft['check_hourly']).lower(),
+            'SkillPointReserve':str(craft['sp_reserve'])}
         ini['ConsCrafterArms']={item:f"{value:g}" for item,value in craft['arms'].items()}
         # Profiles are chosen per account; the bot looks them up by the logged-in character.
         for key,names in getattr(self,'account_characters',{}).items():
