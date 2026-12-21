@@ -453,7 +453,8 @@ class QtDesktop(unittest.TestCase):
         craft=w.settings['farm_options']['ConsCrafter']
         self.assertEqual(craft['order'][-1],'Res Scrolls');self.assertEqual(craft['selected'],craft['order'])
         supply=configparser.ConfigParser();supply.read(w.exe.parent/'Config'/'supply.ini')
-        self.assertEqual(supply['ConsCrafter']['Items'],'Essence of Celerity|Armor of Salvation|Grail of Might|Res Scrolls')
+        self.assertEqual(supply['ConsCrafter']['Items'],'Essence of Celerity|Armor of Salvation|Grail of Might|Jadeite Summoning Stone|Res Scrolls')
+        self.assertEqual(supply['ConsCrafter']['SkillPointReserve'],'0')
         self.assertEqual((supply['ConsCrafter']['MinProfitEctos'],supply['ConsCrafter']['CheckHourly']),('0','false'))
         self.assertEqual(supply['ConsCrafterArms']['grail of might'],'2.5')
         # ConsCrafter plays the account's main character, which stays selectable.

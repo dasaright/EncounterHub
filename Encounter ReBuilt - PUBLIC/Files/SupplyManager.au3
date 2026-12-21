@@ -1,7 +1,7 @@
 #include-once
 Global Const $GC_I_SUPPLY_TRADER_LOT = 10
 Global Const $GC_I_SUPPLY_STACK = 250
-Global $g_a_SupplyQuoteModel[8], $g_a_SupplyQuoteID[8] ; trader item IDs cached per material model
+Global $g_a_SupplyQuoteModel[12], $g_a_SupplyQuoteID[12] ; trader item IDs cached per material model
 Global $g_i_SupplyEctoQuote = 0 ; last Argus offer for one ecto
 Global $g_b_SupplyStop = False ; set by a routine (ConsCrafter farm) to end ecto selling early
 ; Minimum time between trader transactions: ~6 per second.
@@ -9,6 +9,11 @@ Global Const $GC_I_SUPPLY_TRADE_INTERVAL_MS = 165
 Global $g_h_SupplyLastTrade = 0
 Global Const $GC_I_SUPPLY_EMBARK = 857
 Global Const $GC_I_SUPPLY_RES_SCROLL = 26501
+; Materials, by index: 0-4 bones, plant fibres, dust, feathers, iron and 5-6 granite, scales (Shad, lots of 10);
+; 7-8 Jadeite Shards, Monstrous Eyes (Argus, one at a time).
+Global Const $GC_I_SUPPLY_MATS = 9
+Global Const $GC_S_SUPPLY_JADEITE = "Jadeite Summoning Stone"
+Global $g_i_SupplyDeepMap = 0 ; The Deep's map ID, learned on the first scroll trip
 Global $g_b_SupplyBusy = False
 Func Supply_ConfigPath()
     Return @ScriptDir & "\Config\supply.ini"
@@ -155,6 +160,11 @@ Func Supply_MoveToCentre()
 EndFunc
 Func Supply_WalkTo($name)
     Local $x=0,$y=0,$ax=0,$ay=0
+    ; Magi Ket (rare scroll trader) stands near the material traders: walk to their corner first.
+    If $name="Magi Ket" Then
+        If Map_GetMapID()=$GC_I_SUPPLY_EMBARK Then Supply_WalkTo("Shad")
+        Return
+    EndIf
     If Not Supply_NPCCoords($name,$x,$y) Then Return
     If Agent_GetDistanceToXY($x,$y)<=300 Then Return
     Supply_Approach($name,$ax,$ay)
@@ -345,7 +355,7 @@ Func Supply_QuoteBuy($model)
     ; the cache is refreshed whenever a quote for it fails.
     Local $diag=""
     Local $slot=-1
-    For $c=0 To 7
+    For $c=0 To 11
         If $g_a_SupplyQuoteModel[$c]=$model Then $slot=$c
     Next
     If $slot>=0 And $g_a_SupplyQuoteID[$slot]<>0 Then
@@ -354,7 +364,7 @@ Func Supply_QuoteBuy($model)
         $diag="cached item "&$g_a_SupplyQuoteID[$slot]&" no quote; "
     EndIf
     If $slot<0 Then
-        For $c=0 To 7
+        For $c=0 To 11
             If $g_a_SupplyQuoteModel[$c]=0 Then
                 $slot=$c
                 ExitLoop
@@ -460,17 +470,45 @@ Func Supply_MatModel($i)
             Return $GC_I_MODELID_FEATHERS
         Case 4
             Return $GC_I_MODELID_IRON
+        Case 5
+            Return $GC_I_MODELID_GRANITE
+        Case 6
+            Return $GC_I_MODELID_SCALES
+        Case 7
+            Return $GC_I_MODELID_JADEIT_SHARD
+        Case 8
+            Return $GC_I_MODELID_MONSTROUS_EYE
     EndSwitch
     Return 0
 EndFunc
 Func Supply_MatName($i)
-    Local $names[5]=["bones","plant fibres","dust","feathers","iron"]
+    Local $names[9]=["bones","plant fibres","dust","feathers","iron","granite slabs","scales","Jadeite Shards","Monstrous Eyes"]
     Return $names[$i]
+EndFunc
+; Who sells material $i, and how many units one purchase gives.
+Func Supply_MatTrader($i)
+    Return $i>=7 ? "Argus" : "Shad"
+EndFunc
+Func Supply_MatLot($i)
+    Return $i>=7 ? 1 : $GC_I_SUPPLY_TRADER_LOT
+EndFunc
+; Crafting fee per item: 1 platinum for Jadeite Summoning Stones, 250g for the others.
+Func Supply_RecipeFee($item)
+    Return $item=$GC_S_SUPPLY_JADEITE ? 1000 : $GC_I_SUPPLY_CRAFT_FEE
+EndFunc
+; Jadeite Summoning Stones also cost one skill point each.
+Func Supply_RecipeSkillPoints($item)
+    Return $item=$GC_S_SUPPLY_JADEITE ? 1 : 0
+EndFunc
+; Skill points the character may spend on crafting (all but the ConsCrafter "SkillPointReserve").
+Func Supply_SpendableSkillPoints()
+    Local $sp=World_GetWorldInfo("CurrentSkillPoints")-Int(IniRead(Supply_ConfigPath(),"ConsCrafter","SkillPointReserve","0"))
+    Return $sp>0 ? $sp : 0
 EndFunc
 ; Recipe for one crafted item: output model, crafter, per-item material needs (index 0-4)
 ; and the largest quantity to request in one craft.
 Func Supply_Recipe($item, ByRef $model, ByRef $npc, ByRef $need, ByRef $batch)
-    Local $n[5]=[0,0,0,0,0]
+    Local $n[$GC_I_SUPPLY_MATS]=[0,0,0,0,0,0,0,0,0]
     Switch $item
         Case "Essence of Celerity"
             $model=$GC_I_MODELID_ESSENCE_OF_CELERITY
@@ -496,6 +534,15 @@ Func Supply_Recipe($item, ByRef $model, ByRef $npc, ByRef $need, ByRef $batch)
             $n[0]=50
             $n[4]=50
             $batch=33
+        Case $GC_S_SUPPLY_JADEITE
+            ; Alaris in The Deep: 10 Granite Slabs, 25 Scales, 5 Jadeite Shards, 2 Monstrous Eyes, 1 platinum, 1 skill point.
+            $model=$GC_I_MODELID_JADEITE_SUMMONING_STONE
+            $npc="Alaris"
+            $n[5]=10
+            $n[6]=25
+            $n[7]=5
+            $n[8]=2
+            $batch=25
         Case Else
             Return False
     EndSwitch
@@ -530,6 +577,14 @@ Func Supply_MatSlot($model)
             Return 11
         Case $GC_I_MODELID_FEATHERS
             Return 12
+        Case $GC_I_MODELID_SCALES
+            Return 4
+        Case $GC_I_MODELID_GRANITE
+            Return 9
+        Case $GC_I_MODELID_MONSTROUS_EYE
+            Return 21
+        Case $GC_I_MODELID_JADEIT_SHARD
+            Return 38
     EndSwitch
     ; other materials (e.g. ectos) use whichever material-storage slot already holds them.
     For $s=1 To 40
@@ -709,13 +764,28 @@ EndFunc
 Func Supply_CraftBulk($item, $count)
     Local $model=0,$npc="",$need[5],$batch=1
     If $count<=0 Or Not Supply_Recipe($item,$model,$npc,$need,$batch) Then Return 0
-    Local $recipe[2][2],$r=0
-    For $i=0 To 4
+    Local $fee=Supply_RecipeFee($item),$sp=Supply_RecipeSkillPoints($item)
+    Local $r=0
+    For $i=0 To $GC_I_SUPPLY_MATS-1
+        If $need[$i]>0 Then $r+=1
+    Next
+    Local $recipe[$r][2]
+    $r=0
+    For $i=0 To $GC_I_SUPPLY_MATS-1
         If $need[$i]=0 Then ContinueLoop
         $recipe[$r][0]=Supply_MatModel($i)
         $recipe[$r][1]=$need[$i]
         $r+=1
     Next
+    If $sp>0 And Floor(Supply_SpendableSkillPoints()/$sp)<$count Then
+        $count=Floor(Supply_SpendableSkillPoints()/$sp)
+        AddOns_Out("[SUPPLY] Skill points allow "&$count&" "&$item)
+        If $count<=0 Then Return 0
+    EndIf
+    If $npc="Alaris" And Not Supply_ToDeep() Then
+        AddOns_Out("[SUPPLY] Could not get to The Deep to craft "&$item)
+        Return 0
+    EndIf
     If Not Supply_Talk($npc) Then
         AddOns_Out("[SUPPLY] Crafter unavailable for "&$item&": "&$npc)
         Return 0
@@ -726,20 +796,21 @@ Func Supply_CraftBulk($item, $count)
         If $want>$batch Then $want=$batch
         ; Bring this batch's materials from storage into the bags.
         Local $moved=False
-        For $i=0 To 4
+        For $i=0 To $GC_I_SUPPLY_MATS-1
             If $need[$i]=0 Then ContinueLoop
             Local $short=$need[$i]*$want-Supply_BagCount(Supply_MatModel($i))
             If $short>0 And Supply_WithdrawMat(Supply_MatModel($i),$short)>0 Then $moved=True
         Next
         ; Craft only what the bags can cover.
         Local $k=$want
-        For $i=0 To 4
+        If $sp>0 And Floor(Supply_SpendableSkillPoints()/$sp)<$k Then $k=Floor(Supply_SpendableSkillPoints()/$sp)
+        For $i=0 To $GC_I_SUPPLY_MATS-1
             If $need[$i]=0 Then ContinueLoop
             Local $fit=Floor(Supply_BagCount(Supply_MatModel($i))/$need[$i])
             If $fit<$k Then $k=$fit
         Next
         If $k<=0 Then
-            AddOns_Out("[SUPPLY] Out of materials for "&$item&" after "&$made&" craft(s)")
+            AddOns_Out("[SUPPLY] Out of "&(($sp>0 And Supply_SpendableSkillPoints()<$sp) ? "skill points" : "materials")&" for "&$item&" after "&$made&" craft(s)")
             ExitLoop
         EndIf
         If AddOns_GetEmptyInventorySlotCount()<1 Then
@@ -747,8 +818,8 @@ Func Supply_CraftBulk($item, $count)
             ExitLoop
         EndIf
         Local $goldBefore=Item_GetInventoryInfo("GoldCharacter")
-        If Not Supply_KeepGold($GC_I_SUPPLY_CRAFT_FEE*$k) Then
-            AddOns_Out("[SUPPLY] Cannot carry the "&($GC_I_SUPPLY_CRAFT_FEE*$k)&"g crafting fee for "&$k&" "&$item&"; stopping after "&$made&" craft(s)")
+        If Not Supply_KeepGold($fee*$k) Then
+            AddOns_Out("[SUPPLY] Cannot carry the "&($fee*$k)&"g crafting fee for "&$k&" "&$item&"; stopping after "&$made&" craft(s)")
             ExitLoop
         EndIf
         ; Storage transfers can close the crafter window; reopen it before crafting.
@@ -757,7 +828,7 @@ Func Supply_CraftBulk($item, $count)
         EndIf
         Local $before=Supply_Stock($item)
         Supply_PaceTrade()
-        If Not Merchant_CraftItem($model,$GC_I_SUPPLY_CRAFT_FEE,$recipe,$k) Then
+        If Not Merchant_CraftItem($model,$fee,$recipe,$k) Then
             AddOns_Out("[SUPPLY] Craft request for "&$k&" "&$item&" was refused; stopping after "&$made&" craft(s)")
             ExitLoop
         EndIf
@@ -774,6 +845,69 @@ Func Supply_CraftBulk($item, $count)
     WEnd
     If $made>0 Then AddOns_Out("[SUPPLY] Crafted "&$made&" "&$item&" (stock "&$startStock&" -> "&Supply_Stock($item)&")")
     Return $made
+EndFunc
+; Get to The Deep for Alaris: buy a Passage Scroll to the Deep from Magi Ket in Embark Beach (unless one is carried)
+; and use it. Already there when Alaris is in sight outside Embark Beach.
+Func Supply_InDeep()
+    If Map_GetMapID()=$GC_I_SUPPLY_EMBARK Then Return False
+    If $g_i_SupplyDeepMap<>0 Then Return Map_GetMapID()=$g_i_SupplyDeepMap
+    Return Supply_NPCByName("Alaris")<>0
+EndFunc
+Func Supply_ToDeep()
+    If Supply_InDeep() Then Return True
+    Local $scroll=$GC_I_MODELID_PASSAGE_SCROLL_TO_THE_DEEP
+    If Map_GetMapID()<>$GC_I_SUPPLY_EMBARK Then
+        AddOns_Out("[SUPPLY] Travelling to Embark Beach for a Passage Scroll to the Deep")
+        If Not Map_TravelTo($GC_I_SUPPLY_EMBARK,$GC_I_DISTRICT_LANGUAGE_ENGLISH,$GC_I_DISTRICT_REGION_AMERICA,0,True) Then Return False
+        Sleep(1000)
+    EndIf
+    If Supply_BagCount($scroll)=0 And AddOns_GetStorageItemCountbyModelID($scroll,False)>0 Then Supply_WithdrawMat($scroll,1)
+    If Supply_BagCount($scroll)=0 Then
+        If Not Supply_Talk("Magi Ket") Then Return False
+        Local $quote=Supply_QuoteBuy($scroll)
+        If $quote<=0 And Supply_Talk("Magi Ket") Then $quote=Supply_QuoteBuy($scroll)
+        If $quote<=0 Then
+            AddOns_Out("[SUPPLY] Magi Ket has no Passage Scroll to the Deep for sale")
+            Return False
+        EndIf
+        If Not Supply_KeepGold($quote) Then
+            AddOns_Out("[SUPPLY] Cannot carry "&$quote&"g for a Passage Scroll to the Deep")
+            Return False
+        EndIf
+        Supply_PaceTrade()
+        Supply_TraderBuy()
+        If Not Supply_WaitArrival($scroll,1,3000) Then
+            AddOns_Out("[SUPPLY] The Passage Scroll to the Deep did not arrive")
+            Return False
+        EndIf
+        AddOns_Out("[SUPPLY] Bought a Passage Scroll to the Deep for "&$quote&"g")
+    EndIf
+    Local $items=Item_GetInventoryArray(),$id=0
+    For $i=0 To UBound($items,$UBOUND_ROWS)-1
+        If $items[$i][$GC_I_INVENTORY_MODELID]=$scroll Then
+            $id=$items[$i][$GC_I_INVENTORY_ITEMID]
+            ExitLoop
+        EndIf
+    Next
+    If $id=0 Then Return False
+    AddOns_Out("[SUPPLY] Using the Passage Scroll to the Deep")
+    Local $from=Map_GetMapID()
+    Map_InitMapIsLoaded()
+    Item_UseItem($id)
+    Map_WaitMapIsLoaded(30000)
+    Map_WaitMapLoading(-1,-1,15000)
+    Local $t=TimerInit()
+    While Map_GetMapID()=$from And TimerDiff($t)<5000
+        Sleep(250)
+    WEnd
+    If Map_GetMapID()=$from Then
+        AddOns_Out("[SUPPLY] The scroll did not take the character to The Deep")
+        Return False
+    EndIf
+    $g_i_SupplyDeepMap=Map_GetMapID()
+    Sleep(1000)
+    AddOns_Out("[SUPPLY] Arrived in The Deep (map "&$g_i_SupplyDeepMap&")")
+    Return True
 EndFunc
 ; Share live trader prices with Encounter Hub through Config\market.prices.ini. All bots
 ; write the same file, at most once a minute (judged by the file's last write time).
@@ -1115,7 +1249,7 @@ Global Const $GC_I_CRAFT_RECHECK_MS = 21600000, $GC_I_CRAFT_RECHECK_MIN_GAP_MS =
 
 Global $g_i_Craft_Limit = 0, $g_i_Craft_BankTarget = 900000
 Global $g_f_Craft_EctoPerArm = 26, $g_f_Craft_ArmsPerStack = 5, $g_f_Craft_MinProfit = 20
-Global $g_i_Craft_EctoPrice = 0, $g_a_Craft_LotPrice[5] = [0, 0, 0, 0, 0], $g_f_Craft_LoggedProfit = -99999
+Global $g_i_Craft_EctoPrice = 0, $g_a_Craft_LotPrice[9] = [0, 0, 0, 0, 0, 0, 0, 0, 0] ; last price per purchase (10-unit lot, or 1 unit at Argus), $g_f_Craft_LoggedProfit = -99999
 Global $g_i_Craft_Made = 0, $g_i_Craft_ItemMade = 0, $g_i_Craft_GoldSpent = 0, $g_i_Craft_EctosSold = 0, $g_i_Craft_GoldFromEctos = 0
 Global $g_s_Craft_Current = ""
 Global $g_h_Craft_NextRun = 0, $g_i_Craft_WaitMs = 0 ; 6-hour re-check: a run is due once TimerDiff($g_h_Craft_NextRun) >= $g_i_Craft_WaitMs
@@ -1237,10 +1371,10 @@ Func Craft_Run()
 
 	; The checked consumables, top first, that can reach the minimum profit at all.
 	Local $l_as_Listed = StringSplit(Craft_Setting("Items", "Res Scrolls"), "|", 2)
-	Local $l_as_Items[4], $l_af_Arms[4], $l_i_N = 0
+	Local $l_as_Items[6], $l_af_Arms[6], $l_i_N = 0
 	For $l_s_Item In $l_as_Listed
 		$l_s_Item = StringStripWS($l_s_Item, 3)
-		If $l_s_Item = "" Or $l_i_N >= 4 Then ContinueLoop
+		If $l_s_Item = "" Or $l_i_N >= 6 Then ContinueLoop
 		Local $l_f_Arms = Number(IniRead(Supply_ConfigPath(), "ConsCrafterArms", $l_s_Item, "0"))
 		Local $l_i_M = 0, $l_s_Npc = "", $l_ai_Need[5], $l_i_Batch = 1
 		If Not Supply_Recipe($l_s_Item, $l_i_M, $l_s_Npc, $l_ai_Need, $l_i_Batch) Then
@@ -1290,7 +1424,7 @@ Func Craft_Run()
 			$g_f_Craft_ArmsPerStack = $l_af_Arms[$i]
 			$g_i_Craft_ItemMade = 0
 			$g_f_Craft_LoggedProfit = -99999
-			For $m = 0 To 4
+			For $m = 0 To $GC_I_SUPPLY_MATS - 1
 				$g_a_Craft_LotPrice[$m] = 0
 			Next
 			AddOns_Out("[CRAFT] == " & $l_as_Items[$i] & " (" & ($i + 1) & " of " & $l_i_N & "), a stack sells for " & $l_af_Arms[$i] & "a = " & Craft_Num($g_f_Craft_EctoPerArm * $l_af_Arms[$i]) & " ectos")
@@ -1331,7 +1465,7 @@ EndFunc
 ; tabs. Returns True when at least one bag slot was freed.
 Func Craft_Stash(ByRef $a_ai_Need)
 	Local $l_i_Before = AddOns_GetEmptyInventorySlotCount()
-	For $i = 0 To 4
+	For $i = 0 To $GC_I_SUPPLY_MATS - 1
 		If $a_ai_Need[$i] = 0 Then ContinueLoop
 		Supply_DepositMatStorage(Supply_MatModel($i))
 		AddOns_DepositItemsToStorage(Supply_MatModel($i), -1, 1, True, False)
@@ -1343,7 +1477,7 @@ EndFunc
 ; Items the owned materials (bags + storage) can make.
 Func Craft_UnitsOwned(ByRef $a_ai_Need)
 	Local $l_i_Units = -1
-	For $i = 0 To 4
+	For $i = 0 To $GC_I_SUPPLY_MATS - 1
 		If $a_ai_Need[$i] = 0 Then ContinueLoop
 		Local $l_i_U = Floor(Supply_MatOwned($i) / $a_ai_Need[$i])
 		If $l_i_Units < 0 Or $l_i_U < $l_i_Units Then $l_i_Units = $l_i_U
@@ -1351,58 +1485,69 @@ Func Craft_UnitsOwned(ByRef $a_ai_Need)
 	Return $l_i_Units < 0 ? 0 : $l_i_Units
 EndFunc
 
-; One cycle: buy materials until the bags and storage are full (or Shad runs out, the gold runs out, the limit is
+; One cycle: buy materials until the bags and storage are full (or a trader runs out, the gold runs out, the limit is
 ; reached), then make a single trip to the crafter and craft everything. Returns "" to continue, or why to stop.
+; Shad sells the common materials in lots of 10, Argus the rare ones (Jadeite Shards, Monstrous Eyes) one at a time.
+; Jadeite Summoning Stones are crafted by Alaris in The Deep; the cycle comes back to Embark Beach afterwards.
 Func Craft_Cycle($a_s_Item, $a_b_SellEctos)
 	Local $l_i_Model = 0, $l_s_Npc = "", $need[5], $l_i_Batch = 1
 	If Not Supply_Recipe($a_s_Item, $l_i_Model, $l_s_Npc, $need, $l_i_Batch) Then Return "unknown consumable " & $a_s_Item
 	If Craft_Stopping() Then Return "stop requested"
 	If $g_i_Craft_Limit > 0 And $g_i_Craft_ItemMade >= $g_i_Craft_Limit Then Return "reached the limit of " & $g_i_Craft_Limit
+	If Not Craft_AtEmbarkUS() And Not Craft_ToEmbark() Then Return "could not reach Embark Beach"
+	Local $l_i_Fee = Supply_RecipeFee($a_s_Item), $l_i_SkillPts = Supply_RecipeSkillPoints($a_s_Item)
 
 	; Buy in chunks of about one 250-stack of the largest material (10 Res Scrolls, 5 of the others), so the
 	; materials stay balanced and the trader quote stays cached within a chunk.
 	Local $l_i_MaxNeed = 0
-	For $i = 0 To 4
+	For $i = 0 To $GC_I_SUPPLY_MATS - 1
 		If $need[$i] > $l_i_MaxNeed Then $l_i_MaxNeed = $need[$i]
 	Next
 	Local $l_i_Chunk = Floor($GC_I_SUPPLY_STACK / $l_i_MaxNeed)
 	If $l_i_Chunk < 1 Then $l_i_Chunk = 1
 	Local $l_i_MaxUnits = ($g_i_Craft_Limit > 0) ? $g_i_Craft_Limit - $g_i_Craft_ItemMade : 1000000
+	; Items that cost skill points: never buy for more than the character can craft.
+	If $l_i_SkillPts > 0 Then
+		Local $l_i_BySp = Floor(Supply_SpendableSkillPoints() / $l_i_SkillPts)
+		If $l_i_BySp <= 0 Then Return "no skill points left (" & World_GetWorldInfo("CurrentSkillPoints") & ", keeping " & Int(Craft_Setting("SkillPointReserve", "0")) & ")"
+		If $l_i_BySp < $l_i_MaxUnits Then $l_i_MaxUnits = $l_i_BySp
+	EndIf
 
-	Local $l_ai_Owned[5], $l_ai_Bought[5]
-	For $i = 0 To 4
+	Local $l_ai_Owned[$GC_I_SUPPLY_MATS], $l_ai_Bought[$GC_I_SUPPLY_MATS]
+	For $i = 0 To $GC_I_SUPPLY_MATS - 1
 		$l_ai_Owned[$i] = ($need[$i] = 0) ? 0 : Supply_MatOwned($i)
 		$l_ai_Bought[$i] = 0
 	Next
 	Local $l_i_Units = Craft_UnitsOwned($need)
 	If $l_i_Units > $l_i_MaxUnits Then $l_i_Units = $l_i_MaxUnits
-	Local $l_s_Stop = "", $l_b_Full = False, $l_i_Lots = 0, $l_b_Talked = False
+	Local $l_s_Stop = "", $l_b_Full = False, $l_i_Lots = 0, $l_b_Priced = False, $l_s_At = ""
 
 	; 1. Buy until full.
 	While $l_i_Units < $l_i_MaxUnits And $l_s_Stop = "" And Not $l_b_Full
 		Local $l_i_Target = $l_i_Units + $l_i_Chunk
 		If $l_i_Target > $l_i_MaxUnits Then $l_i_Target = $l_i_MaxUnits
-		For $i = 0 To 4
+		For $i = 0 To $GC_I_SUPPLY_MATS - 1
 			If $need[$i] = 0 Then ContinueLoop
-			Local $l_i_Missing = $need[$i] * $l_i_Target - $l_ai_Owned[$i] - $l_ai_Bought[$i] * $GC_I_SUPPLY_TRADER_LOT
-			Local $l_i_LotsNow = ($l_i_Missing > 0) ? Ceiling($l_i_Missing / $GC_I_SUPPLY_TRADER_LOT) : 0
+			Local $l_s_Trader = Supply_MatTrader($i), $l_i_Lot = Supply_MatLot($i)
+			Local $l_i_Missing = $need[$i] * $l_i_Target - $l_ai_Owned[$i] - $l_ai_Bought[$i] * $l_i_Lot
+			Local $l_i_LotsNow = ($l_i_Missing > 0) ? Ceiling($l_i_Missing / $l_i_Lot) : 0
 			For $j = 1 To $l_i_LotsNow
 				If Craft_Stopping() Then
 					$l_s_Stop = "stop requested"
 					ExitLoop 2
 				EndIf
-				If Not $l_b_Talked Then
-					If Not Supply_Talk("Shad") Then
-						$l_s_Stop = "could not reach Shad"
-						ExitLoop 2
-					EndIf
-					$l_b_Talked = True
+				If Not $l_b_Priced Then
 					; Price every material first so the profit is known before spending anything.
-					For $m = 0 To 4
+					For $m = 0 To $GC_I_SUPPLY_MATS - 1
 						If $need[$m] = 0 Then ContinueLoop
+						If Not Craft_AtTrader(Supply_MatTrader($m), $l_s_At) Then
+							$l_s_Stop = "could not reach " & Supply_MatTrader($m)
+							ExitLoop 3
+						EndIf
 						Local $l_i_Q = Supply_QuoteBuy(Supply_MatModel($m))
 						If $l_i_Q > 0 Then $g_a_Craft_LotPrice[$m] = $l_i_Q
 					Next
+					$l_b_Priced = True
 					$l_s_Stop = Craft_ProfitGate($need)
 					If $l_s_Stop <> "" Then ExitLoop 2
 				EndIf
@@ -1413,58 +1558,58 @@ Func Craft_Cycle($a_s_Item, $a_b_SellEctos)
 						$l_b_Full = True
 						ExitLoop 2
 					EndIf
-					If Not Supply_Talk("Shad") Then
-						$l_s_Stop = "could not get back to Shad"
-						ExitLoop 2
-					EndIf
+					$l_s_At = ""
 				EndIf
-				; Shad gives no quote to a character who can't pay, so make sure there is gold first: enough in total
+				; Traders give no quote to a character who can't pay, so make sure there is gold first: enough in total
 				; for the fees owed plus a working float, and the float carried.
-				If Craft_TotalGold() < $GC_I_SUPPLY_CRAFT_FEE * $l_i_Target + $GC_I_CRAFT_WORKING_GOLD Then
+				If Craft_TotalGold() < $l_i_Fee * $l_i_Target + $GC_I_CRAFT_WORKING_GOLD Then
 					If Not $a_b_SellEctos Then
 						$l_s_Stop = "out of gold (ecto selling is off)"
 						ExitLoop 2
 					EndIf
-					If Not Craft_RefreshGold($g_i_Craft_BankTarget + $GC_I_CRAFT_WORKING_GOLD, $need) Or Craft_TotalGold() < $GC_I_SUPPLY_CRAFT_FEE * $l_i_Target + $GC_I_CRAFT_WORKING_GOLD Then
+					$l_s_At = ""
+					If Not Craft_RefreshGold($g_i_Craft_BankTarget + $GC_I_CRAFT_WORKING_GOLD, $need) Or Craft_TotalGold() < $l_i_Fee * $l_i_Target + $GC_I_CRAFT_WORKING_GOLD Then
 						$l_s_Stop = Craft_ProfitGate($need)
 						If $l_s_Stop = "" Then $l_s_Stop = "out of gold and no more ectos could be sold"
 						ExitLoop 2
 					EndIf
-					If Not Supply_Talk("Shad") Then
-						$l_s_Stop = "could not get back to Shad"
-						ExitLoop 2
-					EndIf
+				EndIf
+				If Not Craft_AtTrader($l_s_Trader, $l_s_At) Then
+					$l_s_Stop = "could not get back to " & $l_s_Trader
+					ExitLoop 2
 				EndIf
 				If Item_GetInventoryInfo("GoldCharacter") < $GC_I_CRAFT_WORKING_GOLD / 2 Then Supply_KeepGold($GC_I_CRAFT_WORKING_GOLD)
 				Local $l_i_Quote = Supply_QuoteBuy(Supply_MatModel($i))
 				If $l_i_Quote <= 0 Then
-					If Supply_Talk("Shad") Then $l_i_Quote = Supply_QuoteBuy(Supply_MatModel($i))
+					$l_s_At = ""
+					If Craft_AtTrader($l_s_Trader, $l_s_At) Then $l_i_Quote = Supply_QuoteBuy(Supply_MatModel($i))
 				EndIf
 				If $l_i_Quote <= 0 Then
-					$l_s_Stop = "Shad has no " & Supply_MatName($i) & " for sale (out of stock)"
+					$l_s_Stop = $l_s_Trader & " has no " & Supply_MatName($i) & " for sale (out of stock)"
 					ExitLoop 2
 				EndIf
 				$g_a_Craft_LotPrice[$i] = $l_i_Quote
 				$l_s_Stop = Craft_ProfitGate($need)
 				If $l_s_Stop <> "" Then ExitLoop 2
-				; Gold for this lot plus the crafting fees of everything bought so far.
-				Local $l_i_FeeReserve = $GC_I_SUPPLY_CRAFT_FEE * $l_i_Target
+				; Gold for this purchase plus the crafting fees of everything bought so far.
+				Local $l_i_FeeReserve = $l_i_Fee * $l_i_Target
 				If Craft_TotalGold() - $l_i_Quote < $l_i_FeeReserve Then
 					If Not $a_b_SellEctos Then
 						$l_s_Stop = "out of gold (ecto selling is off)"
 						ExitLoop 2
 					EndIf
-					; Sell enough for about five more chunks so Argus isn't visited for every lot...
-					Local $l_i_Goal = $l_i_FeeReserve + $GC_I_SUPPLY_CRAFT_FEE * $l_i_Chunk * 5 + $l_i_Quote * Ceiling($l_i_MaxNeed * $l_i_Chunk / $GC_I_SUPPLY_TRADER_LOT) * 2 * 5
+					; Sell enough for about five more chunks so Argus isn't visited for every purchase...
+					Local $l_i_Goal = $l_i_FeeReserve + Craft_StackCost($need) / $GC_I_SUPPLY_STACK * $l_i_Chunk * 2 * 5
 					; ...and at least enough to put the bank target in the bank (about 20k stays carried).
 					If $g_i_Craft_BankTarget + 20000 > $l_i_Goal Then $l_i_Goal = $g_i_Craft_BankTarget + 20000
+					$l_s_At = ""
 					If Not Craft_RefreshGold($l_i_Goal, $need) Then
 						$l_s_Stop = Craft_ProfitGate($need)
 						If $l_s_Stop = "" Then $l_s_Stop = "out of gold and no more ectos could be sold"
 						ExitLoop 2
 					EndIf
-					If Not Supply_Talk("Shad") Then
-						$l_s_Stop = "could not get back to Shad"
+					If Not Craft_AtTrader($l_s_Trader, $l_s_At) Then
+						$l_s_Stop = "could not get back to " & $l_s_Trader
 						ExitLoop 2
 					EndIf
 					$l_i_Quote = Supply_QuoteBuy(Supply_MatModel($i))
@@ -1475,7 +1620,7 @@ Func Craft_Cycle($a_s_Item, $a_b_SellEctos)
 					EndIf
 				EndIf
 				If Not Supply_KeepGold($l_i_Quote) Then
-					$l_s_Stop = "cannot carry " & Craft_Gold($l_i_Quote) & " for the next lot"
+					$l_s_Stop = "cannot carry " & Craft_Gold($l_i_Quote) & " for the next purchase"
 					ExitLoop 2
 				EndIf
 				Supply_PaceTrade()
@@ -1494,8 +1639,8 @@ Func Craft_Cycle($a_s_Item, $a_b_SellEctos)
 		Do
 			Sleep(250)
 			$l_b_Arrived = True
-			For $i = 0 To 4
-				If $need[$i] > 0 And Supply_MatOwned($i) < $l_ai_Owned[$i] + $l_ai_Bought[$i] * $GC_I_SUPPLY_TRADER_LOT Then $l_b_Arrived = False
+			For $i = 0 To $GC_I_SUPPLY_MATS - 1
+				If $need[$i] > 0 And Supply_MatOwned($i) < $l_ai_Owned[$i] + $l_ai_Bought[$i] * Supply_MatLot($i) Then $l_b_Arrived = False
 			Next
 		Until $l_b_Arrived Or TimerDiff($l_h_T) > 5000
 		If Not $l_b_Arrived Then AddOns_Out("[CRAFT] Some purchases have not arrived yet; crafting what is there")
@@ -1516,12 +1661,28 @@ Func Craft_Cycle($a_s_Item, $a_b_SellEctos)
 		$l_s_Stop = $l_b_Full ? "bags and storage are full" : "not enough materials for one " & $a_s_Item
 	EndIf
 
-	; 3. Crafted items go to storage.
+	; 3. Crafted items go to storage (The Deep has a Xunlai chest too), then back to Embark Beach.
 	If Supply_Count($l_i_Model) > 0 Then
 		AddOns_DepositItemsToStorage($l_i_Model, -1, -1, True, False)
 		Supply_WaitGone($l_i_Model, 0, 2000)
 	EndIf
+	If Not Craft_AtEmbarkUS() Then
+		Craft_StoreLeftovers($a_s_Item)
+		AddOns_Out("[CRAFT] Travelling back to Embark Beach")
+		If Not Craft_ToEmbark() And $l_s_Stop = "" Then $l_s_Stop = "could not get back to Embark Beach"
+	EndIf
 	Return $l_s_Stop
+EndFunc
+
+; Talk to $a_s_Trader unless its window is already open ($a_s_At names the trader last talked to; "" = none).
+Func Craft_AtTrader($a_s_Trader, ByRef $a_s_At)
+	If $a_s_At = $a_s_Trader Then Return True
+	If Not Supply_Talk($a_s_Trader) Then
+		$a_s_At = ""
+		Return False
+	EndIf
+	$a_s_At = $a_s_Trader
+	Return True
 EndFunc
 
 ; Sell ectos to Argus until bank + carried gold reaches $target. Ectos come from the bags, then from storage.
@@ -1557,11 +1718,11 @@ EndFunc
 #Region Profit
 ; Gold to make one 250 stack at Shad's current lot prices, plus the crafting fees; 0 while unpriced.
 Func Craft_StackCost(ByRef $a_ai_Need)
-	Local $l_f_Each = $GC_I_SUPPLY_CRAFT_FEE
-	For $i = 0 To 4
+	Local $l_f_Each = Supply_RecipeFee($g_s_Craft_Current)
+	For $i = 0 To $GC_I_SUPPLY_MATS - 1
 		If $a_ai_Need[$i] = 0 Then ContinueLoop
 		If $g_a_Craft_LotPrice[$i] <= 0 Then Return 0
-		$l_f_Each += $a_ai_Need[$i] * $g_a_Craft_LotPrice[$i] / $GC_I_SUPPLY_TRADER_LOT
+		$l_f_Each += $a_ai_Need[$i] * $g_a_Craft_LotPrice[$i] / Supply_MatLot($i)
 	Next
 	Return $l_f_Each * $GC_I_SUPPLY_STACK
 EndFunc
@@ -1630,7 +1791,7 @@ Func Craft_AddTotal($a_s_Item, $a_i_Made, $a_f_CostEach = 0)
 		FileClose($l_h_Csv)
 	EndIf
 	Local $l_s_Line = ""
-	For $l_s_Name In StringSplit("Res Scrolls|Essence of Celerity|Armor of Salvation|Grail of Might", "|", 2)
+	For $l_s_Name In StringSplit("Res Scrolls|Essence of Celerity|Armor of Salvation|Grail of Might|" & $GC_S_SUPPLY_JADEITE, "|", 2)
 		$l_s_Line &= ($l_s_Line = "" ? "" : ", ") & $l_s_Name & " " & IniRead($l_s_Path, "Totals", $l_s_Name, "0")
 	Next
 	AddOns_Out("[CRAFT] Crafted totals: " & $l_s_Line)
@@ -1642,7 +1803,7 @@ EndFunc
 Func Craft_StoreLeftovers($a_s_Item)
 	Local $l_i_Model = 0, $l_s_Npc = "", $l_ai_Need[5], $l_i_Batch = 1
 	If Not Supply_Recipe($a_s_Item, $l_i_Model, $l_s_Npc, $l_ai_Need, $l_i_Batch) Then Return
-	For $i = 0 To 4
+	For $i = 0 To $GC_I_SUPPLY_MATS - 1
 		If $l_ai_Need[$i] = 0 Or Supply_BagCount(Supply_MatModel($i)) = 0 Then ContinueLoop
 		Supply_DepositMatStorage(Supply_MatModel($i))
 		If Supply_Count(Supply_MatModel($i)) > 0 Then AddOns_DepositItemsToStorage(Supply_MatModel($i), -1, -1, True, False)
