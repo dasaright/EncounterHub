@@ -325,6 +325,20 @@ class QtDesktop(unittest.TestCase):
         self.assertTrue(call('GET','/job')[1]['finished'])
         w.sessions.clear();self.assertEqual(call('POST','/trade')[0],409)
 
+    def test_remote_trade_and_resume_target_one_account(self):
+        w=self.window
+        class Process:
+            def poll(self):return None
+        name='Character One';character=w.tree.set(name,'character')
+        sent=[];w.command=lambda command,names=None:sent.append((command,list(names or [])))
+        self.assertEqual(w.remote_start('trade',{'characters':[character]})[0],409)  # not running yet
+        w.sessions[name]={'process':Process(),'phase':'done','stopping':False}
+        code,reply=w.remote_start('trade',{'characters':[character]})
+        self.assertEqual((code,reply['accepted'],reply['not_running']),(200,[character],[]))
+        self.assertEqual(sent[-1],('Trade Mode',[name]));self.assertEqual(list(w.remote_job['names']),[name])
+        self.assertEqual(w.remote_start('running',{'all':True})[1]['accepted'],[character]);self.assertEqual(sent[-1],('Resume',[name]))
+        self.assertEqual(w.remote_start('running',{'characters':['Nobody']})[0],404)
+
     def test_remote_window_mirrors_and_drives_the_hub(self):
         import time
         from qt_app import RemoteServer,RemoteDesktop,RemoteHub,QtDialogs
