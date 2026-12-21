@@ -1091,7 +1091,7 @@ EndFunc
 	profit per 250 stack (valued in armbraces and ectos) falls below the minimum, Shad runs out of a material, or
 	its limit is reached. Materials are bought until the bags and storage are full, then crafted in one trip;
 	ectos are sold to Argus (never below the break-even price) when gold runs short.
-	With CheckHourly on, the bot then waits until an hour after the run started (at least 10 minutes after it
+	With CheckHourly on, the bot then waits until 6 hours after the run started (at least 10 minutes after it
 	ended) for the traders to restock and runs again; otherwise it goes idle after the run.
 	A pause (Pause, Force Pause, Trade Mode, Buy Cons) works like ConsCrafter's Stop: the current step finishes,
 	what was bought is crafted, everything is stored, then the bot pauses.
@@ -1111,14 +1111,14 @@ EndFunc
 
 Global Const $GC_I_CRAFT_WORKING_GOLD = 20000 ; gold kept carried for trades
 Global Const $GC_I_CRAFT_ECTO_STACK = 200 ; ectos carried for selling, withdrawn in one go
-Global Const $GC_I_CRAFT_RECHECK_MS = 3600000, $GC_I_CRAFT_RECHECK_MIN_GAP_MS = 600000
+Global Const $GC_I_CRAFT_RECHECK_MS = 21600000, $GC_I_CRAFT_RECHECK_MIN_GAP_MS = 600000
 
 Global $g_i_Craft_Limit = 0, $g_i_Craft_BankTarget = 900000
 Global $g_f_Craft_EctoPerArm = 26, $g_f_Craft_ArmsPerStack = 5, $g_f_Craft_MinProfit = 20
 Global $g_i_Craft_EctoPrice = 0, $g_a_Craft_LotPrice[5] = [0, 0, 0, 0, 0], $g_f_Craft_LoggedProfit = -99999
 Global $g_i_Craft_Made = 0, $g_i_Craft_ItemMade = 0, $g_i_Craft_GoldSpent = 0, $g_i_Craft_EctosSold = 0, $g_i_Craft_GoldFromEctos = 0
 Global $g_s_Craft_Current = ""
-Global $g_h_Craft_NextRun = 0, $g_i_Craft_WaitMs = 0 ; hourly re-check: a run is due once TimerDiff($g_h_Craft_NextRun) >= $g_i_Craft_WaitMs
+Global $g_h_Craft_NextRun = 0, $g_i_Craft_WaitMs = 0 ; 6-hour re-check: a run is due once TimerDiff($g_h_Craft_NextRun) >= $g_i_Craft_WaitMs
 
 #Region Settings
 Func Craft_Setting($a_s_Key, $a_v_Default)
@@ -1162,7 +1162,7 @@ Func Craft_Stopping()
 	Return $g_b_SupplyStop
 EndFunc
 
-; One main-loop pass: wait out the hourly restock window, or run once.
+; One main-loop pass: wait out the 6-hour restock window, or run once.
 Func Craft_Main()
 	AddOns_PurgeHook()
 	If $g_h_Craft_NextRun <> 0 Then
@@ -1176,7 +1176,7 @@ Func Craft_Main()
 				Sleep(500)
 			WEnd
 			If TimerDiff($g_h_Craft_NextRun) < $g_i_Craft_WaitMs Then Return True
-			AddOns_Out("[CRAFT] Hourly check: running again to see if the traders restocked")
+			AddOns_Out("[CRAFT] 6-hour check: running again to see if the traders restocked")
 		EndIf
 	EndIf
 	$g_h_Craft_NextRun = 0
@@ -1194,9 +1194,9 @@ Func Craft_Main()
 		If $l_i_Wait < $GC_I_CRAFT_RECHECK_MIN_GAP_MS Then $l_i_Wait = $GC_I_CRAFT_RECHECK_MIN_GAP_MS
 		$g_i_Craft_WaitMs = $l_i_Wait
 		$g_h_Craft_NextRun = TimerInit()
-		AddOns_Out("[CRAFT] Check every hour: next run at " & Craft_ClockIn($l_i_Wait) & " (waiting for trader restock)")
+		AddOns_Out("[CRAFT] Check every 6 hours: next run at " & Craft_ClockIn($l_i_Wait) & " (waiting for trader restock)")
 	Else
-		AddOns_Out("[CRAFT] Run finished and Check every hour is off; the bot is now paused")
+		AddOns_Out("[CRAFT] Run finished and Check every 6 hours is off; the bot is now paused")
 		$g_b_PauseRequested = True
 	EndIf
 	Return True

@@ -2295,7 +2295,7 @@ class FarmOptionsDialog(QDialog):
         self.craft_bank=QSpinBox();self.craft_bank.setRange(0,1_000_000);self.craft_bank.setSingleStep(50_000);self.craft_bank.setGroupSeparatorShown(True)
         self.craft_bank.setValue(craft['bank_target'])
         self.craft_limit=QSpinBox();self.craft_limit.setRange(0,1_000_000);self.craft_limit.setSpecialValueText('No limit');self.craft_limit.setValue(craft['limit'])
-        self.craft_hourly=QCheckBox('Check every hour (wait for trader restock, then run again)');self.craft_hourly.setChecked(craft['check_hourly'])
+        self.craft_hourly=QCheckBox('Check every 6 hours (wait for trader restock, then run again)');self.craft_hourly.setChecked(craft['check_hourly'])
         form.addRow('Ectos per armbrace',self.craft_ecto);form.addRow('Minimum profit per stack (ectos)',self.craft_profit)
         form.addRow(self.craft_sell);form.addRow('Sell ectos until the bank holds',self.craft_bank)
         form.addRow('Most of each consumable per run',self.craft_limit);form.addRow(self.craft_hourly)
