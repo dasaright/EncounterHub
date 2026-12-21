@@ -1249,7 +1249,7 @@ Global Const $GC_I_CRAFT_RECHECK_MS = 21600000, $GC_I_CRAFT_RECHECK_MIN_GAP_MS =
 
 Global $g_i_Craft_Limit = 0, $g_i_Craft_BankTarget = 900000
 Global $g_f_Craft_EctoPerArm = 26, $g_f_Craft_ArmsPerStack = 5, $g_f_Craft_MinProfit = 20
-Global $g_i_Craft_EctoPrice = 0, $g_a_Craft_LotPrice[9] = [0, 0, 0, 0, 0, 0, 0, 0, 0] ; last price per purchase (10-unit lot, or 1 unit at Argus), $g_f_Craft_LoggedProfit = -99999
+Global $g_i_Craft_EctoPrice = 0, $g_a_Craft_LotPrice[9] = [0, 0, 0, 0, 0, 0, 0, 0, 0], $g_f_Craft_LoggedProfit = -99999 ; lot price = last price per purchase (10-unit lot, or 1 unit at Argus)
 Global $g_i_Craft_Made = 0, $g_i_Craft_ItemMade = 0, $g_i_Craft_GoldSpent = 0, $g_i_Craft_EctosSold = 0, $g_i_Craft_GoldFromEctos = 0
 Global $g_s_Craft_Current = ""
 Global $g_h_Craft_NextRun = 0, $g_i_Craft_WaitMs = 0 ; 6-hour re-check: a run is due once TimerDiff($g_h_Craft_NextRun) >= $g_i_Craft_WaitMs
