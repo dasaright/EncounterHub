@@ -3072,13 +3072,24 @@ class Desktop(QMainWindow):
             'guest':clean_guest_name(self.settings.get('gh_guest_name','')) or '',
             'bots':[self.remote_bot_info(n,running) for n in job['names']]}
 
-    def remote_start(self,goal):
-        names=self.remote_bots()
-        if not names:return 409,{'error':'No bots are running in this hub.'}
+    def remote_start(self,goal,payload=None):
+        """Trade Mode / Resume. payload: {} or {"all": true} for every running bot, or {"characters": [names]}."""
+        payload=payload or {}
+        running=self.remote_bots()
+        label=lambda n:self.tree.set(n,'character') or self.account_label(n)
+        if payload.get('characters') is not None and not payload.get('all'):
+            wanted,error=self.remote_targets(payload)
+            if error:return error
+            names=[n for n in wanted if n in running]
+            skipped=[label(n) for n in wanted if n not in running]
+            if not names:return 409,{'error':', '.join(skipped)+(' is' if len(skipped)==1 else ' are')+' not running.','not_running':skipped}
+        else:
+            names,skipped=running,[]
+            if not names:return 409,{'error':'No bots are running in this hub.'}
         self.command('Trade Mode' if goal=='trade' else 'Resume',names)
         now=time.monotonic()
         self.remote_job={'goal':goal,'names':{n:now for n in names},'done':set(),'deadline':now+(1500 if goal=='trade' else 240)}
-        return 200,{'accepted':[self.tree.set(n,'character') or self.account_label(n) for n in names]}
+        return 200,{'accepted':[label(n) for n in names],'not_running':skipped}
 
     def remote_targets(self,payload):
         """Row names named by a remote payload ({"all": true} or {"characters": [...]}), or an error reply."""
@@ -3152,7 +3163,7 @@ class Desktop(QMainWindow):
                     elif route==('GET','/state'):reply=(200,self.remote_state())
                     elif route==('POST','/call'):reply=self.remote_call(payload)
                     elif route==('POST','/delete'):reply=self.remote_delete(payload)
-                    else:reply=self.remote_start('trade' if route[1]=='/trade' else 'running')
+                    else:reply=self.remote_start('trade' if route[1]=='/trade' else 'running',payload)
                 except Exception as exc:reply=(500,{'error':str(exc)})
                 result.put(reply)
         try:self.remote_follow_up()
