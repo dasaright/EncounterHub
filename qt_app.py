@@ -3621,7 +3621,7 @@ class Desktop(QMainWindow):
         if filename:self.exe=Path(filename);self.path_label.setText(filename);self.sessions.clear();self.load_names();self.save();self.reconnect()
 
     def session(self,process,phase='select',character=None):
-        return dict(process=process,phase=phase,character=character,deadline=time.monotonic()+90,pending=None,command_deadline=0,sent_at=0,window=None,controls=None,next_games=0,stopping=False,stop_phase=None,options={},option_requests={},next_options=0,minimize_on_start=phase=='select',minimized=False)
+        return dict(process=process,phase=phase,character=character,deadline=time.monotonic()+180,pending=None,command_deadline=0,sent_at=0,window=None,controls=None,next_games=0,stopping=False,stop_phase=None,options={},option_requests={},next_options=0,minimize_on_start=phase=='select',minimized=False)
 
     def auto_restart_session(self,name,s):
         character=s.get('character') or self.session_character(name)
