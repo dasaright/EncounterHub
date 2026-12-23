@@ -5196,3 +5196,1386 @@ EndFunc   ;==>StoreNotify_DeleteOne
 #EndRegion StoreDelete
 
 #EndRegion StoreNotify
+
+#Region Inventory
+; Encounter Hub's Inventory tab.
+;   Log\inv_<base>__<character>.tsv   what that character carries (bags, equipment pack, equipped weapons)
+;   Log\inv_<base>___storage.tsv      the account's shared Xunlai chest (with material storage)
+;   Log\inv_<base>___roster.tsv       every character on the account, read at character select
+; <base> is the character this bot was started for. The farming character and the chest are refreshed between runs; the
+; other characters only by a scan or a trade job: Config\invjob_<base>.tsv, picked up once right after login.
+Global Const $GC_S_INV_STORAGE = "@storage"
+Global Const $GC_I_INV_PASSIVE_MS = 60000 ; shortest time between two passive refreshes
+Global Const $GC_I_INV_PASSIVE_NAMES = 25 ; item names decoded per passive refresh (each one waits for a game frame)
+Global Const $GC_I_INV_REWRITE_MS = 600000 ; an unchanged snapshot still gets a new time this often
+Global Const $GC_I_INV_TRADE_WAIT_MS = 600000 ; how long to wait for the trader before giving up on a character
+Global Const $GC_I_INV_TRADE_SLOTS = 7
+Global Const $GC_I_INV_UIMSG_LOGOUT = 0x1000009D ; wparam { 0, 0 } = back to character select
+
+Global Enum $GC_I_INVJOB_WHO, $GC_I_INVJOB_MODEL, $GC_I_INVJOB_EXTRA, $GC_I_INVJOB_QTY, $GC_I_INVJOB_MOD, $GC_I_INVJOB_NAME, _
+	$GC_I_INVJOB_DONE, $GC_I_INVJOB_CUSTOM, $GC_I_INVJOB_OWNER, $GC_I_INVJOB_OP, $GC_I_INVJOB_COLS
+Global Enum $GC_I_INVROW_ITEMID, $GC_I_INVROW_QTY, $GC_I_INVROW_JOB, $GC_I_INVROW_BAG, $GC_I_INVROW_SLOT, $GC_I_INVROW_CHEST, _
+	$GC_I_INVROW_COLS
+
+Global $g_m_InvNames[]
+Global $g_b_InvNamesLoaded = False
+Global $g_m_InvWritten[], $g_m_InvWrittenAt[]
+Global $g_as_InvRoster[0]
+Global $g_s_InvJobID = "", $g_s_InvJobKind = "", $g_s_InvJobAfter = "", $g_s_InvJobPartner = ""
+Global $g_i_InvJobRegion = 0, $g_i_InvJobLanguage = 0, $g_i_InvJobDistrict = 0
+Global $g_av2_InvJobItems[0][$GC_I_INVJOB_COLS]
+Global $g_b_InvJobHold = False ; items of the layout are stuck in the bags: do not go on to the farm, which sells loot
+Global Const $GC_S_INV_TRADER_ACCOUNTS = @ScriptDir & "\Log\trader_accounts.ini"
+Global Const $GC_I_INV_FRIENDS_MS = 5000 ; time between two looks at the registered traders
+Global Const $GC_I_INV_FRIEND_PLAYING = 0x40 ; friend entry: character played now (GwAu3's 0x2C lies inside the 20-character alias at 0x18)
+Global $g_s_InvPartnerNow = "" ; character of the trader's account in the open trade window
+Global $g_s_InvJobText = "", $g_s_InvJobErrors = "", $g_s_InvJobScanned = ""
+
+Func Inv_FileKey($a_s_Name)
+	Return StringRegExpReplace($a_s_Name, "[^A-Za-z0-9 _-]", "_")
+EndFunc   ;==>Inv_FileKey
+
+Func Inv_SnapshotPath($a_s_Who)
+	Return @ScriptDir & "\Log\inv_" & Supply_CharacterFileKey() & "__" & Inv_FileKey($a_s_Who) & ".tsv"
+EndFunc   ;==>Inv_SnapshotPath
+
+Func Inv_JobPath($a_s_Extension = ".tsv")
+	Return @ScriptDir & "\Config\invjob_" & Supply_CharacterFileKey() & $a_s_Extension
+EndFunc   ;==>Inv_JobPath
+
+Func Inv_Now()
+	Return @YEAR & "-" & @MON & "-" & @MDAY & " " & @HOUR & ":" & @MIN & ":" & @SEC
+EndFunc   ;==>Inv_Now
+
+; Written beside the target and moved over it, so the hub never reads half a file.
+Func Inv_WriteFile($a_s_Path, $a_s_Text)
+	Local $l_s_Temp = $a_s_Path & ".tmp"
+	Local $l_h_File = FileOpen($l_s_Temp, $FO_OVERWRITE + $FO_CREATEPATH + $FO_UTF8_NOBOM)
+	If $l_h_File = -1 Then Return False
+	Local $l_b_Written = FileWrite($l_h_File, $a_s_Text)
+	FileClose($l_h_File)
+	If Not $l_b_Written Then Return False
+	For $i = 1 To 5 ; the hub may be reading it right now
+		If FileMove($l_s_Temp, $a_s_Path, 1) Then Return True
+		Sleep(50)
+	Next
+	Return False
+EndFunc   ;==>Inv_WriteFile
+
+Func Inv_CurrentName()
+	If Map_GetMapID() = 0 Then Return ""
+	Return StringStripWS(Map_GetCharacterInfo("PlayerName"), 3)
+EndFunc   ;==>Inv_CurrentName
+
+Func Inv_Loaded()
+	Return Map_GetMapID() <> 0 And Item_GetBagPtr($GC_I_INVENTORY_BACKPACK) <> 0 And Item_GetBagPtr($GC_I_INVENTORY_STORAGE1) <> 0
+EndFunc   ;==>Inv_Loaded
+
+#Region InventorySnapshot
+; Names already decoded in an earlier session, taken back from this bot's own snapshots.
+Func Inv_LoadNames()
+	$g_b_InvNamesLoaded = True
+	Local $l_s_Folder = @ScriptDir & "\Log\"
+	Local $l_h_Search = FileFindFirstFile($l_s_Folder & "inv_" & Supply_CharacterFileKey() & "__*.tsv")
+	If $l_h_Search = -1 Then Return
+	While True
+		Local $l_s_File = FileFindNextFile($l_h_Search)
+		If @error Then ExitLoop
+		Local $l_as_Lines = FileReadToArray($l_s_Folder & $l_s_File)
+		If @error Then ContinueLoop
+		For $i = 1 To UBound($l_as_Lines) - 1
+			Local $l_as_F = StringSplit($l_as_Lines[$i], @TAB, 2)
+			If UBound($l_as_F) < 12 Or $l_as_F[11] = "" Then ContinueLoop
+			$g_m_InvNames[Inv_NameKey($l_as_F[2], $l_as_F[6], $l_as_F[7], $l_as_F[10])] = $l_as_F[11]
+		Next
+	WEnd
+	FileClose($l_h_Search)
+EndFunc   ;==>Inv_LoadNames
+
+; Identifying an item changes its name, nothing else in the key would show it.
+Func Inv_NameKey($a_v_Model, $a_v_Extra, $a_v_Interaction, $a_s_Mod)
+	Return $a_v_Model & "|" & $a_v_Extra & "|" & BitAND(Int($a_v_Interaction), 1) & "|" & $a_s_Mod
+EndFunc   ;==>Inv_NameKey
+
+; $a_i_Budget: names that may still be decoded in this pass (-1 = all); "" when the name has to wait for a later pass.
+Func Inv_ItemName($a_p_Item, $a_s_Key, $a_b_Stackable, ByRef $a_i_Budget)
+	If MapExists($g_m_InvNames, $a_s_Key) Then Return $g_m_InvNames[$a_s_Key]
+	If $a_i_Budget = 0 Then Return ""
+	If $a_i_Budget > 0 Then $a_i_Budget -= 1
+	Local $l_s_Name = ""
+	If $a_b_Stackable Then $l_s_Name = StoreNotify_CleanName(Item_GetItemInfoByPtr($a_p_Item, "SingleItemName"))
+	If $l_s_Name = "" Then $l_s_Name = StoreNotify_CleanName(Item_GetItemInfoByPtr($a_p_Item, "CompleteName"))
+	If $l_s_Name = "" Then $l_s_Name = StoreNotify_CleanName(Item_GetItemInfoByPtr($a_p_Item, "Name"))
+	$l_s_Name = StringStripWS(StringRegExpReplace($l_s_Name, "[\x00-\x1F]+", " "), 7)
+	If $a_b_Stackable Then $l_s_Name = StringRegExpReplace($l_s_Name, "^\d+\s+", "") ; "250 Bones"
+	If $l_s_Name <> "" Then $g_m_InvNames[$a_s_Key] = $l_s_Name
+	Return $l_s_Name
+EndFunc   ;==>Inv_ItemName
+
+; Character an item is customized for; "" when it is not customized or the text is not a character name.
+Func Inv_CustomizedFor($a_p_Item)
+	Local $l_p_Name = Item_GetItemInfoByPtr($a_p_Item, "Customized")
+	If $l_p_Name = 0 Then Return ""
+	Local $l_s_Name = Memory_Read($l_p_Name, "wchar[20]")
+	Return StringRegExp($l_s_Name, "^[A-Za-z][A-Za-z' -]{1,18}$") ? $l_s_Name : ""
+EndFunc   ;==>Inv_CustomizedFor
+
+; bag, slot, model, type, rarity, quantity, extra id (dye), interaction flags, customized, equipped, mod struct, name, customized for
+Func Inv_ItemLine($a_p_Item, $a_i_Bag, $a_i_Slot, $a_b_Equipped, ByRef $a_i_Budget)
+	Local $l_i_Model = Item_GetItemInfoByPtr($a_p_Item, "ModelID")
+	Local $l_i_Extra = Item_GetItemInfoByPtr($a_p_Item, "ExtraID")
+	Local $l_i_Flags = Item_GetItemInfoByPtr($a_p_Item, "Interaction")
+	Local $l_i_Quantity = Item_GetItemInfoByPtr($a_p_Item, "Quantity")
+	Local $l_s_Mod = StringTrimLeft(String(Item_GetModStruct($a_p_Item)), 2)
+	Local $l_s_Name = Inv_ItemName($a_p_Item, Inv_NameKey($l_i_Model, $l_i_Extra, $l_i_Flags, $l_s_Mod), BitAND($l_i_Flags, 0x80000) <> 0, $a_i_Budget)
+	Return $a_i_Bag & @TAB & $a_i_Slot & @TAB & $l_i_Model & @TAB & Item_GetItemInfoByPtr($a_p_Item, "ItemType") & @TAB & _
+		Item_GetItemInfoByPtr($a_p_Item, "Rarity") & @TAB & $l_i_Quantity & @TAB & $l_i_Extra & @TAB & $l_i_Flags & @TAB & _
+		(Item_GetItemInfoByPtr($a_p_Item, "Customized") <> 0 ? 1 : 0) & @TAB & ($a_b_Equipped ? 1 : 0) & @TAB & $l_s_Mod & @TAB & $l_s_Name & @TAB & _
+		Inv_CustomizedFor($a_p_Item) & @CRLF
+EndFunc   ;==>Inv_ItemLine
+
+Func Inv_BagLines($a_i_Bag, ByRef $a_i_Budget)
+	Local $l_s_Lines = "", $l_b_Equipped = ($a_i_Bag = $GC_I_INVENTORY_EQUIPPED_ITEMS)
+	Local $l_ap_Items = Item_GetBagItemArray($a_i_Bag)
+	For $i = 1 To $l_ap_Items[0]
+		Local $l_p_Item = $l_ap_Items[$i]
+		If $l_b_Equipped And StoreNotify_TypeName(Item_GetItemInfoByPtr($l_p_Item, "ItemType")) = "" Then ContinueLoop ; worn armor
+		$l_s_Lines &= Inv_ItemLine($l_p_Item, $a_i_Bag, Item_GetItemInfoByPtr($l_p_Item, "Slot") + 1, $l_b_Equipped, $a_i_Budget)
+	Next
+	Return $l_s_Lines
+EndFunc   ;==>Inv_BagLines
+
+; Slots of a run of bags; a bag that is not there has none.
+Func Inv_BagSlots($a_i_First, $a_i_Last)
+	Local $l_i_Slots = 0
+	For $l_i_Bag = $a_i_First To $a_i_Last
+		If Item_GetBagPtr($l_i_Bag) <> 0 Then $l_i_Slots += Item_GetBagInfo($l_i_Bag, "Slots")
+	Next
+	Return $l_i_Slots
+EndFunc   ;==>Inv_BagSlots
+
+Func Inv_WriteSnapshot($a_s_Who, $a_i_Gold, $a_s_Lines, $a_b_Force, $a_i_Slots, $a_i_Pack = 0)
+	Local $l_s_Content = $a_i_Gold & "|" & $a_i_Slots & "|" & $a_i_Pack & "|" & $a_s_Lines
+	If Not $a_b_Force And MapExists($g_m_InvWritten, $a_s_Who) And $g_m_InvWritten[$a_s_Who] == $l_s_Content _
+		And TimerDiff($g_m_InvWrittenAt[$a_s_Who]) < $GC_I_INV_REWRITE_MS Then Return True
+	If Not Inv_WriteFile(Inv_SnapshotPath($a_s_Who), "#inv" & @TAB & "1" & @TAB & $a_s_Who & @TAB & Inv_Now() & @TAB & $a_i_Gold & @TAB & $a_i_Slots & @TAB & $a_i_Pack & @CRLF & $a_s_Lines) Then Return False
+	$g_m_InvWritten[$a_s_Who] = $l_s_Content
+	$g_m_InvWrittenAt[$a_s_Who] = TimerInit()
+	Return True
+EndFunc   ;==>Inv_WriteSnapshot
+
+; Logs what the current character carries and what is in the chest. False when the data is not loaded.
+Func Inv_Snapshot($a_i_NameBudget = -1, $a_b_Force = True)
+	If Not $g_b_InvNamesLoaded Then Inv_LoadNames()
+	Local $l_s_Name = Inv_CurrentName()
+	If $l_s_Name = "" Or Not Inv_Loaded() Then Return False
+	Local $l_s_Bags = "", $l_s_Chest = ""
+	For $l_i_Bag = $GC_I_INVENTORY_BACKPACK To $GC_I_INVENTORY_EQUIPMENT_PACK
+		$l_s_Bags &= Inv_BagLines($l_i_Bag, $a_i_NameBudget)
+	Next
+	$l_s_Bags &= Inv_BagLines($GC_I_INVENTORY_EQUIPPED_ITEMS, $a_i_NameBudget)
+	For $l_i_Bag = $GC_I_INVENTORY_STORAGE1 To $GC_I_INVENTORY_STORAGE14
+		$l_s_Chest &= Inv_BagLines($l_i_Bag, $a_i_NameBudget)
+	Next
+	$l_s_Chest &= Inv_BagLines($GC_I_INVENTORY_MATERIAL_STORAGE, $a_i_NameBudget)
+	; The equipment pack takes weapons and armor only, so it is counted apart.
+	Local $l_i_BagSlots = Inv_BagSlots($GC_I_INVENTORY_BACKPACK, $GC_I_INVENTORY_EQUIPMENT_PACK - 1)
+	Local $l_i_PackSlots = Inv_BagSlots($GC_I_INVENTORY_EQUIPMENT_PACK, $GC_I_INVENTORY_EQUIPMENT_PACK)
+	Local $l_i_ChestSlots = Inv_BagSlots($GC_I_INVENTORY_STORAGE1, $GC_I_INVENTORY_STORAGE14)
+	; A map change or a crash in between would have read garbage: keep the previous snapshot then.
+	If Not Inv_Loaded() Or Not (Inv_CurrentName() = $l_s_Name) Or Not AddOns_GWRunning() Then Return False
+	Local $l_b_Bags = Inv_WriteSnapshot($l_s_Name, Item_GetInventoryInfo("GoldCharacter"), $l_s_Bags, $a_b_Force, $l_i_BagSlots, $l_i_PackSlots)
+	Local $l_b_Chest = Inv_WriteSnapshot($GC_S_INV_STORAGE, Item_GetInventoryInfo("GoldStorage"), $l_s_Chest, $a_b_Force, $l_i_ChestSlots)
+	Return $l_b_Bags And $l_b_Chest
+EndFunc   ;==>Inv_Snapshot
+
+; Main loop: cheap most of the time, reads the bags at most once a minute and only in an outpost.
+Func Inv_PassiveUpdate()
+	Static $s_h_Last = 0
+	If $s_h_Last <> 0 And TimerDiff($s_h_Last) < $GC_I_INV_PASSIVE_MS Then Return
+	If Not Map_GetInstanceInfo("IsOutpost") Or Not Inv_Loaded() Then Return
+	$s_h_Last = TimerInit()
+	Inv_Snapshot($GC_I_INV_PASSIVE_NAMES, False)
+EndFunc   ;==>Inv_PassiveUpdate
+
+; Character select only: reads every character name on the account.
+Func Inv_CaptureRoster()
+	Local $l_p_PreGame = PreGame_Ptr()
+	If $l_p_PreGame = 0 Then Return False
+	Local $l_i_Count = Memory_Read($l_p_PreGame + 0xE8, "dword")
+	If $l_i_Count < 1 Or $l_i_Count > 100 Then Return False
+	Local $l_as_Names[$l_i_Count], $l_s_Lines = ""
+	For $i = 0 To $l_i_Count - 1
+		$l_as_Names[$i] = StringStripWS(PreGame_CharName($i), 3)
+		If Not StringRegExp($l_as_Names[$i], "^[A-Za-z][A-Za-z' -]{1,18}$") Then Return False
+		$l_s_Lines &= $l_as_Names[$i] & @CRLF
+	Next
+	$g_as_InvRoster = $l_as_Names
+	Return Inv_WriteFile(Inv_SnapshotPath("@roster"), "#roster" & @TAB & "1" & @TAB & Inv_Now() & @CRLF & $l_s_Lines)
+EndFunc   ;==>Inv_CaptureRoster
+#EndRegion InventorySnapshot
+
+#Region InventoryJob
+; Reads and removes the job file: a job runs once, even if the bot dies in the middle of it.
+Func Inv_TakeJob()
+	Local $l_s_Path = Inv_JobPath()
+	If Not FileExists($l_s_Path) Then Return False
+	Local $l_as_Lines = FileReadToArray($l_s_Path)
+	Local $l_b_Read = (@error = 0)
+	If Not FileDelete($l_s_Path) Or Not $l_b_Read Then
+		AddOns_Out("[ERR] Inventory: the job file could not be read; job skipped")
+		Return False
+	EndIf
+	$g_s_InvJobID = ""
+	$g_s_InvJobKind = ""
+	$g_s_InvJobAfter = "stop"
+	$g_s_InvJobPartner = ""
+	$g_b_InvJobHold = False
+	$g_i_InvJobDistrict = 0
+	$g_s_InvJobErrors = ""
+	$g_s_InvJobScanned = ""
+	$g_s_InvJobText = ""
+	ReDim $g_av2_InvJobItems[0][$GC_I_INVJOB_COLS]
+	For $i = 0 To UBound($l_as_Lines) - 1
+		Local $l_as_F = StringSplit($l_as_Lines[$i], @TAB, 2)
+		If UBound($l_as_F) < 2 Then ContinueLoop
+		Switch $l_as_F[0]
+			Case "id"
+				$g_s_InvJobID = $l_as_F[1]
+			Case "kind"
+				$g_s_InvJobKind = $l_as_F[1]
+			Case "after"
+				$g_s_InvJobAfter = $l_as_F[1]
+			Case "partner"
+				$g_s_InvJobPartner = $l_as_F[1]
+			Case "district"
+				If UBound($l_as_F) < 4 Then ContinueLoop
+				$g_i_InvJobRegion = Int($l_as_F[1])
+				$g_i_InvJobLanguage = Int($l_as_F[2])
+				$g_i_InvJobDistrict = Int($l_as_F[3])
+			Case "item" ; who, model, extra id, quantity, mod struct, name; delete jobs: customized, customized for; layout jobs: what to do
+				If UBound($l_as_F) < 7 Then ContinueLoop
+				Local $l_i_Row = UBound($g_av2_InvJobItems)
+				ReDim $g_av2_InvJobItems[$l_i_Row + 1][$GC_I_INVJOB_COLS]
+				$g_av2_InvJobItems[$l_i_Row][$GC_I_INVJOB_WHO] = $l_as_F[1]
+				$g_av2_InvJobItems[$l_i_Row][$GC_I_INVJOB_MODEL] = Int($l_as_F[2])
+				$g_av2_InvJobItems[$l_i_Row][$GC_I_INVJOB_EXTRA] = Int($l_as_F[3])
+				$g_av2_InvJobItems[$l_i_Row][$GC_I_INVJOB_QTY] = Int($l_as_F[4])
+				$g_av2_InvJobItems[$l_i_Row][$GC_I_INVJOB_MOD] = $l_as_F[5]
+				$g_av2_InvJobItems[$l_i_Row][$GC_I_INVJOB_NAME] = $l_as_F[6]
+				$g_av2_InvJobItems[$l_i_Row][$GC_I_INVJOB_DONE] = 0
+				$g_av2_InvJobItems[$l_i_Row][$GC_I_INVJOB_CUSTOM] = (UBound($l_as_F) > 8 And $l_as_F[7] = "1")
+				$g_av2_InvJobItems[$l_i_Row][$GC_I_INVJOB_OWNER] = (UBound($l_as_F) > 8 ? $l_as_F[8] : "")
+				$g_av2_InvJobItems[$l_i_Row][$GC_I_INVJOB_OP] = (UBound($l_as_F) > 9 ? $l_as_F[9] : "")
+		EndSwitch
+	Next
+	If $g_s_InvJobID = "" Then Return False
+	If $g_s_InvJobKind = "delete" Or $g_s_InvJobKind = "move" Then Return UBound($g_av2_InvJobItems) > 0
+	If $g_s_InvJobKind = "receive" Then Return $g_s_InvJobPartner <> "" And UBound($g_av2_InvJobItems) > 0
+	If $g_s_InvJobKind <> "scan" And ($g_s_InvJobKind <> "trade" Or $g_s_InvJobPartner = "" Or UBound($g_av2_InvJobItems) = 0) Then Return False
+	Return True
+EndFunc   ;==>Inv_TakeJob
+
+; Log\invjob_<base>.status is what the hub shows; the same text goes to the log when it changes.
+Func Inv_Status($a_s_Text, $a_s_State = "running")
+	Static $s_h_Written = 0
+	If $a_s_Text <> $g_s_InvJobText Then
+		AddOns_Out("[INFO] Inventory: " & $a_s_Text)
+	ElseIf $a_s_State = "running" And $s_h_Written <> 0 And TimerDiff($s_h_Written) < 10000 Then
+		Return
+	EndIf
+	$s_h_Written = TimerInit()
+	$g_s_InvJobText = $a_s_Text
+	Local $l_s_Out = "id" & @TAB & $g_s_InvJobID & @CRLF & "state" & @TAB & $a_s_State & @CRLF & "text" & @TAB & $a_s_Text & @CRLF & _
+		"updated" & @TAB & Inv_Now() & @CRLF & $g_s_InvJobScanned & $g_s_InvJobErrors
+	For $i = 0 To UBound($g_av2_InvJobItems) - 1
+		$l_s_Out &= "item" & @TAB & $i & @TAB & $g_av2_InvJobItems[$i][$GC_I_INVJOB_DONE] & @CRLF
+	Next
+	Inv_WriteFile(@ScriptDir & "\Log\invjob_" & Supply_CharacterFileKey() & ".status", $l_s_Out)
+EndFunc   ;==>Inv_Status
+
+Func Inv_Error($a_s_Text)
+	AddOns_Out("[WARN] Inventory: " & $a_s_Text)
+	$g_s_InvJobErrors &= "error" & @TAB & $a_s_Text & @CRLF
+EndFunc   ;==>Inv_Error
+
+Func Inv_Cancelled()
+	Local $l_s_Path = Inv_JobPath(".cancel")
+	If Not FileExists($l_s_Path) Then Return False
+	Return StringStripWS(FileRead($l_s_Path), 3) = $g_s_InvJobID
+EndFunc   ;==>Inv_Cancelled
+
+; Main() calls this once after login and before the farm sets up. Returns True when the bot must not start farming.
+; "after": farm = back to the farming character and on with it, pause = the same but paused, stop = the hub closes the bot.
+Func Inv_RunJobAtStart()
+	If Not Inv_TakeJob() Then Return False
+	Local $l_s_Base = Supply_CharacterName(), $l_s_State
+	Inv_Status($g_s_InvJobKind = "scan" ? "Starting the scan" : $g_s_InvJobKind = "delete" ? "Starting to delete" : $g_s_InvJobKind = "move" ? "Starting to move items" : "Starting the trade")
+	If $g_s_InvJobKind = "scan" Then
+		$l_s_State = Inv_RunScan($l_s_Base)
+	ElseIf $g_s_InvJobKind = "move" Then
+		$l_s_State = Inv_RunMove()
+	ElseIf $g_s_InvJobKind = "receive" Then
+		$l_s_State = Inv_RunReceive($l_s_Base)
+	ElseIf $g_s_InvJobKind = "delete" Then
+		$l_s_State = Inv_RunDelete($l_s_Base)
+	Else
+		$l_s_State = Inv_RunTrade($l_s_Base)
+	EndIf
+	FileDelete(Inv_JobPath(".cancel"))
+	Local $l_b_Farm = ($g_s_InvJobAfter = "farm" Or $g_s_InvJobAfter = "pause")
+	If $l_b_Farm And AddOns_GWRunning() And Not (Inv_CurrentName() = $l_s_Base) Then
+		Local $l_s_Text = $g_s_InvJobText
+		Inv_Status("Going back to " & $l_s_Base)
+		If Not Inv_SwitchCharacter($l_s_Base) Then
+			; The main loop restarts the client on the farming character when it is gone.
+			Inv_Error("Could not get back to " & $l_s_Base & "; restarting the game")
+			GUI_CloseOwnedGameClients()
+		EndIf
+		$g_s_InvJobText = $l_s_Text
+	EndIf
+	Inv_Status($g_s_InvJobText, $l_s_State)
+	$g_s_InvJobPartner = ""
+	If $g_s_InvJobAfter = "pause" Then $g_b_PauseRequested = True ; Main() goes idle after the party setup
+	If $g_b_InvJobHold Then $g_b_PauseRequested = True
+	If $l_b_Farm And Not $g_b_InvJobHold Then Return False
+	$g_i_BotState = $GC_I_BOTSTATE_IDLE
+	GUI_BotStateRender()
+	Return True
+EndFunc   ;==>Inv_RunJobAtStart
+
+; Waits until bags and chest are there and stopped changing.
+Func Inv_WaitLoaded($a_i_Timeout = 30000)
+	Local $l_h_Timer = TimerInit(), $l_i_Last = -1
+	Do
+		Sleep(750)
+		If Not AddOns_GWRunning() Then Return False
+		If Not Inv_Loaded() Then ContinueLoop
+		Local $l_i_Count = UBound(Item_GetStorageArray(True)) * 1000 + UBound(Item_GetInventoryArray(True, True, True, True, True))
+		If $l_i_Count = $l_i_Last Then Return True
+		$l_i_Last = $l_i_Count
+	Until TimerDiff($l_h_Timer) > $a_i_Timeout
+	Return False
+EndFunc   ;==>Inv_WaitLoaded
+
+; Logs out to character select in the running client and enters $a_s_Name.
+Func Inv_Relog($a_s_Name)
+	Local $l_h_Wnd = Scanner_GetWindowHandle()
+	Local $l_p_Before = PreGame_Ptr()
+	DllStructSetData($g_d_EquipItem, 2, $GC_I_INV_UIMSG_LOGOUT)
+	DllStructSetData($g_d_EquipItem, 3, 0)
+	DllStructSetData($g_d_EquipItem, 4, 0)
+	Core_Enqueue($g_p_EquipItem, 16)
+
+	; Character select is up once its data is readable twice in a row; data left over from the login does not count at once.
+	Local $l_h_Timer = TimerInit(), $l_i_Good = 0
+	Do
+		Sleep(1000)
+		If Not AddOns_GWRunning() Then Return False
+		Local $l_p_PreGame = PreGame_Ptr()
+		If $l_p_PreGame <> 0 And ($l_p_PreGame <> $l_p_Before Or TimerDiff($l_h_Timer) > 10000) _
+			And Utils_MakeInt32(PreGame_ChosenCharacter()) >= 0 And Inv_CaptureRoster() Then
+			$l_i_Good += 1
+		Else
+			$l_i_Good = 0
+		EndIf
+	Until $l_i_Good >= 2 Or TimerDiff($l_h_Timer) > 45000
+	If $l_i_Good < 2 Then Return False
+	Sleep(1500)
+	If Not GUI_EnterCharacter($l_h_Wnd, $a_s_Name) Then Return False
+	Sleep(500)
+	Return Inv_CurrentName() = $a_s_Name
+EndFunc   ;==>Inv_Relog
+
+Func Inv_SwitchCharacter($a_s_Name)
+	If AddOns_GWRunning() And Inv_CurrentName() = $a_s_Name Then Return Inv_WaitLoaded()
+	Inv_Status("Switching to " & $a_s_Name)
+	Local $l_b_In = False
+	If AddOns_GWRunning() Then
+		If Ui_GetRenderDisabled() Then Ui_ToggleRendering() ; character select does not take keys without rendering
+		$l_b_In = Inv_Relog($a_s_Name)
+	EndIf
+	; Fallback: a fresh client on the same login, picking the character at character select.
+	For $l_i_Attempt = 1 To 2
+		If $l_b_In Or Inv_Cancelled() Then ExitLoop
+		Inv_Status("Restarting the game for " & $a_s_Name)
+		GUI_CloseOwnedGameClients()
+		Sleep(20000) ; the server keeps the old session for a moment
+		ResetVariables()
+		If GUI_StartBot(Supply_CharacterName(), True, $a_s_Name) Then
+			EnableWinEventHook()
+			$l_b_In = (Inv_CurrentName() = $a_s_Name)
+		EndIf
+	Next
+	If Not $l_b_In Then Return False
+	GUI_RenderingCheck()
+	Return Inv_WaitLoaded()
+EndFunc   ;==>Inv_SwitchCharacter
+
+Func Inv_RunScan($a_s_Base)
+	Local $l_as_Names = $g_as_InvRoster
+	If UBound($l_as_Names) = 0 Then
+		Inv_Error("The character list could not be read; only " & $a_s_Base & " was scanned")
+		Dim $l_as_Names[1] = [$a_s_Base]
+	EndIf
+	; The character that is logged in goes first.
+	Local $l_i_Done = 0, $l_i_Total = UBound($l_as_Names)
+	For $l_i_Pass = 0 To 1
+		For $i = 0 To $l_i_Total - 1
+			If ($l_as_Names[$i] = $a_s_Base) <> ($l_i_Pass = 0) Then ContinueLoop
+			If Inv_Cancelled() Then
+				Inv_Status("Scan cancelled after " & $l_i_Done & " of " & $l_i_Total & " characters")
+				Return "cancelled"
+			EndIf
+			If Not Inv_SwitchCharacter($l_as_Names[$i]) Then
+				If Not Inv_Cancelled() Then Inv_Error("Could not log in " & $l_as_Names[$i])
+				ContinueLoop
+			EndIf
+			Inv_Status("Reading " & $l_as_Names[$i] & " (" & ($l_i_Done + 1) & " of " & $l_i_Total & ")")
+			If Inv_Snapshot() Then
+				$l_i_Done += 1
+				$g_s_InvJobScanned &= "scanned" & @TAB & $l_as_Names[$i] & @CRLF
+			Else
+				Inv_Error("Could not read the bags of " & $l_as_Names[$i])
+			EndIf
+		Next
+	Next
+	Inv_Status("Scanned " & $l_i_Done & " of " & $l_i_Total & " characters")
+	Return $l_i_Done > 0 ? "done" : "failed"
+EndFunc   ;==>Inv_RunScan
+#EndRegion InventoryJob
+
+#Region InventoryTrade
+Func Inv_DistrictLabel()
+	Local $l_s_Name = "region " & $g_i_InvJobRegion
+	Switch $g_i_InvJobRegion
+		Case 0
+			$l_s_Name = "American English"
+		Case -2
+			$l_s_Name = "International"
+		Case 1
+			$l_s_Name = "Korean"
+		Case 3
+			$l_s_Name = "Chinese"
+		Case 4
+			$l_s_Name = "Japanese"
+		Case 2
+			Switch $g_i_InvJobLanguage
+				Case 0
+					$l_s_Name = "European English"
+				Case 2
+					$l_s_Name = "European French"
+				Case 3
+					$l_s_Name = "European German"
+				Case 4
+					$l_s_Name = "European Italian"
+				Case 5
+					$l_s_Name = "European Spanish"
+				Case 9
+					$l_s_Name = "European Polish"
+				Case 10
+					$l_s_Name = "European Russian"
+			EndSwitch
+	EndSwitch
+	Return $l_s_Name & " " & Map_GetCharacterInfo("DistrictNumber")
+EndFunc   ;==>Inv_DistrictLabel
+
+Func Inv_GoTemple()
+	For $l_i_Attempt = 1 To 3
+		If Map_GetMapID() = $GC_I_MAP_ID_GREAT_TEMPLE_OF_BALTHAZAR And Map_GetCharacterInfo("Region") = $g_i_InvJobRegion _
+			And Map_GetCharacterInfo("Language") = $g_i_InvJobLanguage _
+			And ($g_i_InvJobDistrict = 0 Or Map_GetCharacterInfo("DistrictNumber") = $g_i_InvJobDistrict) Then Return True
+		If Inv_Cancelled() Or Not AddOns_GWRunning() Then Return False
+		Map_InitMapIsLoaded()
+		Ui_MoveMap($GC_I_MAP_ID_GREAT_TEMPLE_OF_BALTHAZAR, $g_i_InvJobRegion, $g_i_InvJobLanguage, $g_i_InvJobDistrict)
+		Map_WaitMapIsLoaded(30000)
+		Sleep(1500)
+	Next
+	; A district number that does not exist puts us in another one: the status names the real one.
+	Return Map_GetMapID() = $GC_I_MAP_ID_GREAT_TEMPLE_OF_BALTHAZAR And Map_GetCharacterInfo("Region") = $g_i_InvJobRegion
+EndFunc   ;==>Inv_GoTemple
+
+; AgentID of the player with exactly this name in the district; 0 = not here (or out of sight).
+Func Inv_FindPlayer($a_s_Name)
+	Local $l_p_Players = World_GetWorldInfo("PlayerArray"), $l_i_Size = World_GetWorldInfo("PlayerArraySize")
+	If $l_p_Players = 0 Or $l_i_Size > 1000 Then Return 0
+	For $i = 1 To $l_i_Size - 1
+		Local $l_p_Player = $l_p_Players + $i * $GC_I_STRIDE_WORLD_PLAYER_ARRAY
+		Local $l_i_Agent = Memory_Read($l_p_Player, "dword")
+		If $l_i_Agent = 0 Then ContinueLoop
+		Local $l_p_Name = Memory_Read($l_p_Player + $GC_I_OFFSET_PLAYER_NAME, "ptr")
+		If $l_p_Name = 0 Then ContinueLoop
+		If StringStripWS(Memory_Read($l_p_Name, "wchar[20]"), 3) == $a_s_Name And Agent_GetAgentPtr($l_i_Agent) <> 0 Then Return $l_i_Agent
+	Next
+	Return 0
+EndFunc   ;==>Inv_FindPlayer
+
+; #TRADER FRIENDS#
+; The hub writes the Registered Traders to Config\traders.txt, one name per line. Every bot keeps them on its account's friend
+; list, because a friend entry shows which character that account is playing now: that is how any character of a registered
+; trader's account is recognized. Log\trader_accounts.ini remembers each trader's account id, for friends saved under another name.
+Func Inv_Traders()
+	Local $l_as_Names = StringSplit(StringStripCR(FileRead(@ScriptDir & "\Config\traders.txt")), @LF, 2)
+	Local $l_as_Out[0]
+	For $i = -1 To UBound($l_as_Names) - 1
+		Local $l_s_Name = StringStripWS($i = -1 ? $g_s_InvJobPartner : $l_as_Names[$i], 3)
+		If $i = -1 And UBound($g_av2_InvJobItems) > 0 Then
+			If $g_av2_InvJobItems[0][$GC_I_INVJOB_OP] <> "" Then ContinueLoop ; trades between our own bots need no friend entry
+		EndIf
+		If Not StringRegExp($l_s_Name, "^[A-Za-z][A-Za-z' -]{1,18}$") Then ContinueLoop
+		If $i > -1 And $l_s_Name == $g_s_InvJobPartner Then ContinueLoop
+		ReDim $l_as_Out[UBound($l_as_Out) + 1]
+		$l_as_Out[UBound($l_as_Out) - 1] = $l_s_Name
+	Next
+	Return $l_as_Out
+EndFunc   ;==>Inv_Traders
+
+; Friend entry of the account a trader's name belongs to (0 = not on the friend list).
+Func Inv_TraderFriend($a_s_Trader)
+	If $g_p_FriendList = 0 Then Return 0
+	Local $l_p_Array = Memory_Read($g_p_FriendList, "ptr"), $l_i_Size = Memory_Read($g_p_FriendList + 0x8, "dword")
+	If $l_p_Array = 0 Or $l_i_Size > 1000 Then Return 0
+	Local $l_s_Known = IniRead($GC_S_INV_TRADER_ACCOUNTS, "Accounts", $a_s_Trader, "")
+	For $i = 0 To $l_i_Size - 1
+		Local $l_p_Friend = Memory_Read($l_p_Array + 0x4 * $i, "ptr")
+		If $l_p_Friend = 0 Then ContinueLoop
+		If Memory_Read($l_p_Friend, "dword") <> $GC_I_FRIEND_TYPE_FRIEND Then ContinueLoop
+		Local $l_s_Account = Inv_FriendAccount($l_p_Friend)
+		If ($l_s_Known <> "" And $l_s_Account = $l_s_Known) Or Memory_Read($l_p_Friend + 0x18, "wchar[20]") == $a_s_Trader _
+			Or Memory_Read($l_p_Friend + $GC_I_INV_FRIEND_PLAYING, "wchar[20]") == $a_s_Trader Then
+			If $l_s_Known = "" And $l_s_Account <> "" Then IniWrite($GC_S_INV_TRADER_ACCOUNTS, "Accounts", $a_s_Trader, $l_s_Account)
+			Return $l_p_Friend
+		EndIf
+	Next
+	Return 0
+EndFunc   ;==>Inv_TraderFriend
+
+; Account id of a friend entry as hex, "" when it is empty.
+Func Inv_FriendAccount($a_p_Friend)
+	Local $l_s_Account = ""
+	For $i = 0 To 3
+		$l_s_Account &= Hex(Memory_Read($a_p_Friend + 0x8 + 4 * $i, "dword"), 8)
+	Next
+	Return StringRegExp($l_s_Account, "^0*$") ? "" : $l_s_Account
+EndFunc   ;==>Inv_FriendAccount
+
+; Puts registered traders on the friend list when they are missing. Cheap when nothing is missing; $a_b_Now skips the wait
+; between two checks and tries names again that could not be added earlier.
+Func Inv_SyncTraders($a_b_Now = False)
+	Static $s_h_Last = 0, $s_m_Tries[], $s_m_TriedAt[], $s_m_Seen[]
+	If Not $a_b_Now And $s_h_Last <> 0 And TimerDiff($s_h_Last) < $GC_I_INV_FRIENDS_MS Then Return
+	If Not AddOns_GWRunning() Or Not Inv_Loaded() Then Return
+	$s_h_Last = TimerInit()
+	Local $l_as_Traders = Inv_Traders()
+	For $i = 0 To UBound($l_as_Traders) - 1
+		Local $l_s_Name = $l_as_Traders[$i], $l_b_Own = (Inv_CurrentName() = $l_s_Name)
+		For $k = 0 To UBound($g_as_InvRoster) - 1
+			If $g_as_InvRoster[$k] = $l_s_Name Then $l_b_Own = True
+		Next
+		If $l_b_Own Then ContinueLoop
+		Local $l_p_Known = Inv_TraderFriend($l_s_Name)
+		If $l_p_Known <> 0 Then
+			If Not MapExists($s_m_Seen, $l_s_Name) Then AddOns_Out("[INFO] Registered trader " & $l_s_Name & " is on the friend list as " & Memory_Read($l_p_Known + 0x18, "wchar[20]"))
+			$s_m_Seen[$l_s_Name] = True
+			ContinueLoop
+		EndIf
+		If MapExists($s_m_Tries, $l_s_Name) Then
+			; The server says no without a reason we can read: ask again only at the next trade, at most once a minute.
+			If TimerDiff($s_m_TriedAt[$l_s_Name]) < 60000 Or ($s_m_Tries[$l_s_Name] >= 3 And Not $a_b_Now) Then ContinueLoop
+		Else
+			$s_m_Tries[$l_s_Name] = 0
+		EndIf
+		If Memory_GetValue("AddFriend") = 0 Then Return
+		$s_m_Tries[$l_s_Name] += 1
+		$s_m_TriedAt[$l_s_Name] = TimerInit()
+		Friend_AddFriend($l_s_Name, $l_s_Name)
+		Local $l_h_Timer = TimerInit()
+		Do
+			Sleep(100)
+			Local $l_p_Friend = Inv_TraderFriend($l_s_Name)
+		Until $l_p_Friend <> 0 Or TimerDiff($l_h_Timer) > 4000 Or Not AddOns_GWRunning()
+		If $l_p_Friend <> 0 Then
+			AddOns_Out("[INFO] Added registered trader " & $l_s_Name & " to the friend list")
+		ElseIf $s_m_Tries[$l_s_Name] = 1 Then
+			AddOns_Out("[WARN] Could not add " & $l_s_Name & " to the friend list. If that account is already a friend under another character, play " & $l_s_Name & " once while this bot runs; otherwise check the name")
+		EndIf
+	Next
+EndFunc   ;==>Inv_SyncTraders
+
+; Character the trader's account is playing now; "" when it is offline or not a friend.
+Func Inv_TraderPlaying($a_s_Trader)
+	Local $l_p_Friend = Inv_TraderFriend($a_s_Trader)
+	If $l_p_Friend = 0 Then Return ""
+	If Memory_Read($l_p_Friend + 0x4, "dword") = $GC_I_FRIEND_STATUS_OFFLINE Then Return ""
+	Return StringStripWS(Memory_Read($l_p_Friend + $GC_I_INV_FRIEND_PLAYING, "wchar[20]"), 3)
+EndFunc   ;==>Inv_TraderPlaying
+
+; The trader next to us: the registered character itself or whichever character its account is playing.
+Func Inv_FindPartner()
+	Local $l_i_Agent = Inv_FindPlayer($g_s_InvJobPartner)
+	If $l_i_Agent <> 0 Then Return $l_i_Agent
+	Local $l_s_Playing = Inv_TraderPlaying($g_s_InvJobPartner)
+	Return $l_s_Playing = "" ? 0 : Inv_FindPlayer($l_s_Playing)
+EndFunc   ;==>Inv_FindPartner
+
+Func Inv_TradeOpen()
+	Return BitAND(Trade_GetTradeInfo("Flags"), $GC_I_TRADE_FLAG_ACTIVE) <> 0
+EndFunc   ;==>Inv_TradeOpen
+
+Func Inv_TradeWithPartner()
+	If Not Inv_TradeOpen() Then Return False
+	Local $l_s_Name = StringStripWS(Trade_GetTradeInfo("PartnerName"), 3)
+	If $l_s_Name = "" Then Return False
+	If $l_s_Name == $g_s_InvJobPartner Or $l_s_Name == $g_s_InvPartnerNow Then Return True
+	If Not (Inv_TraderPlaying($g_s_InvJobPartner) == $l_s_Name) Then Return False
+	$g_s_InvPartnerNow = $l_s_Name ; checked once per trade window: the friend list may flicker in between
+	Return True
+EndFunc   ;==>Inv_TradeWithPartner
+
+Func Inv_BatchHas(ByRef $a_av2_Batch, $a_i_ItemID)
+	For $i = 0 To UBound($a_av2_Batch) - 1
+		If $a_av2_Batch[$i][$GC_I_INVROW_ITEMID] = $a_i_ItemID Then Return True
+	Next
+	Return False
+EndFunc   ;==>Inv_BatchHas
+
+Func Inv_BatchAdd(ByRef $a_av2_Batch, $a_i_ItemID, $a_i_Quantity, $a_i_Job, $a_i_Bag, $a_i_Slot, $a_b_Chest)
+	Local $l_i_Row = UBound($a_av2_Batch)
+	ReDim $a_av2_Batch[$l_i_Row + 1][$GC_I_INVROW_COLS]
+	$a_av2_Batch[$l_i_Row][$GC_I_INVROW_ITEMID] = $a_i_ItemID
+	$a_av2_Batch[$l_i_Row][$GC_I_INVROW_QTY] = $a_i_Quantity
+	$a_av2_Batch[$l_i_Row][$GC_I_INVROW_JOB] = $a_i_Job
+	$a_av2_Batch[$l_i_Row][$GC_I_INVROW_BAG] = $a_i_Bag
+	$a_av2_Batch[$l_i_Row][$GC_I_INVROW_SLOT] = $a_i_Slot
+	$a_av2_Batch[$l_i_Row][$GC_I_INVROW_CHEST] = $a_b_Chest
+EndFunc   ;==>Inv_BatchAdd
+
+; Same item as the job line asks for: model, dye, mods and customization (trade jobs never ask for customized items).
+Func Inv_Matches($a_p_Item, $a_i_Job)
+	If Item_GetItemInfoByPtr($a_p_Item, "ModelID") <> $g_av2_InvJobItems[$a_i_Job][$GC_I_INVJOB_MODEL] Then Return False
+	If Item_GetItemInfoByPtr($a_p_Item, "ExtraID") <> $g_av2_InvJobItems[$a_i_Job][$GC_I_INVJOB_EXTRA] Then Return False
+	Local $l_b_Custom = (Item_GetItemInfoByPtr($a_p_Item, "Customized") <> 0)
+	If $l_b_Custom <> $g_av2_InvJobItems[$a_i_Job][$GC_I_INVJOB_CUSTOM] Then Return False
+	If $l_b_Custom And Not (Inv_CustomizedFor($a_p_Item) == $g_av2_InvJobItems[$a_i_Job][$GC_I_INVJOB_OWNER]) Then Return False
+	Return StringTrimLeft(String(Item_GetModStruct($a_p_Item)), 2) = $g_av2_InvJobItems[$a_i_Job][$GC_I_INVJOB_MOD]
+EndFunc   ;==>Inv_Matches
+
+; Moves up to $a_i_Quantity out of the chest into a free bag slot. Returns the item id, 0 when it did not arrive.
+Func Inv_Withdraw($a_p_Item, $a_i_Quantity, ByRef $a_i_Bag, ByRef $a_i_Slot)
+	Local $l_ai_Free = AddOns_GetEmptyInventorySlot()
+	If $l_ai_Free[0] = 0 Then Return SetError(1, 0, 0)
+	Local $l_i_Model = Item_GetItemInfoByPtr($a_p_Item, "ModelID")
+	Item_MoveItem_($a_p_Item, $l_ai_Free[0], $l_ai_Free[1], $a_i_Quantity)
+	Local $l_h_Timer = TimerInit(), $l_p_Bag = 0
+	Do
+		Sleep(50)
+		$l_p_Bag = Item_GetItemBySlot($l_ai_Free[0], $l_ai_Free[1])
+	Until $l_p_Bag <> 0 Or TimerDiff($l_h_Timer) > 5000 + Other_GetPing()
+	If $l_p_Bag = 0 Then Return SetError(2, 0, 0)
+	Sleep(100)
+	If Item_GetItemInfoByPtr($l_p_Bag, "ModelID") <> $l_i_Model Or Item_GetItemInfoByPtr($l_p_Bag, "Quantity") <> $a_i_Quantity Then Return SetError(2, 0, 0)
+	$a_i_Bag = $l_ai_Free[0]
+	$a_i_Slot = $l_ai_Free[1]
+	Return Item_GetItemInfoByPtr($l_p_Bag, "ItemID")
+EndFunc   ;==>Inv_Withdraw
+
+; Collects up to 7 trade slots of what $a_s_Who still has to hand over; the chest's items join in when $a_b_Chest is set.
+Func Inv_BuildBatch($a_s_Who, $a_b_Chest)
+	Local $l_av2_Batch[0][$GC_I_INVROW_COLS]
+	For $j = 0 To UBound($g_av2_InvJobItems) - 1
+		Local $l_b_FromChest = ($g_av2_InvJobItems[$j][$GC_I_INVJOB_WHO] = $GC_S_INV_STORAGE)
+		If $l_b_FromChest And Not $a_b_Chest Then ContinueLoop
+		If Not $l_b_FromChest And Not ($g_av2_InvJobItems[$j][$GC_I_INVJOB_WHO] = $a_s_Who) Then ContinueLoop
+		Local $l_i_Left = $g_av2_InvJobItems[$j][$GC_I_INVJOB_QTY] - $g_av2_InvJobItems[$j][$GC_I_INVJOB_DONE]
+		If $l_i_Left <= 0 Then ContinueLoop
+		Local $l_b_Layout = ($g_av2_InvJobItems[$j][$GC_I_INVJOB_OP] <> "") ; these leave material storage and untradable copies alone
+		Local $l_av2_Items = $l_b_FromChest ? Item_GetStorageArray(Not $l_b_Layout) : Item_GetInventoryArray(True, True, True, True, True)
+		For $i = 0 To UBound($l_av2_Items) - 1
+			If $l_i_Left <= 0 Or UBound($l_av2_Batch) >= $GC_I_INV_TRADE_SLOTS Then ExitLoop
+			If $l_av2_Items[$i][$GC_I_INVENTORY_MODELID] <> $g_av2_InvJobItems[$j][$GC_I_INVJOB_MODEL] Then ContinueLoop
+			Local $l_p_Item = $l_av2_Items[$i][$GC_I_INVENTORY_PTR]
+			If Inv_BatchHas($l_av2_Batch, $l_av2_Items[$i][$GC_I_INVENTORY_ITEMID]) Or Not Inv_Matches($l_p_Item, $j) Then ContinueLoop
+			If $l_b_Layout And BitAND(Item_GetItemInfoByPtr($l_p_Item, "Interaction"), 0x100) <> 0 Then ContinueLoop
+			Local $l_i_Stack = $l_av2_Items[$i][$GC_I_INVENTORY_QUANTITY]
+			If Not $l_b_FromChest Then
+				Local $l_i_Take = $l_i_Left < $l_i_Stack ? $l_i_Left : $l_i_Stack
+				Inv_BatchAdd($l_av2_Batch, $l_av2_Items[$i][$GC_I_INVENTORY_ITEMID], $l_i_Take, $j, $l_av2_Items[$i][$GC_I_INVENTORY_BAG], $l_av2_Items[$i][$GC_I_INVENTORY_SLOT], False)
+				$l_i_Left -= $l_i_Take
+				ContinueLoop
+			EndIf
+			; Material storage holds more than one stack per slot.
+			While $l_i_Stack > 0 And $l_i_Left > 0 And UBound($l_av2_Batch) < $GC_I_INV_TRADE_SLOTS
+				$l_i_Take = $l_i_Left < $l_i_Stack ? $l_i_Left : $l_i_Stack
+				If $l_i_Take > 250 Then $l_i_Take = 250
+				Local $l_i_Bag = 0, $l_i_Slot = 0
+				Local $l_i_ItemID = Inv_Withdraw($l_p_Item, $l_i_Take, $l_i_Bag, $l_i_Slot)
+				If @error = 1 Then
+					If UBound($l_av2_Batch) = 0 Then Inv_Error($a_s_Who & " has no free bag slot for the chest's items")
+					Return $l_av2_Batch
+				EndIf
+				If $l_i_ItemID = 0 Then
+					Inv_Error("Taking " & $g_av2_InvJobItems[$j][$GC_I_INVJOB_NAME] & " out of the chest failed")
+					Return $l_av2_Batch
+				EndIf
+				Inv_BatchAdd($l_av2_Batch, $l_i_ItemID, $l_i_Take, $j, $l_i_Bag, $l_i_Slot, True)
+				$l_i_Left -= $l_i_Take
+				$l_i_Stack -= $l_i_Take
+			WEnd
+		Next
+	Next
+	Return $l_av2_Batch
+EndFunc   ;==>Inv_BuildBatch
+
+; The trade window must hold exactly the batch, nothing more: checked before submitting and again before accepting.
+Func Inv_OfferMatches(ByRef $a_av2_Batch)
+	If Trade_GetTradeInfo("PlayerItemCount") <> UBound($a_av2_Batch) Or Trade_GetTradeInfo("PlayerGold") <> 0 Then Return False
+	For $i = 0 To UBound($a_av2_Batch) - 1
+		Local $l_b_Found = False
+		For $k = 0 To UBound($a_av2_Batch) - 1
+			If Trade_GetPlayerTradeItemsInfo($k, "ItemID") = $a_av2_Batch[$i][$GC_I_INVROW_ITEMID] And _
+				Trade_GetPlayerTradeItemsInfo($k, "Quantity") = $a_av2_Batch[$i][$GC_I_INVROW_QTY] Then $l_b_Found = True
+		Next
+		If Not $l_b_Found Then Return False
+	Next
+	Return True
+EndFunc   ;==>Inv_OfferMatches
+
+; Stack size in our bags of every batch item before the trade; after it, each must have shrunk by what was offered.
+Func Inv_BatchQuantities(ByRef $a_av2_Batch)
+	Local $l_ai_Quantity[UBound($a_av2_Batch)]
+	Local $l_av2_Items = Item_GetInventoryArray(True, True, True, True, True)
+	For $i = 0 To UBound($a_av2_Batch) - 1
+		$l_ai_Quantity[$i] = 0
+		For $k = 0 To UBound($l_av2_Items) - 1
+			If $l_av2_Items[$k][$GC_I_INVENTORY_ITEMID] = $a_av2_Batch[$i][$GC_I_INVROW_ITEMID] Then $l_ai_Quantity[$i] = $l_av2_Items[$k][$GC_I_INVENTORY_QUANTITY]
+		Next
+	Next
+	Return $l_ai_Quantity
+EndFunc   ;==>Inv_BatchQuantities
+
+Func Inv_BatchGone(ByRef $a_av2_Batch, ByRef $a_ai_Before)
+	If Not Inv_Loaded() Then Return False
+	Local $l_ai_Now = Inv_BatchQuantities($a_av2_Batch)
+	For $i = 0 To UBound($a_av2_Batch) - 1
+		If $a_ai_Before[$i] - $l_ai_Now[$i] < $a_av2_Batch[$i][$GC_I_INVROW_QTY] Then Return False
+	Next
+	Return True
+EndFunc   ;==>Inv_BatchGone
+
+; One trade window with the trader. True = the items are gone.
+Func Inv_TradeSession($a_i_Agent, ByRef $a_av2_Batch)
+	Local $l_ai_Before = Inv_BatchQuantities($a_av2_Batch)
+	$g_s_InvPartnerNow = ""
+	If Inv_TradeOpen() And Not Inv_TradeWithPartner() Then
+		Trade_CancelTrade()
+		Sleep(1000)
+	EndIf
+	Trade_InitiateTrade($a_i_Agent)
+	Local $l_h_Timer = TimerInit(), $l_i_Offered = 0
+	While $l_i_Offered < UBound($a_av2_Batch)
+		If TimerDiff($l_h_Timer) > 45000 Or Inv_Cancelled() Or Not AddOns_GWRunning() Then
+			If Inv_TradeOpen() Then Trade_CancelTrade()
+			Return False
+		EndIf
+		Sleep(250)
+		If Not Inv_TradeOpen() Then ContinueLoop
+		If Not Inv_TradeWithPartner() Then
+			If Trade_GetTradeInfo("PartnerName") <> "" Then Trade_CancelTrade()
+			ContinueLoop
+		EndIf
+		If Trade_GetTradeInfo("PlayerItemCount") > $l_i_Offered Then
+			$l_i_Offered += 1
+			ContinueLoop
+		EndIf
+		Trade_OfferItem($a_av2_Batch[$l_i_Offered][$GC_I_INVROW_ITEMID], $a_av2_Batch[$l_i_Offered][$GC_I_INVROW_QTY])
+		Local $l_h_Offer = TimerInit()
+		Do
+			Sleep(50)
+		Until Trade_GetTradeInfo("PlayerItemCount") > $l_i_Offered Or TimerDiff($l_h_Offer) > 2000
+	WEnd
+
+	; The trader gets everything as soon as they submit their side, even an empty one.
+	Local $l_i_Result = 0, $l_h_Op = 0
+	$l_h_Timer = TimerInit()
+	While True
+		Sleep(100)
+		StoC_UpdateTrade()
+		$l_i_Result = StoC_GetTradeInfo("Result")
+		If $l_i_Result <> 0 Or Not Inv_TradeOpen() Or Not AddOns_GWRunning() Then ExitLoop
+		If Not Inv_TradeWithPartner() Or Not Inv_OfferMatches($a_av2_Batch) Or TimerDiff($l_h_Timer) > 240000 Or Inv_Cancelled() Then
+			Trade_CancelTrade()
+			ExitLoop
+		EndIf
+		If $l_h_Op <> 0 And TimerDiff($l_h_Op) < 1500 Then ContinueLoop
+		If Not Trade_GetTradeInfo("IsSubmitted") And Not Trade_GetTradeInfo("IsConfirmed") Then
+			Trade_SubmitOffer(0)
+			$l_h_Op = TimerInit()
+		ElseIf StoC_GetTradeInfo("PartnerSubmitted") And Not Trade_GetTradeInfo("IsConfirmed") Then
+			Trade_AcceptTrade()
+			$l_h_Op = TimerInit()
+		EndIf
+	WEnd
+	$l_h_Timer = TimerInit()
+	Do
+		Sleep(200)
+		If Inv_BatchGone($a_av2_Batch, $l_ai_Before) Then Return True
+	Until TimerDiff($l_h_Timer) > ($l_i_Result = $GC_I_STOC_TRADE_ACK_EXECUTED ? 8000 : 2500) Or Not AddOns_GWRunning()
+	; The server said it went through: never offer the same items a second time.
+	Return $l_i_Result = $GC_I_STOC_TRADE_ACK_EXECUTED
+EndFunc   ;==>Inv_TradeSession
+
+; Waits for the trader and hands the batch over. 1 = traded, 0 = gave up, -1 = cancelled or the game is gone.
+Func Inv_TradeBatch(ByRef $a_av2_Batch, $a_s_Who)
+	Local $l_h_Timer = TimerInit(), $l_i_Failed = 0
+	Inv_SyncTraders(True)
+	While TimerDiff($l_h_Timer) < $GC_I_INV_TRADE_WAIT_MS
+		Inv_SyncTraders()
+		If Inv_Cancelled() Or Not AddOns_GWRunning() Then Return -1
+		Local $l_i_Agent = Inv_FindPartner()
+		If $l_i_Agent = 0 Then
+			Inv_Status($a_s_Who & " is waiting for " & $g_s_InvJobPartner & " in Great Temple of Balthazar, " & Inv_DistrictLabel())
+			If Inv_TradeOpen() Then Trade_CancelTrade() ; a stranger's request
+			Sleep(1000)
+			ContinueLoop
+		EndIf
+		Local $l_h_Walk = TimerInit()
+		Do
+			Agent_GoPlayer($l_i_Agent)
+			Sleep(1500)
+			Local $l_f_Distance = AddOns_GetDistance($l_i_Agent, -2)
+		Until @error Or $l_f_Distance < 300 Or TimerDiff($l_h_Walk) > 20000
+		Inv_Status($a_s_Who & " is trading with " & $g_s_InvJobPartner & " (" & UBound($a_av2_Batch) & " of 7 slots)")
+		If Not StoC_WatchTrade() Then
+			Inv_Error("Trades cannot be watched on this game build; nothing was traded")
+			Return 0
+		EndIf
+		Local $l_b_Traded = Inv_TradeSession($l_i_Agent, $a_av2_Batch)
+		StoC_UnwatchTrade()
+		If $l_b_Traded Then Return 1
+		$l_i_Failed += 1
+		If $l_i_Failed >= 6 Then ExitLoop
+		Sleep(3000)
+	WEnd
+	Return 0
+EndFunc   ;==>Inv_TradeBatch
+
+; Puts what was taken out of the chest but not traded back into it.
+Func Inv_ReturnBatch(ByRef $a_av2_Batch)
+	Local $l_i_Stuck = 0
+	For $i = 0 To UBound($a_av2_Batch) - 1
+		If Not $a_av2_Batch[$i][$GC_I_INVROW_CHEST] Then ContinueLoop
+		Local $l_p_Item = Item_GetItemBySlot($a_av2_Batch[$i][$GC_I_INVROW_BAG], $a_av2_Batch[$i][$GC_I_INVROW_SLOT])
+		If $l_p_Item = 0 Or Item_GetItemInfoByPtr($l_p_Item, "ItemID") <> $a_av2_Batch[$i][$GC_I_INVROW_ITEMID] Then ContinueLoop
+		Local $l_ai_Free = AddOns_GetEmptyStorageSlot()
+		If $l_ai_Free[0] = 0 Then
+			$l_i_Stuck += 1
+			ContinueLoop
+		EndIf
+		Item_MoveItem_($l_p_Item, $l_ai_Free[0], $l_ai_Free[1])
+		Local $l_h_Timer = TimerInit()
+		Do
+			Sleep(50)
+		Until Item_GetItemBySlot($l_ai_Free[0], $l_ai_Free[1]) <> 0 Or TimerDiff($l_h_Timer) > 5000 + Other_GetPing()
+		If Item_GetItemBySlot($l_ai_Free[0], $l_ai_Free[1]) = 0 Then $l_i_Stuck += 1
+	Next
+	If $l_i_Stuck > 0 And $g_av2_InvJobItems[0][$GC_I_INVJOB_OP] <> "" Then $g_b_InvJobHold = True
+	If $l_i_Stuck > 0 Then Inv_Error($l_i_Stuck & " item(s) could not go back into the chest; " & Inv_CurrentName() & " carries them")
+EndFunc   ;==>Inv_ReturnBatch
+
+; Everything one character hands over, 7 slots at a time. False = stop the whole job.
+Func Inv_TradeCharacter($a_s_Who, $a_b_Chest)
+	If Not Inv_SwitchCharacter($a_s_Who) Then
+		If Inv_Cancelled() Then Return False
+		Inv_Error("Could not log in " & $a_s_Who & "; its items were not traded")
+		Return True
+	EndIf
+	Inv_Status($a_s_Who & " is going to Great Temple of Balthazar")
+	If Not Inv_GoTemple() Or Not Inv_WaitLoaded() Then
+		If Inv_Cancelled() Then Return False
+		Inv_Error($a_s_Who & " could not travel to Great Temple of Balthazar; its items were not traded")
+		Return True
+	EndIf
+	Local $l_b_Continue = True
+	While True
+		Local $l_av2_Batch = Inv_BuildBatch($a_s_Who, $a_b_Chest)
+		If UBound($l_av2_Batch) = 0 Then ExitLoop
+		Local $l_i_Result = Inv_TradeBatch($l_av2_Batch, $a_s_Who)
+		If $l_i_Result <> 1 Then
+			If AddOns_GWRunning() Then Inv_ReturnBatch($l_av2_Batch)
+			If $l_i_Result = 0 Then Inv_Error($g_s_InvJobPartner & " did not complete the trade with " & $a_s_Who)
+			$l_b_Continue = False ; the trader is not there (or the user cancelled): no point in switching on
+			ExitLoop
+		EndIf
+		For $i = 0 To UBound($l_av2_Batch) - 1
+			$g_av2_InvJobItems[$l_av2_Batch[$i][$GC_I_INVROW_JOB]][$GC_I_INVJOB_DONE] += $l_av2_Batch[$i][$GC_I_INVROW_QTY]
+		Next
+		Inv_Status($a_s_Who & " traded " & UBound($l_av2_Batch) & " slot(s) to " & $g_s_InvJobPartner)
+	WEnd
+	Inv_Snapshot()
+	Return $l_b_Continue
+EndFunc   ;==>Inv_TradeCharacter
+
+Func Inv_JobOrder($a_s_Base, ByRef $a_b_Chest)
+	; Every character that carries something; the logged-in one first. The chest's items go with the first of them.
+	Local $l_as_Order[0]
+	$a_b_Chest = False
+	For $l_i_Pass = 0 To 1
+		For $i = 0 To UBound($g_av2_InvJobItems) - 1
+			Local $l_s_Who = $g_av2_InvJobItems[$i][$GC_I_INVJOB_WHO]
+			If $l_s_Who = $GC_S_INV_STORAGE Then
+				$a_b_Chest = True
+				ContinueLoop
+			EndIf
+			If ($l_s_Who = $a_s_Base) <> ($l_i_Pass = 0) Then ContinueLoop
+			Local $l_b_Known = False
+			For $k = 0 To UBound($l_as_Order) - 1
+				If $l_as_Order[$k] = $l_s_Who Then $l_b_Known = True
+			Next
+			If $l_b_Known Then ContinueLoop
+			ReDim $l_as_Order[UBound($l_as_Order) + 1]
+			$l_as_Order[UBound($l_as_Order) - 1] = $l_s_Who
+		Next
+	Next
+	If UBound($l_as_Order) = 0 Then
+		ReDim $l_as_Order[1]
+		$l_as_Order[0] = $a_s_Base
+	EndIf
+	Return $l_as_Order
+EndFunc   ;==>Inv_JobOrder
+
+Func Inv_RunTrade($a_s_Base)
+	Local $l_b_Chest = False
+	Local $l_as_Order = Inv_JobOrder($a_s_Base, $l_b_Chest)
+	For $k = 0 To UBound($l_as_Order) - 1
+		If Inv_Cancelled() Then ExitLoop
+		; The chest's items are offered by whoever comes next until they are all gone.
+		If Not Inv_TradeCharacter($l_as_Order[$k], $l_b_Chest) Then ExitLoop
+	Next
+
+	Local $l_i_Done = 0, $l_i_Part = 0, $l_i_Total = UBound($g_av2_InvJobItems)
+	For $i = 0 To $l_i_Total - 1
+		If $g_av2_InvJobItems[$i][$GC_I_INVJOB_DONE] >= $g_av2_InvJobItems[$i][$GC_I_INVJOB_QTY] Then
+			$l_i_Done += 1
+		Else
+			If $g_av2_InvJobItems[$i][$GC_I_INVJOB_DONE] > 0 Then $l_i_Part += 1
+			If Not Inv_Cancelled() And AddOns_GWRunning() And $g_s_InvJobErrors = "" Then _
+				Inv_Error($g_av2_InvJobItems[$i][$GC_I_INVJOB_NAME] & " was not found where the last scan saw it")
+		EndIf
+	Next
+	Inv_Status(($l_i_Done = $l_i_Total ? "Traded everything to " : "Traded " & $l_i_Done & " of " & $l_i_Total & " items to ") & $g_s_InvJobPartner)
+	If $l_i_Done = $l_i_Total Then Return "done"
+	If Inv_Cancelled() Then Return "cancelled"
+	Return $l_i_Done + $l_i_Part > 0 ? "partial" : "failed"
+EndFunc   ;==>Inv_RunTrade
+#EndRegion InventoryTrade
+
+#Region InventoryLayout
+; The hub's Organize window. "move" jobs: one line per step, done in file order, each on the character it names.
+;   put = bags to chest, take = chest to bags, pack = weapons from the bags into the equipment pack,
+;   merge = put partial stacks of one place together.
+; "receive" jobs: this account's bot stands in Great Temple of Balthazar, takes what the partner offers and stores it.
+
+; Rows of a place that are what job line $a_i_Job asks for. Material storage and untradable copies never count.
+Func Inv_LayoutRows($a_i_Job, $a_b_Chest, $a_b_Pack = True)
+	Local $l_av2_Items = $a_b_Chest ? Item_GetStorageArray(False) : Item_GetInventoryArray(True, True, True, True, $a_b_Pack)
+	Local $l_ai2_Rows[0][4]
+	For $i = 0 To UBound($l_av2_Items) - 1
+		If $l_av2_Items[$i][$GC_I_INVENTORY_MODELID] <> $g_av2_InvJobItems[$a_i_Job][$GC_I_INVJOB_MODEL] Then ContinueLoop
+		Local $l_p_Item = $l_av2_Items[$i][$GC_I_INVENTORY_PTR]
+		If Not Inv_Matches($l_p_Item, $a_i_Job) Or BitAND(Item_GetItemInfoByPtr($l_p_Item, "Interaction"), 0x100) <> 0 Then ContinueLoop
+		Local $l_i_Row = UBound($l_ai2_Rows)
+		ReDim $l_ai2_Rows[$l_i_Row + 1][4]
+		$l_ai2_Rows[$l_i_Row][0] = $l_av2_Items[$i][$GC_I_INVENTORY_BAG]
+		$l_ai2_Rows[$l_i_Row][1] = $l_av2_Items[$i][$GC_I_INVENTORY_SLOT]
+		$l_ai2_Rows[$l_i_Row][2] = $l_av2_Items[$i][$GC_I_INVENTORY_QUANTITY]
+		$l_ai2_Rows[$l_i_Row][3] = $l_av2_Items[$i][$GC_I_INVENTORY_ISSTACKABLE]
+	Next
+	Return $l_ai2_Rows
+EndFunc   ;==>Inv_LayoutRows
+
+; Moves $a_i_Quantity from one slot to another, empty or holding a partial stack of the same item. True = it arrived.
+Func Inv_MoveSlot($a_i_Bag, $a_i_Slot, $a_i_ToBag, $a_i_ToSlot, $a_i_Quantity, $a_i_Job)
+	Local $l_p_Item = Item_GetItemBySlot($a_i_Bag, $a_i_Slot)
+	If $l_p_Item = 0 Or Not Inv_Matches($l_p_Item, $a_i_Job) Then Return False
+	Local $l_p_Target = Item_GetItemBySlot($a_i_ToBag, $a_i_ToSlot), $l_i_Before = 0
+	If $l_p_Target <> 0 Then
+		If Not Inv_Matches($l_p_Target, $a_i_Job) Then Return False
+		$l_i_Before = Item_GetItemInfoByPtr($l_p_Target, "Quantity")
+	EndIf
+	Item_MoveItem_($l_p_Item, $a_i_ToBag, $a_i_ToSlot, $a_i_Quantity)
+	Local $l_h_Timer = TimerInit()
+	Do
+		Sleep(50)
+		$l_p_Target = Item_GetItemBySlot($a_i_ToBag, $a_i_ToSlot)
+		If $l_p_Target <> 0 And Item_GetItemInfoByPtr($l_p_Target, "Quantity") = $l_i_Before + $a_i_Quantity And Inv_Matches($l_p_Target, $a_i_Job) Then Return True
+	Until TimerDiff($l_h_Timer) > 5000 + Other_GetPing() Or Not AddOns_GWRunning()
+	Return False
+EndFunc   ;==>Inv_MoveSlot
+
+; Moves up to $a_i_Quantity of job line $a_i_Job between bags and chest: small stacks first, onto partial stacks where there
+; are any, weapons into the equipment pack first. Returns how many arrived; @error 1 = none left, 2 = no room, 3 = no answer.
+Func Inv_Transfer($a_i_Job, $a_b_ToChest, $a_i_Quantity)
+	Local $l_i_Moved = 0
+	While $l_i_Moved < $a_i_Quantity
+		If Inv_Cancelled() Or Not AddOns_GWRunning() Then Return $l_i_Moved
+		Local $l_ai2_Rows = Inv_LayoutRows($a_i_Job, Not $a_b_ToChest), $l_i_Best = -1
+		For $i = 0 To UBound($l_ai2_Rows) - 1
+			If $l_i_Best >= 0 Then
+				If $l_ai2_Rows[$i][2] > $l_ai2_Rows[$l_i_Best][2] Then ContinueLoop
+				; Equal stacks: the bags get empty before the equipment pack.
+				If $l_ai2_Rows[$i][2] = $l_ai2_Rows[$l_i_Best][2] And $l_ai2_Rows[$l_i_Best][0] <> $GC_I_INVENTORY_EQUIPMENT_PACK Then ContinueLoop
+			EndIf
+			$l_i_Best = $i
+		Next
+		If $l_i_Best < 0 Then Return SetError(1, 0, $l_i_Moved)
+		Local $l_i_Take = $a_i_Quantity - $l_i_Moved
+		If $l_i_Take > $l_ai2_Rows[$l_i_Best][2] Then $l_i_Take = $l_ai2_Rows[$l_i_Best][2]
+		Local $l_i_ToBag = 0, $l_i_ToSlot = 0
+		If $l_ai2_Rows[$l_i_Best][3] Then
+			Local $l_ai2_Targets = Inv_LayoutRows($a_i_Job, $a_b_ToChest)
+			For $i = 0 To UBound($l_ai2_Targets) - 1
+				If $l_ai2_Targets[$i][2] >= 250 Then ContinueLoop
+				$l_i_ToBag = $l_ai2_Targets[$i][0]
+				$l_i_ToSlot = $l_ai2_Targets[$i][1]
+				If $l_i_Take > 250 - $l_ai2_Targets[$i][2] Then $l_i_Take = 250 - $l_ai2_Targets[$i][2]
+				ExitLoop
+			Next
+		EndIf
+		If $l_i_ToBag = 0 And Not $a_b_ToChest And Inv_IsWeapon($l_ai2_Rows[$l_i_Best][0], $l_ai2_Rows[$l_i_Best][1]) Then $l_i_ToSlot = Inv_PackSlot($l_i_ToBag)
+		If $l_i_ToBag = 0 Then
+			Local $l_ai_Free = $a_b_ToChest ? AddOns_GetEmptyStorageSlot() : AddOns_GetEmptyInventorySlot()
+			If $l_ai_Free[0] = 0 Then Return SetError(2, 0, $l_i_Moved)
+			$l_i_ToBag = $l_ai_Free[0]
+			$l_i_ToSlot = $l_ai_Free[1]
+		EndIf
+		If Not Inv_MoveSlot($l_ai2_Rows[$l_i_Best][0], $l_ai2_Rows[$l_i_Best][1], $l_i_ToBag, $l_i_ToSlot, $l_i_Take, $a_i_Job) Then Return SetError(3, 0, $l_i_Moved)
+		$l_i_Moved += $l_i_Take
+	WEnd
+	Return $l_i_Moved
+EndFunc   ;==>Inv_Transfer
+
+; The hub's WEAPON_TYPES: what an equipment pack takes besides armor.
+Func Inv_IsWeapon($a_i_Bag, $a_i_Slot)
+	Local $l_i_Type = Item_GetItemInfoByPtr(Item_GetItemBySlot($a_i_Bag, $a_i_Slot), "ItemType")
+	Return StringInStr("|2|5|12|15|22|24|26|27|32|35|36|", "|" & $l_i_Type & "|") > 0
+EndFunc   ;==>Inv_IsWeapon
+
+; First free slot of the equipment pack; 0 (and the bag left alone) when there is none.
+Func Inv_PackSlot(ByRef $a_i_Bag)
+	Local $l_p_Pack = Item_GetBagPtr($GC_I_INVENTORY_EQUIPMENT_PACK)
+	If $l_p_Pack = 0 Then Return 0
+	Local $l_i_Slot = AddOns_GetEmptySlot($l_p_Pack)
+	If $l_i_Slot <> 0 Then $a_i_Bag = $GC_I_INVENTORY_EQUIPMENT_PACK
+	Return $l_i_Slot
+EndFunc   ;==>Inv_PackSlot
+
+; Weapons from the bags into the equipment pack.
+Func Inv_FillPack($a_i_Job, $a_i_Quantity)
+	Local $l_i_Moved = 0
+	While $l_i_Moved < $a_i_Quantity
+		Local $l_ai2_Rows = Inv_LayoutRows($a_i_Job, False, False), $l_i_Bag = 0
+		If UBound($l_ai2_Rows) = 0 Then Return SetError(1, 0, $l_i_Moved)
+		Local $l_i_Slot = Inv_PackSlot($l_i_Bag)
+		If $l_i_Slot = 0 Then Return SetError(2, 0, $l_i_Moved)
+		If Not Inv_MoveSlot($l_ai2_Rows[0][0], $l_ai2_Rows[0][1], $l_i_Bag, $l_i_Slot, 1, $a_i_Job) Then Return SetError(3, 0, $l_i_Moved)
+		$l_i_Moved += 1
+	WEnd
+	Return $l_i_Moved
+EndFunc   ;==>Inv_FillPack
+
+; Puts partial stacks of one place together until at most one is left.
+Func Inv_MergeStacks($a_i_Job, $a_b_Chest)
+	For $l_i_Pass = 1 To 60
+		Local $l_ai2_Rows = Inv_LayoutRows($a_i_Job, $a_b_Chest), $l_i_Small = -1, $l_i_Large = -1
+		For $i = 0 To UBound($l_ai2_Rows) - 1
+			If $l_ai2_Rows[$i][2] >= 250 Or Not $l_ai2_Rows[$i][3] Then ContinueLoop
+			If $l_i_Small < 0 Or $l_ai2_Rows[$i][2] < $l_ai2_Rows[$l_i_Small][2] Then $l_i_Small = $i
+		Next
+		For $i = 0 To UBound($l_ai2_Rows) - 1
+			If $i = $l_i_Small Or $l_ai2_Rows[$i][2] >= 250 Or Not $l_ai2_Rows[$i][3] Then ContinueLoop
+			If $l_i_Large < 0 Or $l_ai2_Rows[$i][2] > $l_ai2_Rows[$l_i_Large][2] Then $l_i_Large = $i
+		Next
+		If $l_i_Small < 0 Or $l_i_Large < 0 Then Return True
+		Local $l_i_Take = 250 - $l_ai2_Rows[$l_i_Large][2]
+		If $l_i_Take > $l_ai2_Rows[$l_i_Small][2] Then $l_i_Take = $l_ai2_Rows[$l_i_Small][2]
+		If Not Inv_MoveSlot($l_ai2_Rows[$l_i_Small][0], $l_ai2_Rows[$l_i_Small][1], $l_ai2_Rows[$l_i_Large][0], $l_ai2_Rows[$l_i_Large][1], $l_i_Take, $a_i_Job) Then Return SetError(3, 0, False)
+	Next
+	Return True
+EndFunc   ;==>Inv_MergeStacks
+
+Func Inv_RunMove()
+	Local $l_i_Total = UBound($g_av2_InvJobItems), $l_i_Done = 0, $l_i_Problems = 0, $l_s_Skip = "", $l_b_Changed = False
+	For $j = 0 To $l_i_Total - 1
+		Local $l_s_Who = $g_av2_InvJobItems[$j][$GC_I_INVJOB_WHO], $l_s_Name = $g_av2_InvJobItems[$j][$GC_I_INVJOB_NAME]
+		Local $l_i_Quantity = $g_av2_InvJobItems[$j][$GC_I_INVJOB_QTY], $l_s_Op = $g_av2_InvJobItems[$j][$GC_I_INVJOB_OP]
+		If Inv_Cancelled() Or Not AddOns_GWRunning() Then ExitLoop
+		If $l_s_Who = $l_s_Skip Then ContinueLoop
+		; The chest's own lines are done by whoever is logged in.
+		If $l_s_Who <> $GC_S_INV_STORAGE And Not (Inv_CurrentName() = $l_s_Who) Then
+			If $l_b_Changed Then Inv_Snapshot()
+			$l_b_Changed = False
+			If Not Inv_SwitchCharacter($l_s_Who) Then
+				If Inv_Cancelled() Then ExitLoop
+				Inv_Error("Could not log in " & $l_s_Who & "; its items were not moved")
+				$l_s_Skip = $l_s_Who
+				ContinueLoop
+			EndIf
+		EndIf
+		Inv_Status(Inv_CurrentName() & " is sorting items (step " & ($j + 1) & " of " & $l_i_Total & ")")
+		Local $l_i_Moved = 0, $l_i_Problem = 0
+		Switch $l_s_Op
+			Case "put", "take"
+				$l_i_Moved = Inv_Transfer($j, $l_s_Op = "put", $l_i_Quantity)
+				$l_i_Problem = @error
+			Case "pack"
+				$l_i_Moved = Inv_FillPack($j, $l_i_Quantity)
+				$l_i_Problem = @error
+			Case "merge"
+				Inv_MergeStacks($j, $l_s_Who = $GC_S_INV_STORAGE)
+				$l_i_Problem = @error
+			Case Else
+				$l_i_Problem = 4
+		EndSwitch
+		$l_b_Changed = True
+		$g_av2_InvJobItems[$j][$GC_I_INVJOB_DONE] = $l_i_Moved
+		If $l_i_Problem = 0 And $l_i_Moved >= $l_i_Quantity Then
+			$l_i_Done += 1
+		ElseIf $l_i_Problem <> 0 Then
+			$l_i_Problems += 1
+			If $l_i_Problems <= 5 Then Inv_Error($l_s_Name & " on " & Inv_CurrentName() & ": " & ($l_i_Problem = 1 ? "not all of it was there" : $l_i_Problem = 2 ? "no free slot" : "the game did not confirm the move"))
+		EndIf
+	Next
+	If $l_b_Changed And AddOns_GWRunning() Then Inv_Snapshot()
+	Inv_Status("Moved items: " & $l_i_Done & " of " & $l_i_Total & " steps")
+	If $l_i_Done = $l_i_Total Then Return "done"
+	If Inv_Cancelled() Then Return "cancelled"
+	Return $l_i_Done > 0 ? "partial" : "failed"
+EndFunc   ;==>Inv_RunMove
+
+; How many of each job line the bags hold.
+Func Inv_LayoutCounts()
+	Local $l_ai_Count[UBound($g_av2_InvJobItems)]
+	For $j = 0 To UBound($l_ai_Count) - 1
+		$l_ai_Count[$j] = 0
+		Local $l_ai2_Rows = Inv_LayoutRows($j, False)
+		For $i = 0 To UBound($l_ai2_Rows) - 1
+			$l_ai_Count[$j] += $l_ai2_Rows[$i][2]
+		Next
+	Next
+	Return $l_ai_Count
+EndFunc   ;==>Inv_LayoutCounts
+
+; One trade window opened by the partner bot. Only that exact character is accepted and nothing is ever offered.
+; Returns how many items arrived.
+Func Inv_ReceiveSession()
+	; The partner's name can be read only once the window is open; until then the request itself says who sent it.
+	Local $l_h_Timer = TimerInit(), $l_s_Name = "", $l_i_Sender = 0
+	Do
+		Sleep(100)
+		$l_s_Name = StringStripWS(Trade_GetTradeInfo("PartnerName"), 3)
+		Local $l_i_Number = Trade_GetTradePartner()
+		If $l_i_Number <> 0 Then $l_i_Sender = AddOns_ConvertPlayerNumber($l_i_Number, "AgentID")
+	Until $l_s_Name <> "" Or $l_i_Sender <> 0 Or Not Inv_TradeOpen() Or TimerDiff($l_h_Timer) > 3000
+	If Not Inv_TradeOpen() Then Return 0
+	Local $l_i_Agent = Inv_FindPlayer($g_s_InvJobPartner)
+	If $l_i_Agent = 0 Or Not ($l_s_Name == $g_s_InvJobPartner Or ($l_s_Name = "" And $l_i_Sender = $l_i_Agent)) Then
+		AddOns_Out("[INFO] Inventory: refused a trade request (name '" & $l_s_Name & "', sender " & $l_i_Sender & ", expected " & $l_i_Agent & ")")
+		Trade_CancelTrade() ; a stranger's request
+		Sleep(1000)
+		Return 0
+	EndIf
+	Local $l_ai_Before = Inv_LayoutCounts()
+	Trade_InitiateTrade($l_i_Agent) ; opens the window on this side
+	Local $l_i_Offered = 0, $l_h_Op = 0, $l_i_Result = 0
+	$l_h_Timer = TimerInit()
+	While True
+		Sleep(100)
+		StoC_UpdateTrade()
+		$l_i_Result = StoC_GetTradeInfo("Result")
+		If $l_i_Result <> 0 Or Not Inv_TradeOpen() Or Not AddOns_GWRunning() Then ExitLoop
+		$l_s_Name = StringStripWS(Trade_GetTradeInfo("PartnerName"), 3)
+		If ($l_s_Name <> "" And Not ($l_s_Name == $g_s_InvJobPartner)) Or Trade_GetTradeInfo("PlayerItemCount") <> 0 _
+			Or Trade_GetTradeInfo("PlayerGold") <> 0 Or TimerDiff($l_h_Timer) > 120000 Or Inv_Cancelled() Then
+			Trade_CancelTrade()
+			ExitLoop
+		EndIf
+		If Not StoC_GetTradeInfo("PartnerSubmitted") Then ContinueLoop
+		Local $l_i_Sum = 0
+		For $k = 0 To Trade_GetTradeInfo("PartnerItemCount") - 1
+			$l_i_Sum += Trade_GetPartnerTradeItemsInfo($k, "Quantity")
+		Next
+		If $l_i_Sum > 0 Then $l_i_Offered = $l_i_Sum
+		If $l_h_Op <> 0 And TimerDiff($l_h_Op) < 1500 Then ContinueLoop
+		If Not Trade_GetTradeInfo("IsSubmitted") And Not Trade_GetTradeInfo("IsConfirmed") Then
+			Trade_SubmitOffer(0)
+			$l_h_Op = TimerInit()
+		ElseIf Not Trade_GetTradeInfo("IsConfirmed") Then
+			Trade_AcceptTrade()
+			$l_h_Op = TimerInit()
+		EndIf
+	WEnd
+	; Count what really arrived in the bags.
+	Local $l_i_Arrived = 0
+	$l_h_Timer = TimerInit()
+	Do
+		Sleep(250)
+		Local $l_ai_Now = Inv_LayoutCounts()
+		$l_i_Arrived = 0
+		For $j = 0 To UBound($l_ai_Now) - 1
+			$l_i_Arrived += $l_ai_Now[$j] - $l_ai_Before[$j]
+		Next
+	Until ($l_i_Arrived > 0 And $l_i_Arrived >= $l_i_Offered) Or TimerDiff($l_h_Timer) > ($l_i_Result = $GC_I_STOC_TRADE_ACK_EXECUTED ? 10000 : 2500) Or Not AddOns_GWRunning()
+	If $l_i_Arrived <= 0 Then
+		AddOns_Out("[INFO] Inventory: the trade ended without items (result " & $l_i_Result & ", name '" & $l_s_Name & "', offered " & $l_i_Offered & ")")
+		Return 0
+	EndIf
+	For $j = 0 To UBound($l_ai_Now) - 1
+		Local $l_i_New = $l_ai_Now[$j] - $l_ai_Before[$j]
+		If $l_i_New <= 0 Then ContinueLoop
+		$g_av2_InvJobItems[$j][$GC_I_INVJOB_DONE] += $l_i_New
+		Inv_Transfer($j, True, $l_i_New)
+		If @error = 0 Then ContinueLoop
+		$g_b_InvJobHold = True
+		Inv_Error($g_av2_InvJobItems[$j][$GC_I_INVJOB_NAME] & " did not fit into the chest; " & Inv_CurrentName() & " carries it")
+	Next
+	Return $l_i_Arrived
+EndFunc   ;==>Inv_ReceiveSession
+
+Func Inv_LayoutOpen()
+	Local $l_i_Open = 0
+	For $i = 0 To UBound($g_av2_InvJobItems) - 1
+		If $g_av2_InvJobItems[$i][$GC_I_INVJOB_DONE] < $g_av2_InvJobItems[$i][$GC_I_INVJOB_QTY] Then $l_i_Open += 1
+	Next
+	Return $l_i_Open
+EndFunc   ;==>Inv_LayoutOpen
+
+Func Inv_RunReceive($a_s_Base)
+	If Not Inv_SwitchCharacter($a_s_Base) Then
+		Inv_Error("Could not log in " & $a_s_Base)
+		Return "failed"
+	EndIf
+	Inv_Status($a_s_Base & " is going to Great Temple of Balthazar")
+	If Not Inv_GoTemple() Or Not Inv_WaitLoaded() Then
+		If Inv_Cancelled() Then Return "cancelled"
+		Inv_Error($a_s_Base & " could not travel to Great Temple of Balthazar")
+		Return "failed"
+	EndIf
+	Local $l_h_Idle = TimerInit(), $l_i_Items = 0
+	Trade_InitTradePartner() ; forget earlier requests
+	While Inv_LayoutOpen() > 0 And TimerDiff($l_h_Idle) < $GC_I_INV_TRADE_WAIT_MS
+		If Inv_Cancelled() Or Not AddOns_GWRunning() Then ExitLoop
+		If AddOns_GetEmptyInventorySlotCount() < $GC_I_INV_TRADE_SLOTS Then
+			Inv_Error($a_s_Base & " needs 7 free bag slots to receive items")
+			ExitLoop
+		EndIf
+		If Not StoC_WatchTrade() Then
+			Inv_Error("Trades cannot be watched on this game build; nothing was traded")
+			ExitLoop
+		EndIf
+		Inv_Status($a_s_Base & " is waiting for " & $g_s_InvJobPartner & " in Great Temple of Balthazar, " & Inv_DistrictLabel())
+		Local $l_h_Watch = TimerInit()
+		While Not Inv_TradeOpen() And TimerDiff($l_h_Watch) < 10000 And Not Inv_Cancelled() And AddOns_GWRunning()
+			Sleep(200)
+		WEnd
+		If Inv_TradeOpen() Then
+			Local $l_i_Arrived = Inv_ReceiveSession()
+			If $l_i_Arrived > 0 Then
+				$l_i_Items += $l_i_Arrived
+				$l_h_Idle = TimerInit()
+				Inv_Status($a_s_Base & " received " & $l_i_Arrived & " item(s) from " & $g_s_InvJobPartner)
+			EndIf
+		EndIf
+		StoC_UnwatchTrade()
+	WEnd
+	If AddOns_GWRunning() Then
+		If Inv_TradeOpen() Then Trade_CancelTrade()
+		Inv_Snapshot()
+	EndIf
+	Inv_Status("Received " & $l_i_Items & " item(s) from " & $g_s_InvJobPartner)
+	If Inv_LayoutOpen() = 0 Then Return "done"
+	If $l_i_Items > 0 Then Return "partial"
+	Return Inv_Cancelled() ? "cancelled" : "failed"
+EndFunc   ;==>Inv_RunReceive
+#EndRegion InventoryLayout
+
+#Region InventoryDelete
+; Destroys one whole stack that lies in the bags. The slot is read again right before: only the item the user confirmed may go.
+Func Inv_DestroySlot($a_i_Bag, $a_i_Slot, $a_i_ItemID, $a_i_Quantity, $a_i_Job)
+	Local $l_p_Item = Item_GetItemBySlot($a_i_Bag, $a_i_Slot)
+	If $l_p_Item = 0 Or Item_GetItemInfoByPtr($l_p_Item, "ItemID") <> $a_i_ItemID Then Return False
+	If Item_GetItemInfoByPtr($l_p_Item, "Quantity") <> $a_i_Quantity Or Not Inv_Matches($l_p_Item, $a_i_Job) Then Return False
+	Item_DestroyItem($a_i_ItemID)
+	Local $l_h_Timer = TimerInit()
+	Do
+		Sleep(50)
+		$l_p_Item = Item_GetItemBySlot($a_i_Bag, $a_i_Slot)
+		If Inv_Loaded() And ($l_p_Item = 0 Or Item_GetItemInfoByPtr($l_p_Item, "ItemID") <> $a_i_ItemID) Then Return True
+	Until TimerDiff($l_h_Timer) > 5000 + Other_GetPing() Or Not AddOns_GWRunning()
+	Return False
+EndFunc   ;==>Inv_DestroySlot
+
+; Job line $a_i_Job on the logged-in character. The chest's items and parts of a stack move to a free bag slot first.
+Func Inv_DeleteLine($a_i_Job)
+	Local $l_b_FromChest = ($g_av2_InvJobItems[$a_i_Job][$GC_I_INVJOB_WHO] = $GC_S_INV_STORAGE), $l_s_Name = $g_av2_InvJobItems[$a_i_Job][$GC_I_INVJOB_NAME]
+	While True
+		Local $l_i_Left = $g_av2_InvJobItems[$a_i_Job][$GC_I_INVJOB_QTY] - $g_av2_InvJobItems[$a_i_Job][$GC_I_INVJOB_DONE]
+		If $l_i_Left <= 0 Or Inv_Cancelled() Or Not AddOns_GWRunning() Then Return
+		Local $l_av2_Items = $l_b_FromChest ? Item_GetStorageArray(True) : Item_GetInventoryArray(True, True, True, True, True)
+		Local $l_i_Row = -1
+		For $i = 0 To UBound($l_av2_Items) - 1
+			If $l_av2_Items[$i][$GC_I_INVENTORY_MODELID] <> $g_av2_InvJobItems[$a_i_Job][$GC_I_INVJOB_MODEL] Then ContinueLoop
+			If Not Inv_Matches($l_av2_Items[$i][$GC_I_INVENTORY_PTR], $a_i_Job) Then ContinueLoop
+			$l_i_Row = $i
+			ExitLoop
+		Next
+		If $l_i_Row < 0 Then Return Inv_Error($l_s_Name & " was not found where the last scan saw it")
+		Local $l_i_Stack = $l_av2_Items[$l_i_Row][$GC_I_INVENTORY_QUANTITY]
+		Local $l_i_Take = $l_i_Left < $l_i_Stack ? $l_i_Left : $l_i_Stack
+		If $l_i_Take > 250 Then $l_i_Take = 250
+		Local $l_i_Bag = $l_av2_Items[$l_i_Row][$GC_I_INVENTORY_BAG], $l_i_Slot = $l_av2_Items[$l_i_Row][$GC_I_INVENTORY_SLOT]
+		Local $l_i_ItemID = $l_av2_Items[$l_i_Row][$GC_I_INVENTORY_ITEMID]
+		If $l_b_FromChest Or $l_i_Take < $l_i_Stack Then
+			$l_i_ItemID = Inv_Withdraw($l_av2_Items[$l_i_Row][$GC_I_INVENTORY_PTR], $l_i_Take, $l_i_Bag, $l_i_Slot)
+			If @error = 1 Then Return Inv_Error(Inv_CurrentName() & " has no free bag slot for " & $l_s_Name)
+			If $l_i_ItemID = 0 Then Return Inv_Error("Moving " & $l_s_Name & " to the bags failed; it was not deleted")
+		EndIf
+		If Not Inv_DestroySlot($l_i_Bag, $l_i_Slot, $l_i_ItemID, $l_i_Take, $a_i_Job) Then _
+			Return Inv_Error($l_s_Name & " could not be deleted" & ($l_b_FromChest ? "; " & Inv_CurrentName() & " carries it now" : ""))
+		$g_av2_InvJobItems[$a_i_Job][$GC_I_INVJOB_DONE] += $l_i_Take
+		AddOns_Out("[INFO] Inventory: deleted " & $l_i_Take & " x " & $l_s_Name)
+	WEnd
+EndFunc   ;==>Inv_DeleteLine
+
+Func Inv_RunDelete($a_s_Base)
+	Local $l_b_Chest = False, $l_i_Total = UBound($g_av2_InvJobItems)
+	Local $l_as_Order = Inv_JobOrder($a_s_Base, $l_b_Chest)
+	For $k = 0 To UBound($l_as_Order) - 1
+		If Inv_Cancelled() Then ExitLoop
+		If Not Inv_SwitchCharacter($l_as_Order[$k]) Then
+			If Not Inv_Cancelled() Then Inv_Error("Could not log in " & $l_as_Order[$k] & "; its items were not deleted")
+			ContinueLoop
+		EndIf
+		Inv_Status($l_as_Order[$k] & " is deleting items")
+		For $j = 0 To $l_i_Total - 1
+			Local $l_s_Who = $g_av2_InvJobItems[$j][$GC_I_INVJOB_WHO]
+			; The first character that gets in also takes care of the chest.
+			If $l_s_Who = $l_as_Order[$k] Or ($l_b_Chest And $l_s_Who = $GC_S_INV_STORAGE) Then Inv_DeleteLine($j)
+		Next
+		$l_b_Chest = False
+		Inv_Snapshot()
+	Next
+	Local $l_i_Done = 0, $l_i_Part = 0
+	For $i = 0 To $l_i_Total - 1
+		If $g_av2_InvJobItems[$i][$GC_I_INVJOB_DONE] >= $g_av2_InvJobItems[$i][$GC_I_INVJOB_QTY] Then
+			$l_i_Done += 1
+		ElseIf $g_av2_InvJobItems[$i][$GC_I_INVJOB_DONE] > 0 Then
+			$l_i_Part += 1
+		EndIf
+	Next
+	Inv_Status("Deleted " & $l_i_Done & " of " & $l_i_Total & " item(s)")
+	If $l_i_Done = $l_i_Total Then Return "done"
+	If Inv_Cancelled() Then Return "cancelled"
+	Return $l_i_Done + $l_i_Part > 0 ? "partial" : "failed"
+EndFunc   ;==>Inv_RunDelete
+#EndRegion InventoryDelete
+#EndRegion Inventory

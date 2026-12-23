@@ -4,7 +4,9 @@ The desktop stores shared market settings and per-character crafting profiles;
 in-game purchases and crafting are executed by the bot-side SupplyManager.au3.
 """
 from copy import deepcopy
+from functools import lru_cache
 import math
+import re
 
 PROFILES = (
     "Full Conset",
@@ -422,3 +424,945 @@ else:
     class SupplyDialog:
         def __init__(self, *args, **kwargs):
             raise RuntimeError("PySide6 is required for the Supply Manager dialog")
+
+
+# ----- Inventory tab: what every character and the shared chest hold ---------------------------------------------------
+# The bot writes Log\inv_<character it was started for>__<who>.tsv (AddOns.au3, #Region Inventory); this part reads those
+# files, turns mod codes into the words the game shows, and answers searches. No Qt here.
+INVENTORY_STORAGE = "@storage"
+INVENTORY_STORAGE_NAME = "Storage"
+MODEL_ECTOPLASM = 930
+MODELS_DOA_GEMS = (21128, 21129, 21130, 21131)  # Margonite, Stygian, Titan, Torment
+
+ITEM_TYPES = {
+    0: "Salvage Item", 1: "Lead Hand", 2: "Axe", 3: "Bag", 4: "Boots", 5: "Bow", 6: "Bundle", 7: "Chestpiece",
+    8: "Rune or Upgrade", 9: "Consumable", 10: "Dye", 11: "Material", 12: "Focus Item", 13: "Gloves", 14: "Celestial Sigil",
+    15: "Hammer", 16: "Headpiece", 17: "Trophy", 18: "Key", 19: "Leggings", 20: "Gold", 21: "Quest Item", 22: "Wand",
+    24: "Shield", 26: "Staff", 27: "Sword", 29: "Kit", 30: "Trophy", 31: "Scroll", 32: "Daggers", 33: "Present",
+    34: "Miniature", 35: "Scythe", 36: "Spear", 43: "Book", 44: "Costume", 45: "Costume Headpiece",
+}
+WEAPON_TYPES = frozenset((2, 5, 12, 15, 22, 24, 26, 27, 32, 35, 36))
+ITEM_RARITIES = {2621: "White", 2623: "Blue", 2626: "Purple", 2624: "Gold", 2627: "Green"}
+ITEM_STACKABLE = 0x80000
+ITEM_UNTRADABLE = 0x100
+ITEM_IDENTIFIED = 0x1
+
+MOD_ATTRIBUTES = (
+    "Fast Casting", "Illusion Magic", "Domination Magic", "Inspiration Magic", "Blood Magic", "Death Magic",
+    "Soul Reaping", "Curses", "Air Magic", "Earth Magic", "Fire Magic", "Water Magic", "Energy Storage",
+    "Healing Prayers", "Smiting Prayers", "Protection Prayers", "Divine Favor", "Strength", "Axe Mastery",
+    "Hammer Mastery", "Swordsmanship", "Tactics", "Beast Mastery", "Expertise", "Wilderness Survival", "Marksmanship",
+    "", "", "", "Dagger Mastery", "Deadly Arts", "Shadow Arts", "Communing", "Restoration Magic", "Channeling Magic",
+    "Critical Strikes", "Spawning Power", "Spear Mastery", "Command", "Motivation", "Leadership", "Scythe Mastery",
+    "Wind Prayers", "Earth Prayers", "Mysticism")
+MOD_SPECIES = ("Undead", "Charr", "Trolls", "Plants", "Skeletons", "Giants", "Dwarves", "Tengu", "Demons", "Dragons",
+               "Ogres", "Snakes")
+MOD_DAMAGE = {0: "Blunt", 1: "Piercing", 2: "Slashing", 3: "Cold", 4: "Lightning", 5: "Fire", 6: "Chaos", 7: "Dark",
+              8: "Holy", 11: "Earth"}
+MOD_CONDITIONS = ("Bleeding", "Blind", "Burning", "Crippled", "Deep Wound", "Disease", "Poison", "Dazed", "Weakness")
+MOD_INSCRIPTIONS = {
+    0x15C: "I have the power!", 0x15E: "Let the Memory Live Again", 0x163: "Too Much Information", 0x164: "Guided by Fate",
+    0x165: "Strength and Honor", 0x166: "Vengeance is Mine", 0x167: "Don't Fear the Reaper", 0x168: "Dance with Death",
+    0x169: "Brawn over Brains", 0x16A: "To the Pain!", 0x1B6: "Ignorance is Bliss", 0x1B7: "Life is Pain",
+    0x1B8: "Man for All Seasons", 0x1B9: "Survival of the Fittest", 0x1BA: "Might makes Right",
+    0x1BB: "Knowing is Half the Battle", 0x1BC: "Faith is My Shield", 0x1BD: "Down But Not Out", 0x1BE: "Hail to the King",
+    0x1BF: "Be Just and Fear Not", 0x1C0: "Live for Today", 0x1C1: "Serenity Now", 0x1C2: "Forget Me Not",
+    0x1C3: "Not the face!", 0x1C4: "Leaf on the Wind", 0x1C5: "Like a Rolling Stone", 0x1C6: "Riders on the Storm",
+    0x1C7: "Sleep Now in the Fire", 0x1C8: "Through Thick and Thin", 0x1C9: "The Riddle of Steel", 0x1CA: "Fear Cuts Deeper",
+    0x1CB: "I Can See Clearly Now", 0x1CC: "Swift as the Wind", 0x1CD: "Strength of Body", 0x1CE: "Cast Out the Unclean",
+    0x1CF: "Pure of Heart", 0x1D0: "Soundness of Mind", 0x1D1: "Only the Strong Survive", 0x1D2: "Luck of the Draw",
+    0x1D3: "Sheltered by Faith", 0x1D4: "Nothing to Fear", 0x1D5: "Run For Your Life!", 0x1D6: "Master of My Domain",
+    0x1D7: "Aptitude not Attitude", 0x1D8: "Seize the Day", 0x1D9: "Have Faith", 0x1DA: "Hale and Hearty",
+    0x1DB: "Don't call it a comeback!", 0x1DC: "I am Sorrow.", 0x1DD: "Don't Think Twice",
+}
+
+# Prefix word -> upgrade ids of the weapon parts that add it (each weapon type has its own part).
+PREFIX_UPGRADES = {
+    "Adept": (0x210,),
+    "Barbed": (0x92, 0x93, 0x135, 0x147, 0x174, 0x17b,),
+    "Crippling": (0x94, 0x95, 0x136, 0x148, 0x175, 0x17c,),
+    "Cruel": (0x96, 0x97, 0x98, 0x137, 0x176, 0x17d,),
+    "Defensive": (0x91,),
+    "Ebon": (0x82, 0x86, 0x8a, 0x8e, 0x12f, 0x16c, 0x20e,),
+    "Fiery": (0x84, 0x88, 0x8c, 0x90, 0x130, 0x16d, 0x20b,),
+    "Furious": (0x99, 0x9a, 0x9b, 0x13a, 0x179, 0x180,),
+    "Hale": (0x9d,),
+    "Heavy": (0xa1, 0xa2, 0x178, 0x181,),
+    "Icy": (0x81, 0x85, 0x89, 0x8d, 0x12e, 0x16b, 0x20d,),
+    "Insightful": (0x9c,),
+    "Poisonous": (0x9e, 0x9f, 0xa0, 0x138, 0x177, 0x17e,),
+    "Shocking": (0x83, 0x87, 0x8b, 0x8f, 0x131, 0x16e, 0x20c,),
+    "Silencing": (0x139, 0x149, 0x17f,),
+    "Sundering": (0xab, 0xac, 0xad, 0xae, 0x134, 0x173, 0x17a,),
+    "Swift": (0x20f,),
+    "Vampiric": (0xa7, 0xa8, 0xa9, 0xaa, 0x133, 0x171, 0x172,),
+    "Zealous": (0xa3, 0xa4, 0xa5, 0xa6, 0x132, 0x16f, 0x170,),
+}
+SUFFIX_PATTERN = re.compile(
+    r" of (the (Warrior|Ranger|Monk|Necromancer|Mesmer|Elementalist|Assassin|Ritualist|Paragon|Dervish)|\w+(slaying|bane)|Pruning"
+    r"|Defense|Warding|Shelter|Enchanting|Fortitude|Devotion|Valor|Endurance|Aptitude|Swiftness|Memory|Quickening"
+    r"|((Axe|Hammer|Dagger|Scythe|Spear) )?Mastery|Swordsmanship|Marksmanship)$")
+# The element is part of these skins' own names.
+FIXED_NAMES = ("Fiery Dragon Sword", "Icy Dragon Sword")
+
+
+def base_item_name(name, code):
+    """'Zealous Zodiac Longbow of Defense' -> 'Zodiac Longbow', going by the upgrades the item really has."""
+    upgrades = set()
+    for start in range(0, len(code) - 7, 8):
+        try:
+            a, b, low, high = bytes.fromhex(code[start:start + 8])
+        except ValueError:
+            break
+        if ((high << 8 | low) >> 4) & 0x3FF == 0x240 and (b << 8 | a) not in MOD_INSCRIPTIONS:
+            upgrades.add(b << 8 | a)
+    if not upgrades:
+        return name
+    base = SUFFIX_PATTERN.sub("", name)
+    first, _, rest = base.partition(" ")
+    if rest and base not in FIXED_NAMES and upgrades.intersection(PREFIX_UPGRADES.get(first, ())):
+        base = rest
+    return base
+
+
+def _pick(table, index, kind):
+    try:
+        name = table[index] if index >= 0 else ""
+    except (KeyError, IndexError):
+        name = ""
+    return name or kind + " " + str(index)
+
+
+def _attribute(index):
+    return _pick(MOD_ATTRIBUTES, index, "attribute")
+
+
+def _while(text, clause):
+    return lambda a, b: text.format(a=a, b=b) + " (" + clause.format(a=a, b=b) + ")"
+
+
+# identifier -> text; a and b are the first and second byte of the 4-byte code.
+MOD_TEXTS = {
+    0x201: _while("Armor -{a}", "while attacking"),
+    0x207: _while("Received physical damage -{a}", "Chance: {b}%"),
+    0x208: _while("Received physical damage -{a}", "while Enchanted"),
+    0x209: _while("Received physical damage -{a}", "while Hexed"),
+    0x20A: _while("Received physical damage -{a}", "while in a Stance"),
+    0x20B: lambda a, b: "Energy -" + str(a),
+    0x20C: lambda a, b: "Energy regeneration -" + str(a),
+    0x20D: lambda a, b: "Health -" + str(a),
+    0x20E: lambda a, b: "Health regeneration -" + str(a),
+    0x210: lambda a, b: "Armor +" + str(a),
+    0x211: lambda a, b: "Armor +" + str(a) + " (vs. " + _pick(MOD_DAMAGE, b, "damage type") + " damage)",
+    0x212: _while("Armor +{a}", "vs. elemental damage"),
+    0x214: lambda a, b: "Armor +" + str(a) + " (vs. " + _pick(MOD_SPECIES, b, "species") + ")",
+    0x215: _while("Armor +{a}", "vs. physical damage"),
+    0x216: _while("Armor +{a}", "vs. physical damage"),
+    0x217: _while("Armor +{a}", "while attacking"),
+    0x218: _while("Armor +{a}", "while casting"),
+    0x219: _while("Armor +{a}", "while Enchanted"),
+    0x21A: _while("Armor +{a}", "while Health is above {b}%"),
+    0x21B: _while("Armor +{a}", "while Health is below {b}%"),
+    0x21C: _while("Armor +{a}", "while Hexed"),
+    0x21F: lambda a, b: _attribute(b) + " +" + str(a),
+    0x220: _while("Halves casting time of spells", "Chance: {b}%"),
+    0x221: lambda a, b: "Halves casting time of " + _attribute(a) + " spells (Chance: " + str(b) + "%)",
+    0x223: lambda a, b: "Damage +" + str(a) + "%",
+    0x225: _while("Damage +{a}%", "vs. Hexed foes"),
+    0x226: _while("Damage +{a}%", "while Enchanted"),
+    0x227: _while("Damage +{a}%", "while Health is above {b}%"),
+    0x228: _while("Damage +{a}%", "while Health is below {b}%"),
+    0x229: _while("Damage +{a}%", "while Hexed"),
+    0x22A: _while("Damage +{a}%", "while in a Stance"),
+    0x22B: lambda a, b: "Enchantments last " + str(a) + "% longer",
+    0x22D: lambda a, b: "Energy +" + str(a),
+    0x22F: _while("Energy +{a}", "while Enchanted"),
+    0x230: _while("Energy +{a}", "while Health is above {b}%"),
+    0x231: _while("Energy +{a}", "while Health is below {b}%"),
+    0x232: _while("Energy +{a}", "while Hexed"),
+    0x234: lambda a, b: "Health +" + str(b),
+    0x236: _while("Health +{b}", "while Enchanted"),
+    0x237: _while("Health +{b}", "while Hexed"),
+    0x238: _while("Health +{b}", "while in a Stance"),
+    0x239: lambda a, b: "Halves skill recharge of " + _attribute(a) + " spells (Chance: " + str(b) + "%)",
+    0x23A: _while("Halves skill recharge of spells", "Chance: {b}%"),
+    0x23B: _while("Double adrenaline gain", "Chance: {a}%"),
+    0x23F: _while("Armor penetration +{a}%", "Chance: {b}%"),
+    0x241: lambda a, b: _attribute(b) + " +1 (" + str(a) + "% chance while using skills)",
+    0x246: lambda a, b: "Lengthens " + _pick(MOD_CONDITIONS, b * 256 + a - 478, "condition") + " duration on foes by 33%",
+    0x247: lambda a, b: "Reduces " + _pick(MOD_CONDITIONS, b * 256 + a - 478, "condition") + " duration on you by 20%",
+    0x24B: lambda a, b: _pick(MOD_DAMAGE, b, "damage type") + " Damage",
+    0x251: lambda a, b: "Energy gain on hit: " + str(a),
+    0x252: lambda a, b: "Life Draining: " + str(b),
+    0x25F: lambda a, b: "Improved sale value",
+    0x260: lambda a, b: "Highly salvageable",
+    0x262: lambda a, b: "Infused",
+    0x277: lambda a, b: "Reduces " + _reduced(a) + " and " + _reduced(b) + " duration on you by 20%",
+    0x280: _while("Halves casting time on spells of item's attribute", "Chance: {b}%"),
+    0x282: _while("Halves skill recharge on spells of item's attribute", "Chance: {b}%"),
+    0x283: _while("Item's attribute +1", "Chance: {b}%"),
+    0x285: lambda a, b: "Reduces " + _reduced(b) + " duration on you by 20%",
+    0x289: lambda a, b: "Health +" + str(a),
+}
+
+
+def _reduced(index):
+    return _pick(MOD_CONDITIONS, index, "condition")
+
+
+def decode_mods(code):
+    """{'mods': [text...], 'stat': 'Armor 16', 'requirement': (9, 'Tactics') or None} from an item's mod code (hex)."""
+    mods, stat, requirement, slaying, bane = [], "", None, 0, None
+    code = str(code or "")
+    for start in range(0, len(code) - 7, 8):
+        try:
+            a, b, low, high = bytes.fromhex(code[start:start + 8])
+        except ValueError:
+            break
+        identifier = ((high << 8 | low) >> 4) & 0x3FF
+        text = ""
+        if identifier == 0x279:
+            requirement = (a, _attribute(b))
+        elif identifier in (0x27A, 0x248):
+            stat = "Damage " + str(a) + "-" + str(b)
+        elif identifier in (0x27B, 0x23C):
+            stat = "Armor " + str(b)
+        elif identifier in (0x27C, 0x22C):
+            stat = "Energy +" + str(b)
+        elif identifier == 0x240:
+            inscription = MOD_INSCRIPTIONS.get(b << 8 | a)
+            text = 'Inscription "' + inscription + '"' if inscription else ""
+        elif identifier == 0x224:
+            slaying = b or a
+        elif identifier == 0x008 and (a or b):
+            bane = b
+        elif identifier in MOD_TEXTS:
+            text = MOD_TEXTS[identifier](a, b)
+        if text and text not in mods:
+            mods.append(text)
+    if slaying:
+        mods.append("Damage +" + str(slaying) + "% (vs. " + (_pick(MOD_SPECIES, bane, "species") if bane is not None else "species") + ")")
+    return {"mods": mods, "stat": stat, "requirement": requirement}
+
+
+def inventory_file_key(name):
+    return re.sub(r"[^A-Za-z0-9 _-]", "_", name)
+
+
+def parse_inventory_file(text):
+    """A snapshot ({'who','updated','gold','rows'}) or a character list ({'roster','updated'}); None if it is neither."""
+    lines = text.replace("\r", "").split("\n")
+    head = lines[0].lstrip("\ufeff").split("\t")
+    if head[0] == "#roster" and len(head) >= 3:
+        return {"roster": [line for line in lines[1:] if line], "updated": head[2]}
+    if head[0] != "#inv" or len(head) < 5:
+        return None
+    rows = []
+    for line in lines[1:]:
+        cells = line.split("\t")
+        if len(cells) < 12:
+            continue
+        try:
+            numbers = [int(cell) for cell in cells[:10]]
+        except ValueError:
+            continue
+        rows.append(numbers + cells[10:12] + [cells[12] if len(cells) > 12 else ""])
+    return {"who": head[2], "updated": head[3], "gold": int(head[4]) if head[4].isdigit() else 0, "rows": rows,
+            "slots": int(head[5]) if len(head) > 5 and head[5].isdigit() else 0,
+            "pack": int(head[6]) if len(head) > 6 and head[6].isdigit() else None}
+
+
+def build_inventory(files, accounts):
+    """Merge snapshot files ({file name: text}) into {account: {'places': {who: snapshot}, 'roster': [...]}}.
+
+    accounts is {key: [character names]}. Characters of one account can each have started a bot, so the same place may be
+    in several files; only the newest counts. That is also what counts the shared chest once per account."""
+    owners = {inventory_file_key(name): key for key, names in accounts.items() for name in names}
+    result = {key: {"places": {}, "roster": [], "roster_updated": ""} for key in accounts}
+    for name in sorted(files):
+        match = re.fullmatch(r"inv_(.+?)__(.+)\.tsv", name)
+        key = owners.get(match.group(1)) if match else None
+        data = parse_inventory_file(files[name]) if key else None
+        if not data:
+            continue
+        account = result[key]
+        if "roster" in data:
+            if data["updated"] >= account["roster_updated"]:
+                account["roster"], account["roster_updated"] = data["roster"], data["updated"]
+            continue
+        known = account["places"].get(data["who"])
+        if known is None or data["updated"] >= known["updated"]:
+            account["places"][data["who"]] = data
+    for account in result.values():
+        # A deleted or renamed character must not keep its items in the totals.
+        if account["roster"]:
+            for who in [w for w in account["places"] if w != INVENTORY_STORAGE and w not in account["roster"]]:
+                if account["places"][who]["updated"] < account["roster_updated"]:
+                    del account["places"][who]
+    return result
+
+
+def describe_item(row):
+    """Everything the tab shows and searches for one snapshot row (shared between equal rows: do not change it)."""
+    return _describe_item(tuple([0, 0] + list(row[2:])))
+
+
+@lru_cache(maxsize=20000)
+def _describe_item(row):
+    bag, slot, model, kind, rarity, quantity, extra, flags, customized, equipped, code, name, owner = row
+    decoded = decode_mods(code) if kind in WEAPON_TYPES or kind == 8 else {"mods": [], "stat": "", "requirement": None}
+    requirement = decoded["requirement"]
+    details = []
+    if requirement and kind in WEAPON_TYPES:
+        details.append("Req. " + str(requirement[0]) + " " + requirement[1])
+    details += decoded["mods"]
+    if decoded["stat"]:
+        details.append(decoded["stat"])
+    category = ""
+    if kind == 11 and model != MODEL_ECTOPLASM:
+        category = "Materials"
+    elif 21786 <= model <= 21805:
+        category = "Tomes"
+        elite = model < 21796
+        details.append(("Elite skills" if elite else "Regular skills") + ", " + re.sub(r"^Elite | Tome$", "", name))
+    elif model in MODELS_DOA_GEMS:
+        category = "DoA Gems"
+    elif kind in (9, 31):
+        category = "Consumables"
+    blocked = "Equipped" if equipped else ("Customized for " + owner if owner else "Customized") if customized else "Not tradable" if flags & ITEM_UNTRADABLE else ""
+    item = {
+        "model": model, "extra": extra, "code": code, "quantity": max(1, quantity), "name": name or "Item " + str(model),
+        "type": ITEM_TYPES.get(kind, ""), "rarity": ITEM_RARITIES.get(rarity, ""), "stackable": bool(flags & ITEM_STACKABLE),
+        "details": details, "blocked": blocked, "equipped": bool(equipped), "customized": bool(customized), "owner": owner if customized else "", "category": category,
+        "base": base_item_name(name, code) if kind in WEAPON_TYPES and name else name or "Item " + str(model), "weapon": kind in WEAPON_TYPES,
+        "unidentified": kind in WEAPON_TYPES and not flags & ITEM_IDENTIFIED,
+    }
+    mods = " ".join(details)
+    if requirement:
+        mods += " r{0} q{0} req{0} req {0} requires {0}".format(requirement[0])
+    item["search"] = {"names": _search_text(item["name"]), "mods": _search_text(mods)}
+    item["search"]["all"] = " ".join((item["search"]["names"], item["search"]["mods"],
+                                      _search_text(item["type"] + " " + item["rarity"] + " " + blocked)))
+    return item
+
+
+def _search_text(text):
+    return " " + re.sub(r"[^a-z0-9]+", " ", text.lower().replace("'", "")) + " "
+
+
+def search_tokens(query):
+    """Words of a search. Numbers match whole ('10' is not '100'); words match anywhere, singular or plural."""
+    tokens = []
+    for token in _search_text(query).split():
+        if re.fullmatch(r"[rq]?\d+|req\d+", token):
+            tokens.append(" " + token + " ")
+        else:
+            tokens.append(token[:-1] if len(token) > 3 and token.endswith("s") and not token.endswith("ss") else token)
+    return tokens
+
+
+def matching_first(details, tokens):
+    """The mods that were searched for lead, so a narrow column still shows them."""
+    return sorted(details, key=lambda text: -sum(token in _search_text(text) for token in tokens))
+
+
+def matches_search(item, tokens, scope="all"):
+    text = item["search"].get(scope, item["search"]["all"])
+    return all(token in text for token in tokens)
+
+
+def inventory_groups(inventory, query="", scope="all", account=None):
+    """Rows for the Stored list: one per stackable item and account (with its places), one per other item.
+
+    Each is {'account','item','quantity','places': [(who, quantity)]}; characters come first, the chest last."""
+    tokens = search_tokens(query)
+    groups = []
+    for key, data in inventory.items():
+        if account and key != account:
+            continue
+        stacks = {}
+        for who in sorted(data["places"], key=lambda w: (w == INVENTORY_STORAGE, w)):
+            for row in data["places"][who]["rows"]:
+                # Customized for the character that carries it: it never moves, so it only clutters the list.
+                if row[8] and row[12] and row[12].casefold() == who.casefold():
+                    continue
+                item = describe_item(row)
+                if not matches_search(item, tokens, scope):
+                    continue
+                if not item["stackable"]:
+                    groups.append({"account": key, "item": item, "quantity": item["quantity"], "places": [(who, item["quantity"])]})
+                    continue
+                identity = (item["model"], item["extra"], item["code"], item["blocked"])
+                group = stacks.get(identity)
+                if group is None:
+                    group = stacks[identity] = {"account": key, "item": item, "quantity": 0, "places": {}}
+                    groups.append(group)
+                group["quantity"] += item["quantity"]
+                group["places"][who] = group["places"].get(who, 0) + item["quantity"]
+        for group in stacks.values():
+            group["places"] = list(group["places"].items())
+    groups.sort(key=lambda g: (g["item"]["name"].lower(), g["account"]))
+    return groups
+
+
+def available_quantity(inventory, account, who, item):
+    """How many of exactly this item one place holds (what a trade line may ask for)."""
+    place = inventory.get(account, {}).get("places", {}).get(who)
+    if not place:
+        return 0
+    return sum(max(1, row[5]) for row in place["rows"]
+               if row[2] == item["model"] and row[6] == item["extra"] and row[10] == item["code"]
+               and not row[8] and not row[9] and not row[7] & ITEM_UNTRADABLE)
+
+
+def deletable_quantity(inventory, account, who, item):
+    """How many of exactly this item one place holds, also when it cannot be traded. Worn items do not count."""
+    place = inventory.get(account, {}).get("places", {}).get(who)
+    if not place:
+        return 0
+    return sum(max(1, row[5]) for row in place["rows"]
+               if row[2] == item["model"] and row[6] == item["extra"] and row[10] == item["code"] and not row[9]
+               and bool(row[8]) == item["customized"] and (row[12] if row[8] else "") == item["owner"])
+
+
+def without_characters(inventory, away):
+    """The inventory without the bags of these (account, character) pairs. The shared chest always stays."""
+    return {account: dict(data, places={who: place for who, place in data["places"].items()
+                                        if who == INVENTORY_STORAGE or (account, who) not in away})
+            for account, data in inventory.items()}
+
+
+def hidden_key(account, item):
+    """What Hide remembers: this item on this account, wherever it moves and however many there are."""
+    return (account, item["model"], item["extra"], item["code"])
+
+
+def inventory_job_text(job):
+    """The job file the bot reads at its next start (AddOns.au3, Inv_TakeJob)."""
+    clean = lambda value: re.sub(r"[\x00-\x1f]+", " ", str(value))
+    lines = [("id", job["id"]), ("kind", job["kind"]), ("after", job["after"])]
+    if job["kind"] in ("trade", "receive"):
+        lines += [("partner", job["partner"]), ("district", *job["district"])]
+    if any(i.get("op") for i in job.get("items", ())):  # a step of the layout: never customized items
+        lines += [("item", i["who"], i["model"], i["extra"], i["quantity"], i["code"], i["name"], 0, "", i["op"]) for i in job["items"]]
+    elif job["kind"] == "trade":
+        lines += [("item", i["who"], i["model"], i["extra"], i["quantity"], i["code"], i["name"]) for i in job["items"]]
+    elif job["kind"] == "delete":
+        lines += [("item", i["who"], i["model"], i["extra"], i["quantity"], i["code"], i["name"], int(i["customized"]), i["owner"]) for i in job["items"]]
+    return "".join("\t".join(clean(cell) for cell in line) + "\r\n" for line in lines)
+
+
+def parse_job_status(text):
+    status = {"errors": [], "scanned": [], "items": {}}
+    for line in text.replace("\r", "").split("\n"):
+        cells = line.split("\t")
+        if len(cells) < 2:
+            continue
+        if cells[0] in ("id", "state", "text", "updated"):
+            status[cells[0]] = cells[1]
+        elif cells[0] == "error":
+            status["errors"].append(cells[1])
+        elif cells[0] == "scanned":
+            status["scanned"].append(cells[1])
+        elif cells[0] == "item" and len(cells) > 2 and cells[1].isdigit() and cells[2].isdigit():
+            status["items"][int(cells[1])] = int(cells[2])
+    return status
+
+
+# ----- Organize: one kind of item per character ---------------------------------------------------------------------------
+STACK = 250
+CHEST_SLOTS = 125
+TRADE_SLOTS = 7
+# The bots use or craft these out of the bags and the chest: Armor of Salvation, Essence of Celerity, Grail of Might,
+# Scroll of Resurrection, Ministerial Commendation, Imperial Guard Requisition Order.
+SUPPLY_MODELS = (24859, 24860, 24861, 26501, 36985, 29108)
+# Kits are in use, quest items and armor do not change hands.
+STAYING_TYPES = ("Kit", "Quest Item", "Headpiece", "Chestpiece", "Gloves", "Leggings", "Boots", "Costume", "Costume Headpiece", "Bundle")
+
+
+def kind_key(item):
+    return "{}-{}-{}".format(item["model"], item["extra"], item["code"])
+
+
+def item_theme(item):
+    """(key, label, family) of what a character is filled with. Families say what counts as similar."""
+    if item["weapon"]:
+        return "Weapons", "Weapons", "gear"
+    if item["type"] == "Rune or Upgrade":
+        return "Upgrades", "Runes and upgrades", "gear"
+    if item["category"] == "Consumables":
+        return kind_key(item), item["name"], "consumables"
+    if item["category"]:
+        return item["category"], item["category"], "valuables"
+    if item["type"] == "Miniature":
+        return "Miniatures", "Miniatures", "valuables"
+    return kind_key(item), item["name"], "valuables"
+
+
+def estimated_slots(rows):
+    """Bag size of a character no scan has measured yet: small bags, unless a slot beyond them is in use."""
+    last = {bag: max([row[1] for row in rows if row[0] == bag] or [0]) for bag in (2, 3, 4)}
+    return 20 + (10 if last[2] > 5 else 5) + sum(15 if last[bag] > 10 else 10 for bag in (3, 4))
+
+
+def stays_put(row, item, account, hidden, crafters):
+    """Items no layout moves, wherever they are."""
+    return bool(item["blocked"] or item["type"] in STAYING_TYPES or item["name"].startswith("Starter ")  # the chest refuses these
+                or row[2] in SUPPLY_MODELS or hidden_key(account, item) in hidden
+                or account in crafters and row[3] == 11)
+
+
+def pack_slots(place):
+    """Size of the equipment pack: as scanned, else the smallest pack (5, 10, 15 or 20) its items fit in."""
+    if place.get("pack") is not None:
+        return place["pack"]
+    return -(-max([row[1] for row in place["rows"] if row[0] == 5] or [0]) // 5) * 5
+
+
+def plan_layout(inventory, mains, options=None, hidden=(), crafters=()):
+    """Who should hold what: each character is filled up with one kind of item, the kind it mostly holds already.
+
+    mains is {account: character}: these are emptied and never filled. options may hold use ([account, who, bool]) and
+    pins ({theme: [[account, who], ...]}), homes ({theme: account that should hold most of it}) and delete ([theme]).
+    Free equipment pack slots of every used character take weapons; what is in the packs already stays. crafters are accounts whose bot crafts out of the chest: their materials stay.
+    What does not fill a character shares the space left (overflow); what fits nowhere goes to its account's chest.
+    Only works things out; nothing is moved."""
+    options = options or {}
+    use = {(a, w): on for a, w, on in options.get("use", [])}
+    homes, doomed = options.get("homes", {}), set(options.get("delete", []))
+    characters, chests, have, kinds, themes, deletions = {}, {}, {}, {}, {}, []
+    for account, data in inventory.items():
+        for who, place in data["places"].items():
+            where, chest = (account, who), who == INVENTORY_STORAGE
+            main = who == mains.get(account)
+            used = use.get(where, not main) if not chest else False
+            fixed = before = 0
+            for row in place["rows"]:
+                if not (8 <= row[0] <= 21 if chest else 1 <= row[0] <= 4):
+                    continue  # material storage, equipment pack and worn items are left alone
+                before += 1
+                item = describe_item(row)
+                if stays_put(row, item, account, hidden, crafters) or not (chest or used or main):
+                    fixed += 1
+                    continue
+                key = kind_key(item)
+                theme, label, family = item_theme(item)
+                kinds.setdefault(key, {"name": item["name"], "theme": theme, "barred": {a for a in inventory if hidden_key(a, item) in hidden or a in crafters and row[3] == 11}, "stack": STACK if item["stackable"] else 1})
+                themes.setdefault(theme, {"label": label, "family": family})
+                if theme in doomed:
+                    deletions.append({"kind": key, "where": where, "quantity": item["quantity"], "item": item})
+                    continue
+                places = have.setdefault(key, {})
+                places[where] = places.get(where, 0) + item["quantity"]
+            record = {"used": used, "main": main, "fixed": fixed, "before": before, "measured": bool(place.get("slots")), "items": {},
+                      "slots": chest_slots(place) if chest else place.get("slots") or estimated_slots(place["rows"])}
+            record["room"] = max(0, record["slots"] - fixed) if used else 0
+            record["size"] = record["room"]
+            record["pack"] = 0 if chest else pack_slots(place)
+            record["pack_before"] = sum(row[0] == 5 for row in place["rows"])
+            record["pack_room"] = max(0, record["pack"] - record["pack_before"]) if used else 0
+            record["packed"] = {}
+            (chests if chest else characters)[where] = record
+
+    size = lambda key, quantity: -(-quantity // kinds[key]["stack"])
+    left = {key: sum(places.values()) for key, places in have.items()}
+    totals = dict(left)
+    members = {}
+    for key, kind in kinds.items():
+        if key in have:
+            members.setdefault(kind["theme"], []).append(key)
+    planned = [theme for theme in themes if theme in members]
+    need = lambda theme: sum(size(key, left[key]) for key in members[theme])
+    holds = {}  # slots of each theme every place has now
+    for key, places in have.items():
+        for where, quantity in places.items():
+            holding = holds.setdefault(where, {})
+            holding[kinds[key]["theme"]] = holding.get(kinds[key]["theme"], 0) + size(key, quantity)
+
+    def fill(theme, where, pack=False):
+        """Puts as much of a theme on a character as fits: what it has already, then its own account's, then the rest."""
+        character = characters[where]
+        space = "pack_room" if pack else "room"
+        account_has = lambda key: sum(q for (account, _), q in have[key].items() if account == where[0])
+        for key in sorted(members[theme], key=lambda k: (-have[k].get(where, 0), -account_has(k), -left[k], kinds[k]["name"], k)):
+            quantity = 0 if where[0] in kinds[key]["barred"] else min(left[key], character[space] * kinds[key]["stack"])
+            if quantity > 0:
+                character[space] -= size(key, quantity)
+                if pack:
+                    character["packed"][key] = character["packed"].get(key, 0) + quantity
+                character["items"][key] = character["items"].get(key, 0) + quantity
+                left[key] -= quantity
+
+    # An item that would be left alone on an account (hidden there, or its crafting material) is not sent to it.
+    takes = lambda where, theme: any(left[key] and where[0] not in kinds[key]["barred"] for key in members[theme])
+    free = lambda: [w for w, c in characters.items() if c["used"] and c["size"] and c["room"] == c["size"]]
+    for theme, places in options.get("pins", {}).items():
+        for where in map(tuple, places):
+            if theme in themes and characters.get(where, {}).get("room"):
+                fill(theme, where)
+
+    def fill_packs(accounts):
+        """Weapons into free equipment pack slots; nothing else fits in there."""
+        packs = [w for w, c in characters.items() if c["pack_room"] and w[0] in accounts]
+        for where in sorted(packs, key=lambda w: (-holds.get(w, {}).get("Weapons", 0), -characters[w]["pack_room"], w)):
+            if "Weapons" in members:
+                fill("Weapons", where, pack=True)
+
+    # Themes with a home account go there first, onto characters that are not mostly something else.
+    home = homes.get("Weapons")
+    fill_packs({home} if home else set(inventory))
+    for account in dict.fromkeys(homes.values()):
+        here = sorted((theme for theme in planned if homes.get(theme) == account), key=lambda t: (need(t), t))
+        mine = lambda where: sum(holds.get(where, {}).get(theme, 0) for theme in here)
+        rooms = [w for w in free() if w[0] == account and max([slots for t, slots in holds.get(w, {}).items() if t not in here] or [0]) * 2 < characters[w]["size"]]
+        for theme in here:
+            for where in sorted(rooms, key=lambda w: (-holds.get(w, {}).get(theme, 0), -mine(w), w)):
+                if need(theme) and characters[where]["room"]:
+                    fill(theme, where)
+    fill_packs(set(inventory))
+    # Characters that already hold most of something get all of it, as long as enough is left to fill most of the bags.
+    pairs = sorted(((slots, where, theme) for where, held in holds.items() if where in characters for theme, slots in held.items()),
+                   key=lambda pair: (-pair[0], pair[1], pair[2]))
+    for _, where, theme in pairs:
+        character = characters[where]
+        if character["used"] and character["size"] and character["room"] == character["size"] and need(theme) * 2 >= character["size"]:
+            fill(theme, where)
+    # A character that is home to several smaller kinds keeps them all: a ready-made overflow character.
+    homes = {}
+    for where in free():
+        small = [(slots, theme) for theme, slots in holds.get(where, {}).items() if 0 < need(theme) <= slots * 2 and need(theme) <= characters[where]["size"]]
+        homes[where] = sorted(small, reverse=True)
+    for where in sorted(homes, key=lambda w: (-sum(slots for slots, _ in homes[w]), w)):
+        if sum(slots for slots, _ in homes[where]) * 2 >= characters[where]["size"]:
+            for _, theme in homes[where]:
+                fill(theme, where)
+    # Large leftovers open another character, in the account that has most of it.
+    account_slots = lambda theme, account: sum(held.get(theme, 0) for (a, _), held in holds.items() if a == account)
+    while True:
+        large = [(need(theme), theme) for theme in planned if any(takes(w, theme) for w in free())]
+        slots, theme = max(large, default=(0, ""))
+        candidates = [w for w in free() if slots * 2 >= characters[w]["size"] and takes(w, theme)]
+        if not candidates:
+            break
+        fill(theme, min(candidates, key=lambda w: (-holds.get(w, {}).get(theme, 0), -account_slots(theme, w[0]), w)))
+    # The rest shares what is left: next to similar items, without splitting where possible.
+    def lead(where):
+        slots, bags = {}, characters[where]
+        for key, quantity in bags["items"].items():
+            theme = kinds[key]["theme"]
+            slots[theme] = slots.get(theme, 0) + size(key, quantity - bags["packed"].get(key, 0))
+        return max(((count, theme) for theme, count in slots.items() if count), default=(0, ""))[1]
+
+    def similarity(theme, where):
+        first = lead(where)
+        return 0 if first == theme else 1 if first and themes[first]["family"] == themes[theme]["family"] else 2
+
+    for furthest in (1, 2):  # similar items get the space first, then anything
+        for theme in sorted(planned, key=lambda t: (-need(t), t)):
+            while need(theme):
+                slots = need(theme)
+                candidates = [w for w, c in characters.items() if c["room"] > 0 and similarity(theme, w) <= furthest and takes(w, theme)]
+                if not candidates:
+                    break
+                fill(theme, min(candidates, key=lambda w: (
+                    characters[w]["room"] < slots, similarity(theme, w), -holds.get(w, {}).get(theme, 0), -account_slots(theme, w[0]),
+                    characters[w]["room"] if characters[w]["room"] >= slots else -characters[w]["room"], w)))
+
+    moves = []
+    for key in sorted(have, key=lambda k: (kinds[k]["name"], k)):
+        goal = {w: c["items"][key] for w, c in characters.items() if key in c["items"]}
+        surplus = {w: q - goal.get(w, 0) for w, q in have[key].items() if q > goal.get(w, 0)}
+        missing = {w: q - have[key].get(w, 0) for w, q in goal.items() if q > have[key].get(w, 0)}
+        for same in (True, False):  # inside an account first, trades only for the rest
+            for to in missing:
+                for source in sorted(surplus, key=lambda w: (-surplus[w], w)):
+                    amount = min(surplus[source], missing[to])
+                    if amount and (source[0] == to[0]) == same:
+                        moves.append({"kind": key, "from": source, "to": to, "quantity": amount, "trade": not same})
+                        surplus[source] -= amount
+                        missing[to] -= amount
+        for source, amount in surplus.items():
+            if not amount:
+                continue
+            chest = (source[0], INVENTORY_STORAGE)
+            if source != chest:
+                moves.append({"kind": key, "from": source, "to": chest, "quantity": amount, "trade": False})
+            if chest in chests:
+                chests[chest]["items"][key] = chests[chest]["items"].get(key, 0) + amount
+    for character in list(characters.values()) + list(chests.values()):
+        groups = {}
+        for key, quantity in character["items"].items():
+            group = groups.setdefault(kinds[key]["theme"], [0, 0])
+            group[0] += size(key, quantity)
+            group[1] += quantity
+        character["themes"] = dict(sorted(groups.items(), key=lambda pair: (-pair[1][0], pair[0])))
+        character["after"] = character["fixed"] + sum(slots for slots, _ in groups.values())
+        in_pack = sum(size(key, quantity) for key, quantity in character["packed"].items())
+        character["after"] -= in_pack
+        character["pack_after"] = character["pack_before"] + in_pack
+        character["single"] = sum(slots > (in_pack if theme == "Weapons" else 0) for theme, (slots, _) in character["themes"].items()) == 1
+        first = max([slots - (in_pack if theme == "Weapons" else 0) for theme, (slots, _) in character["themes"].items()] or [0])
+        character["overflow"] = bool(character["themes"]) and first * 2 < character["slots"] - character["fixed"]
+    pairs = {}
+    for move in moves:
+        if move["trade"]:
+            pair = (move["from"][0], move["to"][0])
+            pairs[pair] = pairs.get(pair, 0) + size(move["kind"], move["quantity"])
+    return {"characters": characters, "chests": chests, "kinds": kinds, "themes": themes, "totals": totals, "moves": moves, "deletions": deletions,
+            "windows": sum(-(-slots // TRADE_SLOTS) for slots in pairs.values())}
+
+
+def valid_plan_options(options):
+    """The saved edits of the layout window, checked before they are stored."""
+    place = lambda p, n: isinstance(p, list) and len(p) == n and isinstance(p[0], str) and isinstance(p[1], str)
+    return (isinstance(options, dict) and set(options) <= {"use", "pins", "homes", "delete"}
+            and isinstance(options.get("homes", {}), dict) and all(isinstance(x, str) for pair in options.get("homes", {}).items() for x in pair)
+            and isinstance(options.get("delete", []), list) and all(isinstance(x, str) for x in options.get("delete", []))
+            and isinstance(options.get("use", []), list) and all(place(u, 3) and type(u[2]) is bool for u in options.get("use", []))
+            and isinstance(options.get("pins", {}), dict)
+            and all(isinstance(k, str) and isinstance(v, list) and all(place(p, 2) for p in v) for k, v in options.get("pins", {}).items()))
+
+
+# ----- Carrying the layout out --------------------------------------------------------------------------------------------
+# Characters only ever move items to and from their own account's chest; only main characters trade, out of one chest and
+# into another. Every round is worked out from what the bots last saw, so a step that failed is simply planned again.
+CHEST_RESERVE = 7  # chest slots left free for what other accounts send
+TRADE_ITEMS = 35  # slots of one trade job (5 windows)
+
+
+def chest_slots(place):
+    """Chest slots that surely take items. The game also lists a fifth pane on accounts that cannot use it, so from there on
+    a pane counts only when something lies in it."""
+    slots = place.get("slots") or CHEST_SLOTS
+    return min(slots, 25 * max(4, max([row[0] for row in place["rows"] if 8 <= row[0] <= 21] or [0]) - 7))
+
+
+def layout_goal(inventory, plan, mains, hidden=(), crafters=()):
+    """What plan_layout decided, in a form that can be stored and compared with later snapshots."""
+    goal = {"kinds": {}, "places": {}, "mains": dict(mains), "hidden": [list(h) for h in hidden], "crafters": sorted(crafters)}
+    for where, place in list(plan["characters"].items()) + list(plan["chests"].items()):
+        if where[1] != INVENTORY_STORAGE and not (place["used"] or place["main"]):
+            continue
+        wanted = dict(place["items"])
+        for row in inventory[where[0]]["places"][where[1]]["rows"]:
+            item = describe_item(row)
+            if row[0] == 5 and where[1] != INVENTORY_STORAGE and not stays_put(row, item, where[0], set(hidden), crafters):
+                key = kind_key(item)  # what is in an equipment pack already stays
+                wanted[key] = wanted.get(key, 0) + item["quantity"]
+        goal["places"].setdefault(where[0], {})[where[1]] = wanted
+    for account in goal["places"]:
+        for who in goal["places"][account]:
+            for row in inventory[account]["places"][who]["rows"]:
+                item = describe_item(row)
+                goal["kinds"].setdefault(kind_key(item), {"model": item["model"], "extra": item["extra"], "code": item["code"], "name": item["name"],
+                                                          "stack": STACK if item["stackable"] else 1, "weapon": item["weapon"]})
+    return goal
+
+
+class LayoutState:
+    """Stacks and free slots of every place in a goal, as last seen; the planned steps are played on it."""
+
+    def __init__(self, inventory, goal):
+        self.goal, self.kinds = goal, goal["kinds"]
+        self.places = {}
+        hidden = {tuple(h) for h in goal["hidden"]}
+        for account, wanted in goal["places"].items():
+            for who in wanted:
+                place = inventory.get(account, {}).get("places", {}).get(who)
+                if not place:
+                    continue
+                chest = who == INVENTORY_STORAGE
+                stacks, used, packed = {}, 0, {}
+                for row in place["rows"]:
+                    if not (8 <= row[0] <= 21 if chest else 1 <= row[0] <= 5):
+                        continue
+                    used += row[0] != 5
+                    item = describe_item(row)
+                    key = kind_key(item)
+                    if key not in self.kinds or stays_put(row, item, account, hidden, goal["crafters"]):
+                        continue
+                    stacks.setdefault(key, []).append(item["quantity"])
+                    if row[0] == 5:
+                        packed[key] = packed.get(key, 0) + 1
+                slots = chest_slots(place) if chest else place.get("slots") or estimated_slots(place["rows"])
+                pack = 0 if chest else pack_slots(place) - sum(row[0] == 5 for row in place["rows"])
+                self.places[(account, who)] = {"stacks": stacks, "packed": packed, "free": slots - used, "pack": max(0, pack)}
+
+    def has(self, where, key):
+        return sum(self.places[where]["stacks"].get(key, ())) if where in self.places else 0
+
+    def wants(self, where, key):
+        return self.goal["places"].get(where[0], {}).get(where[1], {}).get(key, 0)
+
+    def missing(self):
+        """Items that are not where they belong yet."""
+        return sum(max(0, quantity - self.has((account, who), key)) for account, places in self.goal["places"].items()
+                   for who, wanted in places.items() for key, quantity in wanted.items())
+
+    def room(self, where, key, reserve=0):
+        """How many more of a kind fit."""
+        place, stack = self.places[where], self.kinds[key]["stack"]
+        partial = sum(stack - quantity for quantity in place["stacks"].get(key, ()))
+        slots = max(0, place["free"] - reserve) + (place["pack"] if self.kinds[key]["weapon"] else 0)
+        return partial + slots * stack
+
+    def take(self, where, key, quantity):
+        place = self.places[where]
+        stacks = place["stacks"][key]
+        stacks.sort()  # small stacks first, so that slots get free; the bot does the same
+        while quantity:
+            part = min(quantity, stacks[0])
+            stacks[0] -= part
+            quantity -= part
+            if not stacks[0]:
+                stacks.pop(0)
+                if place["packed"].get(key, 0) > len(stacks):  # bags before the equipment pack
+                    place["packed"][key] -= 1
+                    place["pack"] += 1
+                else:
+                    place["free"] += 1
+
+    def add(self, where, key, quantity):
+        place, stack = self.places[where], self.kinds[key]["stack"]
+        stacks = place["stacks"].setdefault(key, [])
+        while quantity:
+            partial = max((q for q in stacks if q < stack), default=0)
+            part = min(quantity, stack - partial)
+            if partial:
+                stacks[stacks.index(partial)] += part
+            else:
+                stacks.append(part)
+                if self.kinds[key]["weapon"] and place["pack"]:
+                    place["pack"] -= 1
+                    place["packed"][key] = place["packed"].get(key, 0) + 1
+                else:
+                    place["free"] -= 1
+            quantity -= part
+
+    def merge(self, where, key):
+        """Slots saved by putting the partial stacks of a kind together."""
+        place, stacks = self.places[where], self.places[where]["stacks"].get(key, [])
+        best = -(-sum(stacks) // self.kinds[key]["stack"])
+        saved = len(stacks) - best
+        if saved > 0:
+            total = sum(stacks)
+            stack = self.kinds[key]["stack"]
+            place["stacks"][key] = [min(stack, total - i * stack) for i in range(best)]
+            place["free"] += saved
+        return max(0, saved)
+
+    def line(self, who, key, quantity, op):
+        kind = self.kinds[key]
+        return {"who": who, "op": op, "quantity": quantity, **{k: kind[k] for k in ("model", "extra", "code", "name")}}
+
+
+def _visit(state, where):
+    """Everything one login of a character can do between its bags and the chest."""
+    account, who = where
+    chest, lines = (account, INVENTORY_STORAGE), []
+    account_places = [w for w in state.places if w[0] == account]
+    for place in (where, chest):
+        for key in sorted(state.places[place]["stacks"]):
+            if state.merge(place, key):
+                lines.append(state.line(who if place == where else INVENTORY_STORAGE, key, 0, "merge"))
+    for key in sorted(state.places[where]["stacks"]):  # weapons that stay here make room in the bags
+        place = state.places[where]
+        if state.kinds[key]["weapon"] and state.wants(where, key) >= state.has(where, key):
+            count = min(place["pack"], len(place["stacks"][key]) - place["packed"].get(key, 0))
+            if count > 0:
+                place["pack"] -= count
+                place["free"] += count
+                place["packed"][key] = place["packed"].get(key, 0) + count
+                lines.append(state.line(who, key, count, "pack"))
+    wanted_here = lambda key: sum(max(0, state.wants(w, key) - state.has(w, key)) for w in account_places)
+    progress = True
+    while progress:
+        progress = False
+        surplus = [key for key in state.places[where]["stacks"] if state.has(where, key) > state.wants(where, key)]
+        # What this account needs itself goes first: it leaves the chest again soon.
+        for key in sorted(surplus, key=lambda k: (not wanted_here(k), -(state.has(where, k) - state.wants(where, k)), k)):
+            quantity = min(state.has(where, key) - state.wants(where, key), state.room(chest, key, CHEST_RESERVE))
+            if quantity > 0:
+                state.take(where, key, quantity)
+                state.add(chest, key, quantity)
+                lines.append(state.line(who, key, quantity, "put"))
+                progress = True
+        for key in sorted(state.goal["places"][account][who], key=lambda k: (-state.has(chest, k), k)):
+            quantity = min(state.wants(where, key) - state.has(where, key), state.has(chest, key), state.room(where, key))
+            if quantity > 0:
+                state.take(chest, key, quantity)
+                state.add(where, key, quantity)
+                lines.append(state.line(who, key, quantity, "take"))
+                progress = True
+    return lines
+
+
+def next_layout_jobs(state):
+    """The next jobs towards the goal, played on the state: moves inside accounts, or trades when no move is left.
+    An empty list means that nothing more can be done."""
+    jobs = []
+    for account in state.goal["places"]:
+        characters = [w for w in state.places if w[0] == account and w[1] != INVENTORY_STORAGE]
+        if (account, INVENTORY_STORAGE) not in state.places:
+            continue
+        lines, main = [], state.goal["mains"].get(account)
+        for _ in range(3):
+            before = len(lines)
+            for where in sorted(characters, key=lambda w: (w[1] != main, -sum(max(0, state.has(w, k) - state.wants(w, k)) for k in state.places[w]["stacks"]), w)):
+                lines += _visit(state, where)
+            if len(lines) == before:
+                break
+        if any(line["op"] != "merge" for line in lines):
+            jobs.append({"kind": "move", "account": account, "items": lines})
+    if jobs:
+        return jobs
+    # First only what the characters over there have room for: it leaves their chest again in the next round. When nobody has
+    # room, what is in the way has to go to a chest with space.
+    return _trades(state, True) or _trades(state, False)
+
+
+def _trades(state, only_with_room):
+    jobs = []
+    accounts = [a for a in state.goal["places"] if (a, INVENTORY_STORAGE) in state.places]
+    total = lambda account, key: sum(state.has(w, key) - state.wants(w, key) for w in state.places if w[0] == account)
+    balance = {(account, key): total(account, key) for account in accounts for key in state.kinds}
+    free = {w: place["free"] + place["pack"] for w, place in state.places.items() if w[1] != INVENTORY_STORAGE}
+    promised = {}
+
+    def welcome(target, key, limit):
+        """How much of a kind the target's characters can pick up right away; reserves that room."""
+        stack, count = state.kinds[key]["stack"], 0
+        for where in sorted(w for w in free if w[0] == target):
+            lacks = state.wants(where, key) - state.has(where, key) - promised.get((where, key), 0)
+            partial = 0 if promised.get((where, key)) else sum(stack - q for q in state.places[where]["stacks"].get(key, ()))
+            slots = free[where] if state.kinds[key]["weapon"] else max(0, min(free[where], state.places[where]["free"]))
+            part = min(limit - count, lacks, partial + slots * stack)
+            if part > 0:
+                free[where] -= max(0, -(-(part - partial) // stack))
+                promised[where, key] = promised.get((where, key), 0) + part
+                count += part
+        chest = (target, INVENTORY_STORAGE)
+        return count + max(0, min(limit - count, state.wants(chest, key) - state.has(chest, key)))
+
+    for source in accounts:
+        for target in accounts:
+            chest, lines, slots = (source, INVENTORY_STORAGE), [], 0
+            if source == target:
+                continue
+            for key in sorted(state.places[chest]["stacks"]):
+                stack = state.kinds[key]["stack"]
+                quantity = min(balance[source, key], -balance[target, key], state.has(chest, key), (TRADE_ITEMS - slots) * stack,
+                               state.room((target, INVENTORY_STORAGE), key, 0 if only_with_room else CHEST_RESERVE))
+                if quantity > 0 and only_with_room:
+                    quantity = welcome(target, key, quantity)
+                if quantity <= 0:
+                    continue
+                balance[source, key] -= quantity
+                balance[target, key] += quantity
+                slots += -(-quantity // stack)
+                state.take(chest, key, quantity)
+                state.add((target, INVENTORY_STORAGE), key, quantity)
+                lines.append(state.line(INVENTORY_STORAGE, key, quantity, "give"))
+            if lines:
+                jobs.append({"kind": "trade", "account": source, "to": target, "items": lines})
+    return jobs
