@@ -2941,6 +2941,7 @@ Func AutoTrade()
 	If $g_b_GuestInvitePending Then
 		$g_b_GuestInvitePending = False
 		AddOns_InviteTradeGuest()
+		Inv_SyncTraders(True)
 	EndIf
 
     Local $l_m_TradeSet = CreateTradeSet()
@@ -3007,6 +3008,7 @@ Func AutoTrade()
 		If Not IsAlive("AutoTrade") Then Return SetError(1, 0, False)
         If Supply_ManualRequestPending() Then Return TradeCleanup($l_m_TradeSet)
         If Not GUI_BotIsTrading() Or $g_b_ResumeRequested Then Return TradeCleanup($l_m_TradeSet)
+        Inv_SyncTraders() ; traders registered during the session
         Sleep(250)
     Until Trade_GetTradeInfo("IsTradeInitiated")
 
@@ -3768,8 +3770,11 @@ Func Main()
         Sleep(1000)
     WEnd
 
-	AddOns_Out("[INFO] Preparing party setup")
-    HeartbeatStep(Farm_SetupFunc(), Farm_SetupFunc())
+	; Encounter Hub's inventory scan or trade comes before farming; a job may also end with the bot staying idle.
+	If Not Inv_RunJobAtStart() Then
+		AddOns_Out("[INFO] Preparing party setup")
+		HeartbeatStep(Farm_SetupFunc(), Farm_SetupFunc())
+	EndIf
 	If $g_b_ForcePauseRequested Then
 	    $g_b_ForcePauseRequested = False
 	    $g_b_PauseRequested = False
@@ -3788,6 +3793,12 @@ Func Main()
 
         ; Keep hub inventory columns current while running, paused, or trading.
         SupplyStats_Update()
+
+        ; Keep the hub's Inventory tab current: what this character carries and the shared chest.
+        Inv_PassiveUpdate()
+
+        ; Registered traders belong on the friend list, also ones added while the bot is paused or farming.
+        Inv_SyncTraders()
 
         ; Stored items Discord asked to delete go at the first outpost visit.
         StoreNotify_ProcessDeletes()
