@@ -1005,7 +1005,9 @@ Func GUI_CloseOwnedGameClients()
     Next
 EndFunc
 
-Func GUI_StartBot($a_s_Character, $a_b_Restart = False)
+; $a_s_Enter: character to enter with instead of $a_s_Character (same account; Encounter Hub's inventory jobs).
+Func GUI_StartBot($a_s_Character, $a_b_Restart = False, $a_s_Enter = "")
+    If $a_s_Enter = "" Then $a_s_Enter = $a_s_Character
     If Not $a_b_Restart Then AddOns_InitLog(@ScriptDir & "\Log\" & $a_s_Character & ".log")
 
     Local $l_i_PID = Launch_LaunchAccountFromINI($GC_S_CHARACTERS_INI_PATH, $a_s_Character, $a_b_Restart)
@@ -1046,25 +1048,39 @@ Func GUI_StartBot($a_s_Character, $a_b_Restart = False)
         Return SetError(5, 0, False)
     EndIf
 
-    ControlSend($l_h_Wnd, "", "", "{N}")
+    Inv_CaptureRoster()
+    If Not GUI_EnterCharacter($l_h_Wnd, $a_s_Enter) Then
+        Local $l_i_Err = @error
+        Security_CloseMutex($g_h_GameMutex)
+        Return SetError($l_i_Err, 0, False)
+    EndIf
+
+	AddOns_Out("[INFO] Character loaded into game")
+
+	Return True
+EndFunc
+
+; Character select: moves to $a_s_Name and enters the world. @error 6 = no such character, 7 = the map did not load.
+Func GUI_EnterCharacter($a_h_Wnd, $a_s_Name)
+    ControlSend($a_h_Wnd, "", "", "{N}")
     Sleep(500)
 
-    $l_i_CurrentIndex = Utils_MakeInt32(PreGame_ChosenCharacter())
+    Local $l_i_CurrentIndex = Utils_MakeInt32(PreGame_ChosenCharacter())
 	Local $l_s_CurrentName = StringStripWS(PreGame_CharName($l_i_CurrentIndex), 3)
-	If StringCompare($l_s_CurrentName, $a_s_Character, 0) <> 0 Then
-		Local Const $LC_I_MAX_ATTEMPTS = 20
+	If StringCompare($l_s_CurrentName, $a_s_Name, 0) <> 0 Then
+		Local Const $LC_I_MAX_ATTEMPTS = 70
 		Local $l_i_Attempts = 0
 		Local $l_b_Found = False
 		Local $l_i_InitialIndex = $l_i_CurrentIndex
 
 		While $l_i_Attempts < $LC_I_MAX_ATTEMPTS And Not $l_b_Found
-			ControlSend($l_h_Wnd, "", "", "{RIGHT}")
+			ControlSend($a_h_Wnd, "", "", "{RIGHT}")
 			Sleep(500)
 
 			$l_i_CurrentIndex = Utils_MakeInt32(PreGame_ChosenCharacter())
 			$l_s_CurrentName = StringStripWS(PreGame_CharName($l_i_CurrentIndex), 3)
 
-			If StringCompare($l_s_CurrentName, $a_s_Character, 0) = 0 Then
+			If StringCompare($l_s_CurrentName, $a_s_Name, 0) = 0 Then
 				$l_b_Found = True
 			EndIf
 
@@ -1076,23 +1092,19 @@ Func GUI_StartBot($a_s_Character, $a_b_Restart = False)
 		WEnd
 
 		If Not $l_b_Found Then
-            Security_CloseMutex($g_h_GameMutex)
             Return SetError(6, 0, False)
         EndIf
 	EndIf
 
     Map_InitMapIsLoaded()
-    $l_h_Timeout = TimerInit()
-    ControlSend($l_h_Wnd, "", "", "{ENTER}")
+    Local $l_h_Timeout = TimerInit()
+    ControlSend($a_h_Wnd, "", "", "{ENTER}")
     While Not Map_WaitMapIsLoaded(10000) And TimerDiff($l_h_Timeout) < 60000
-        ControlSend($l_h_Wnd, "", "", "{ENTER}")
+        ControlSend($a_h_Wnd, "", "", "{ENTER}")
     WEnd
     If TimerDiff($l_h_Timeout) >= 60000 Then
-        Security_CloseMutex($g_h_GameMutex)
         Return SetError(7, 0, False)
     EndIf
-
-	AddOns_Out("[INFO] Character loaded into game")
 
 	Return True
 EndFunc
