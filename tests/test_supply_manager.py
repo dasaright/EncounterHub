@@ -1,8 +1,10 @@
+import collections, json
 import sys
 from pathlib import Path
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import supply_manager
 from supply_manager import (
     RECIPES, recipe_cost, production_costs, full_conset_cost,
     ecto_equivalent, armbrace_equivalent, meets_manual_conset_value_limit,
@@ -87,6 +89,219 @@ class SupplyPricingTests(unittest.TestCase):
         self.assertEqual(config["bank_gold_threshold"], 800000)
         self.assertEqual(config["manual_profile"], "Res Scrolls")
         self.assertEqual(config["ectos_per_armbrace"], 35.0)
+
+class Inventory(unittest.TestCase):
+    """Snapshots written by the bot -> totals, mod texts and searches of the Inventory tab."""
+    DEMON='091598270200A8200A0848210810B8A7000000C0'
+    @staticmethod
+    def line(model,kind,quantity=1,code='',name='',bag=1,slot=1,rarity=2621,flags=1,extra=0,custom=0,equipped=0):
+        return '\t'.join(map(str,(bag,slot,model,kind,rarity,quantity,extra,flags,custom,equipped,code,name)))
+    @staticmethod
+    def snapshot(who,updated,*lines):
+        return '#inv\t1\t'+who+'\t'+updated+'\t100\r\n'+''.join(l+'\r\n' for l in lines)
+    def inventory(self):
+        cake=lambda n,slot=1:self.line(22269,9,n,name='Birthday Cupcake',flags=0x80001,slot=slot)
+        shield=self.line(780,24,code=self.DEMON,name='Echovald Shield',rarity=2624)
+        files={'inv_Main One__Main One.tsv':self.snapshot('Main One','2026-12-23 10:00:00',cake(250),cake(20,2),shield),
+               'inv_Main One__Mule Two.tsv':self.snapshot('Mule Two','2026-12-22 10:00:00',cake(5)),
+               'inv_Main One___storage.tsv':self.snapshot('@storage','2026-12-22 09:00:00',cake(999)),
+               'inv_Mule Two___storage.tsv':self.snapshot('@storage','2026-12-23 10:00:00',cake(100)),
+               'inv_Main One___roster.tsv':'#roster\t1\t2026-12-23 10:00:00\r\nMain One\r\nMule Two\r\nBank Three\r\n',
+               'inv_Other__Other.tsv':self.snapshot('Other','2026-12-23 10:00:00',cake(7)),
+               'inv_Stranger__Stranger.tsv':self.snapshot('Stranger','2026-12-23 10:00:00',cake(1000))}
+        return supply_manager.build_inventory(files,{'Main One':['Main One','Mule Two'],'Other':['Other']})
+    def test_mods_read_like_the_game(self):
+        decoded=supply_manager.decode_mods(self.DEMON)
+        self.assertEqual(decoded['mods'],['Received physical damage -2 (while in a Stance)','Armor +10 (vs. Demons)'])
+        self.assertEqual((decoded['stat'],decoded['requirement']),('Armor 16',(9,'Tactics')))
+        self.assertIn('Reduces Blind duration on you by 20%',supply_manager.decode_mods('DF017824')['mods'])
+        self.assertEqual(supply_manager.decode_mods('650108240A327822')['mods'],['Inscription "Strength and Honor"','Damage +10% (while Health is above 50%)'])
+        for broken in ('','0','zz','0A08482',None):self.assertEqual(supply_manager.decode_mods(broken)['mods'],[])
+    def test_storage_counts_once_and_stacks_add_up(self):
+        inventory=self.inventory();groups=supply_manager.inventory_groups(inventory,'cupcakes')
+        self.assertEqual([(g['account'],g['quantity']) for g in groups],[('Main One',375),('Other',7)])
+        self.assertEqual(groups[0]['places'],[('Main One',270),('Mule Two',5),('@storage',100)])
+        self.assertEqual(inventory['Main One']['roster'],['Main One','Mule Two','Bank Three'])
+    def test_search_by_mod_name_and_requirement(self):
+        inventory=self.inventory()
+        found=lambda query,scope='all':[g['item']['name'] for g in supply_manager.inventory_groups(inventory,query,scope,'Main One')]
+        for query in ('Demon','demons','+10 demon','shield tactics 9','r9 demon','gold shield','vs. Demons'):self.assertEqual(found(query),['Echovald Shield'],query)
+        self.assertEqual(found('Demon','mods'),['Echovald Shield']);self.assertEqual(found('Demon','names'),[])
+        for query in ('+1 demon','r8 demon','charr'):self.assertEqual(found(query),[],query)
+    def test_items_customized_for_their_holder_are_left_out(self):
+        worn=lambda owner,name:self.line(1,4,code='',name=name,custom=1)+'\t'+owner
+        files={'inv_Cinco__Cinco.tsv':self.snapshot('Cinco','2026-12-23 10:00:00',worn('Cinco',"Tenderfoot's Shoes"),worn('Taco','Taco Axe'),worn('','Old Boots')),
+               'inv_Cinco___storage.tsv':self.snapshot('@storage','2026-12-23 10:00:00',worn('Taco','Taco Bow'),worn('Cinco','Cinco Bow'))}
+        groups=supply_manager.inventory_groups(supply_manager.build_inventory(files,{'Cinco':['Cinco']}))
+        self.assertEqual({g['item']['name']:g['item']['blocked'] for g in groups},{'Taco Axe':'Customized for Taco','Old Boots':'Customized',
+            'Taco Bow':'Customized for Taco','Cinco Bow':'Customized for Cinco'})
+    def test_categories_but_ectoplasm_stays_on_its_own(self):
+        rows=[self.line(948,11,name='Iron Ingot'),self.line(930,11,name='Glob of Ectoplasm'),self.line(21803,9,name='Dervish Tome'),
+              self.line(21789,9,name='Elite Elementalist Tome'),self.line(22269,9,name='Birthday Cupcake'),self.line(21131,30,name='Torment Gemstone')]
+        items={g['item']['name']:g['item'] for g in supply_manager.inventory_groups(supply_manager.build_inventory({'inv_A__A.tsv':self.snapshot('A','2026-12-23 10:00:00',*rows)},{'A':['A']}))}
+        self.assertEqual({n:i['category'] for n,i in items.items()},{'Iron Ingot':'Materials','Glob of Ectoplasm':'','Dervish Tome':'Tomes','Elite Elementalist Tome':'Tomes','Birthday Cupcake':'Consumables','Torment Gemstone':'DoA Gems'})
+        self.assertEqual(items['Dervish Tome']['details'],['Regular skills, Dervish']);self.assertEqual(items['Elite Elementalist Tome']['details'],['Elite skills, Elementalist'])
+    def test_base_name_drops_only_upgrades_the_item_has(self):
+        upgrade=lambda *ids:''.join(bytes((i&255,i>>8,0x08,0x24)).hex() for i in ids)
+        for name,ids,base in (('Celestial Compass of Aptitude',(0x217,0x1C0),'Celestial Compass'),('Celestial Compass of Fortitude',(0x218,),'Celestial Compass'),
+                ('Zealous Zodiac Longbow',(0xA5,0x15C),'Zodiac Longbow'),('Barbed Zodiac Longbow of Defense',(0x147,0xC6),'Zodiac Longbow'),('Celestial Compass',(),'Celestial Compass'),
+                ('Vampiric Talon Daggers of the Ranger',(0x133,0x228),'Talon Daggers'),('Crippling Bramble Blade of Swordsmanship',(0xEB,0x95),'Bramble Blade'),
+                ('Fan of Purity of Memory',(0x15F,),'Fan of Purity'),('Hale Dragon Staff of Ogreslaying',(0x9D,0xD7),'Dragon Staff'),
+                ('Icy Dragon Sword of Enchanting',(0xE2,),'Icy Dragon Sword'),('Fiery Dragon Sword of the Assassin',(0x22E,0x90),'Fiery Dragon Sword'),
+                ('Scepter of the Forgotten',(0x16A,),'Scepter of the Forgotten'),('Aegis of Terror',(),'Aegis of Terror'),('Scythe of Corruption',(0x16F,0x18B),'Scythe of Corruption')):
+            self.assertEqual(supply_manager.base_item_name(name,upgrade(*ids)),base)
+    def layout(self,accounts,**more):
+        """accounts: {account: {who: (slots, [(name, stacks or quantity list)])}}"""
+        kinds={'Cupcake':(22269,9),'Corn':(28431,9),'Kabob':(17060,9),'Soup':(17061,9),'Essence':(24859,9),'Tome':(21796,9),'Kit':(5899,29),'Dust':(929,11),'Shield':(780,24),'Grip':(900,8)}
+        inventory={}
+        for account,places in accounts.items():
+            result=inventory[account]={'places':{},'roster':[]}
+            for who,(slots,items) in places.items():
+                rows=[]
+                for name,amounts in items:
+                    model,kind=kinds[name];stack=kind in (9,11)
+                    for q in ([250]*amounts if stack else [1]*amounts) if isinstance(amounts,int) else amounts:
+                        rows.append([8 if who=='@storage' else 1,len(rows)+1,model,kind,2621,q,0,0x80001 if stack else 1,0,0,'' if stack else '%08d'%len(rows),name,''])
+                result['places'][who]={'who':who,'updated':'','gold':0,'rows':rows,'slots':slots,'pack':getattr(self,'packs',{}).get((account,who),0)}
+        plan=supply_manager.plan_layout(inventory,{'A':'MainA','B':'MainB'},**more)
+        self.check_layout(inventory,plan);return plan,lambda a,w:{plan['themes'][t]['label']:s for t,(s,q) in (plan['chests'] if w=='@storage' else plan['characters'])[(a,w)]['themes'].items()}
+    def check_layout(self,inventory,plan):
+        """Nothing is lost or doubled, the moves give exactly the layout, and no character is overfilled."""
+        now={}
+        for a,d in inventory.items():
+            for w,p in d['places'].items():
+                for r in p['rows']:key=(supply_manager.kind_key(supply_manager.describe_item(r)),a,w);now[key]=now.get(key,0)+r[5]
+        for e in plan['deletions']:now[(e['kind'],*e['where'])]-=e['quantity']
+        self.assertTrue(all(sum(q for (k,_,_),q in now.items() if k==key)>=total for key,total in plan['totals'].items()))
+        fixed=dict(now)
+        for m in plan['moves']:
+            self.assertEqual(m['trade'],m['from'][0]!=m['to'][0])
+            now[(m['kind'],*m['from'])]-=m['quantity'];now[(m['kind'],*m['to'])]=now.get((m['kind'],*m['to']),0)+m['quantity'];self.assertGreaterEqual(now[(m['kind'],*m['from'])],0)
+        for places in (plan['characters'],plan['chests']):
+            for where,c in places.items():
+                if c['used']:self.assertLessEqual(c['after'],c['slots']);self.assertLessEqual(c['pack_after'],max(c['pack'],c['pack_before']))
+                for key,quantity in c['items'].items():self.assertEqual(now[(key,*where)],quantity)
+        for key,total in plan['totals'].items():
+            self.assertEqual(sum(c['items'].get(key,0) for places in (plan['characters'],plan['chests']) for c in places.values()),total)
+    def test_layout_fills_characters_with_what_they_mostly_hold(self):
+        plan,at=self.layout({
+            'A':{'MainA':(20,[('Tome',2),('Kit',1),('Essence',1)]),'Cake':(20,[('Cupcake',12),('Corn',5)]),'Food':(20,[('Kabob',9),('Soup',8)]),'@storage':(50,[('Cupcake',3),('Dust',4)])},
+            'B':{'MainB':(20,[('Corn',1)]),'Gear':(20,[('Shield',15),('Corn',3)]),'Corn':(20,[('Corn',11),('Cupcake',9)]),'@storage':(50,[('Shield',2),('Grip',2)])}},crafters={'A'})
+        self.assertEqual(at('A','Cake'),{'Cupcake':20});self.assertEqual(at('B','Corn'),{'Corn':20})
+        self.assertEqual(at('B','Gear')['Weapons'],17);self.assertEqual(at('B','Gear')['Runes and upgrades'],2)  # similar items fill the gaps
+        self.assertEqual({k:v for k,v in at('A','Food').items() if k in ('Kabob','Soup')},{'Kabob':9,'Soup':8})
+        for account,main in (('A','MainA'),('B','MainB')):self.assertFalse(at(account,main))
+        self.assertEqual(plan['characters'][('A','MainA')]['after'],2);self.assertEqual(plan['chests'][('A','@storage')]['fixed'],4)  # kit and conset; dust of a crafter
+        self.assertTrue(all(c['after']==c['slots'] for c in plan['characters'].values() if c['used']))
+        self.assertTrue(any(m['trade'] for m in plan['moves']))
+    def test_layout_homes_packs_and_deletions(self):
+        accounts={'A':{'MainA':(20,[]),'Gear':(20,[('Shield',6),('Grip',3)]),'Cake':(20,[('Cupcake',20)]),'@storage':(50,[('Soup',2)])},
+                  'B':{'MainB':(20,[('Soup',1)]),'Gear2':(20,[('Shield',18)]),'Corn':(20,[('Corn',20)]),'@storage':(50,[('Grip',2)])}}
+        soup='17061-0-'
+        plan,at=self.layout(accounts,options={'homes':{'Weapons':'A','Upgrades':'A'},'delete':[soup]})
+        self.assertEqual(at('A','Gear'),{'Weapons':15,'Runes and upgrades':5});self.assertEqual(at('A','Cake'),{'Cupcake':20})
+        self.assertEqual(sum(e['quantity'] for e in plan['deletions']),750);self.assertEqual({e['where'] for e in plan['deletions']},{('A','@storage'),('B','MainB')});self.assertNotIn(soup,plan['totals'])
+        self.packs={('B','Corn'):10,('A','Cake'):5}
+        plan,at=self.layout(accounts,options={'homes':{'Weapons':'A','Upgrades':'A'}})
+        self.assertEqual(at('A','Cake'),{'Cupcake':20,'Weapons':5});self.assertEqual(plan['characters'][('A','Cake')]['after'],20);self.assertEqual(plan['characters'][('A','Cake')]['pack_after'],5)
+        self.assertEqual(at('B','Corn'),{'Corn':20,'Weapons':4});self.assertNotIn('Weapons',at('B','Gear2'))
+        self.assertEqual([supply_manager.pack_slots(x) for x in ({'rows':[]},{'rows':[[5,12]]},{'rows':[[5,12]],'pack':20})],[0,15,20])
+        self.assertTrue(supply_manager.valid_plan_options({'homes':{'a':'b'},'delete':['x']}))
+        for bad in ({'homes':{'a':1}},{'delete':[1]},{'delete':'x'}):self.assertFalse(supply_manager.valid_plan_options(bad))
+    def play(self,inventory,jobs):
+        """A bot that carries job lines out slot by slot, knowing nothing of how they were planned."""
+        weapon=lambda r:r[3]==24
+        def matches(r,i):return (r[2],r[6],r[10])==(i['model'],i['extra'],i['code']) and not r[8]
+        def free(place,chest,r):
+            used={(x[0],x[1]) for x in place['rows']}
+            if not chest and weapon(r):
+                for n in range(1,(place['pack'] or 0)+1):
+                    if (5,n) not in used:return 5,n
+            for n in range(1,place['slots']+1):
+                if (8 if chest else 1,n) not in used:return 8 if chest else 1,n
+            self.fail('no free slot')
+        def move(source,target,to_chest,i):
+            left=i['quantity']
+            while left:
+                rows=sorted((r for r in source['rows'] if matches(r,i)),key=lambda r:(r[5],r[0]==5));self.assertTrue(rows,'not all of it was there');r=rows[0];n=min(left,r[5])
+                partial=next((t for t in target['rows'] if matches(t,i) and r[7]&0x80000 and t[5]<250),None)
+                if partial:n=min(n,250-partial[5]);partial[5]+=n
+                else:bag,slot=free(target,to_chest,r);target['rows'].append([bag,slot,*r[2:5],n,*r[6:]])
+                r[5]-=n;left-=n
+                if not r[5]:source['rows'].remove(r)
+        for job in jobs:
+            places=inventory[job['account']]['places'];chest=places['@storage']
+            for i in job['items']:
+                place=places[i['who']]
+                if i['op']=='put':move(place,chest,True,i)
+                elif i['op']=='take':move(chest,place,False,i)
+                elif i['op']=='give':move(chest,inventory[job['to']]['places']['@storage'],True,i)
+                elif i['op']=='pack':
+                    for r in [r for r in place['rows'] if matches(r,i) and r[0]!=5][:i['quantity']]:
+                        r[0],r[1]=free(place,False,r);self.assertEqual(r[0],5)
+                elif i['op']=='merge':
+                    rows=[r for r in place['rows'] if matches(r,i)];total=sum(r[5] for r in rows)
+                    for r in rows:r[5]=min(250,total);total-=r[5]
+                    place['rows']=[r for r in place['rows'] if r[5]]
+    def test_starter_weapons_stay(self):
+        item=supply_manager.describe_item([1,1,6124,32,2621,1,0,1,0,0,'','Starter Daggers',''])
+        self.assertTrue(supply_manager.stays_put([1,1,6124,32],item,'A',set(),()));self.assertFalse(supply_manager.stays_put([1,1,6124,32],{**item,'name':'Daggers'},'A',set(),()))
+    def test_chest_panes_count_only_when_they_are_usable(self):
+        slots=lambda *bags:supply_manager.chest_slots({'slots':125,'rows':[[bag,1] for bag in bags]})
+        self.assertEqual([slots(),slots(6,8),slots(8,11),slots(12)],[100,100,100,125]);self.assertEqual(supply_manager.chest_slots({'slots':75,'rows':[]}),75)
+    def test_layout_is_carried_out_step_by_step(self):
+        import random
+        names=[('Cupcake',22269,9),('Corn',28431,9),('Kabob',17060,9),('Soup',17061,9),('Essence',24859,9),('Tome',21796,9),('Kit',5899,29),('Dust',929,11),('Shield',780,24),('Sword',781,24),('Grip',900,8)]
+        for seed in range(25):
+            rnd=random.Random(seed);inventory={}
+            for a in 'ABC':
+                places={}
+                for who,slots,fill in (('Main'+a,60,12),*((a+str(n),45,rnd.choice((10,40,45))) for n in range(4)),('@storage',125,rnd.choice((20,70,100)))):
+                    rows=[];favorite=rnd.choice(names)
+                    for n in range(1,fill+1):
+                        name,model,kind=favorite if rnd.random()<.6 else rnd.choice(names);stack=kind in (9,11)
+                        rows.append([8 if who=='@storage' else 1,n,model,kind,2621,rnd.choice((250,250,rnd.randint(1,250))) if stack else 1,0,0x80001 if stack else 1,int(rnd.random()<.03),0,'' if stack else '%08d'%rnd.randint(0,30),name,''])
+                    pack=0 if who=='@storage' else rnd.choice((0,5,10))
+                    rows+=[[5,n,780,24,2621,1,0,1,0,0,'%08d'%rnd.randint(0,30),'Shield',''] for n in range(1,rnd.randint(0,pack)+1)]
+                    places[who]={'who':who,'updated':'','gold':0,'rows':rows,'slots':slots,'pack':pack}
+                inventory[a]={'places':places,'roster':[]}
+            mains={a:'Main'+a for a in 'ABC'};count=lambda:sorted(collections.Counter((r[2],r[10],r[8]) for d in inventory.values() for p in d['places'].values() for r in p['rows'] for _ in range(r[5])).items())
+            before=count();plan=supply_manager.plan_layout(inventory,mains,crafters={'C'});goal=json.loads(json.dumps(supply_manager.layout_goal(inventory,plan,mains,(),{'C'})))
+            for step in range(60):
+                state=supply_manager.LayoutState(inventory,goal);jobs=supply_manager.next_layout_jobs(state)
+                if not jobs:break
+                self.play(inventory,jobs)
+                for d in inventory.values():
+                    for p in d['places'].values():self.assertEqual(len({(r[0],r[1]) for r in p['rows']}),len(p['rows']));self.assertLessEqual(sum(r[0]!=5 for r in p['rows']),p['slots'])
+            self.assertEqual(count(),before,'nothing lost or doubled');self.assertEqual(supply_manager.LayoutState(inventory,goal).missing(),0,seed)
+    def test_layout_follows_the_users_choices(self):
+        accounts={'A':{'MainA':(20,[]),'One':(20,[('Cupcake',20)]),'Two':(20,[('Corn',20)]),'@storage':(50,[])}}
+        plan,at=self.layout(accounts);self.assertFalse(plan['moves'])
+        cake=supply_manager.item_theme(supply_manager.describe_item([1,1,22269,9,2621,1,0,0x80001,0,0,'','Cupcake','']))[0]
+        plan,at=self.layout(accounts,options={'pins':{cake:[['A','Two']]}});self.assertEqual((at('A','One'),at('A','Two')),({'Corn':20},{'Cupcake':20}))
+        plan,at=self.layout(accounts,options={'use':[['A','One',False]]});self.assertEqual((at('A','One'),at('A','Two')),({},{'Corn':20}))
+        plan,at=self.layout(accounts,hidden={('A',22269,0,'')});self.assertEqual(plan['characters'][('A','One')]['fixed'],20)
+        self.assertEqual([supply_manager.estimated_slots(r) for r in ([],[[2,9],[3,1]],[[3,14],[4,15],[2,7]])],[45,50,60])
+        self.assertTrue(supply_manager.valid_plan_options({'use':[['a','b',True]],'pins':{'k':[['a','b']]}}))
+        for bad in ('x',{'use':[['a','b',1]]},{'pins':{'k':[['a']]}},{'more':1}):self.assertFalse(supply_manager.valid_plan_options(bad))
+    def test_characters_gone_from_the_account_are_dropped(self):
+        files={'inv_A__Gone.tsv':self.snapshot('Gone','2026-12-20 10:00:00',self.line(1,11,5)),
+               'inv_A___roster.tsv':'#roster\t1\t2026-12-23 10:00:00\r\nA\r\n'}
+        self.assertEqual(supply_manager.build_inventory(files,{'A':['A']})['A']['places'],{})
+    def test_only_tradable_items_are_available(self):
+        inventory=self.inventory();item=supply_manager.inventory_groups(inventory,'cupcake')[0]['item']
+        self.assertEqual(supply_manager.available_quantity(inventory,'Main One','Main One',item),270)
+        for extra in (dict(custom=1),dict(equipped=1),dict(flags=0x101)):
+            row=self.snapshot('A','2026-12-23 10:00:00',self.line(780,24,code=self.DEMON,**extra))
+            other=supply_manager.build_inventory({'inv_A__A.tsv':row},{'A':['A']});group=supply_manager.inventory_groups(other)[0]
+            self.assertTrue(group['item']['blocked']);self.assertEqual(supply_manager.available_quantity(other,'A','A',group['item']),0)
+    def test_job_file_and_status_round_trip(self):
+        job={'id':'ab','kind':'trade','after':'farm','partner':'My Bank','district':[0,0,1],
+             'items':[{'who':'@storage','model':22269,'extra':0,'quantity':30,'code':'','name':'Birthday\tCupcake'}]}
+        self.assertEqual(supply_manager.inventory_job_text(job).split('\r\n'),['id\tab','kind\ttrade','after\tfarm','partner\tMy Bank',
+            'district\t0\t0\t1','item\t@storage\t22269\t0\t30\t\tBirthday Cupcake',''])
+        status=supply_manager.parse_job_status('id\tab\r\nstate\tpartial\r\ntext\tTraded 1 of 2\r\nerror\tNo room\r\nitem\t0\t30\r\n')
+        self.assertEqual((status['id'],status['state'],status['errors'],status['items']),('ab','partial',['No room'],{0:30}))
 
 
 if __name__ == "__main__":

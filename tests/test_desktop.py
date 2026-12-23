@@ -378,6 +378,299 @@ class QtDesktop(unittest.TestCase):
         with self.assertRaises(OSError):bad.state()
         self.assertIsNone(QtDialogs.capture)
 
+    # ----- Inventory tab
+    DEMON='091598270200A8200A0848210810B8A7000000C0'
+    def write_snapshots(self,w,base='Character One'):
+        log=w.exe.parent/'Log';log.mkdir(exist_ok=True)
+        line=lambda *cells:'\t'.join(map(str,cells))+'\r\n'
+        cake=lambda n:line(1,1,22269,9,2621,n,0,0x80001,0,0,'','Birthday Cupcake')
+        (log/f'inv_{base}__{base}.tsv').write_bytes(('#inv\t1\t'+base+'\t2026-12-23 10:00:00\t5\r\n'+cake(250)+
+            line(1,2,780,24,2624,1,0,1,0,0,self.DEMON,'Echovald Shield')+line(22,1,780,24,2624,1,0,1,1,1,self.DEMON,'Worn Shield')).encode())
+        (log/f'inv_{base}__Mule Two.tsv').write_bytes(('#inv\t1\tMule Two\t2026-12-23 10:00:00\t5\r\n'+cake(3)).encode())
+        (log/f'inv_{base}___storage.tsv').write_bytes(('#inv\t1\t@storage\t2026-12-23 10:00:00\t5\r\n'+'8'+cake(40)[1:]).encode())
+        (log/f'inv_{base}___roster.tsv').write_bytes(('#roster\t1\t2026-12-23 10:00:00\r\n'+base+'\r\nMule Two\r\nBank Three\r\n').encode())
+    def show_inventory(self,w):
+        w.tabs.setCurrentWidget(w.inventory_pane);self.app.processEvents();w.inventory_pane.poll();return w.inventory_pane
+    def rows(self,tree):return [[tree.topLevelItem(i).text(c) for c in range(3)] for i in range(tree.topLevelItemCount())]
+
+    def test_inventory_search_and_totals(self):
+        w=self.window;self.write_snapshots(w);pane=self.show_inventory(w)
+        self.assertEqual(len(self.rows(pane.stored)),3)
+        pane.search.setText('cupcakes');pane.refresh_stored()
+        self.assertEqual(self.rows(pane.stored),[['Consumables','293','1 kind']]);self.assertTrue(pane.stored.topLevelItem(0).isExpanded())
+        row=pane.stored.topLevelItem(0).child(0);self.assertTrue(row.isExpanded());self.assertEqual([row.text(c) for c in range(3)],['Birthday Cupcake','293','3 places'])
+        self.assertEqual([(row.child(i).text(2),row.child(i).text(1)) for i in range(3)],[('Character One','250'),('Mule Two','3'),('Storage','40')])
+        pane.search.setText('Demon');pane.scope.setCurrentIndex(2)
+        self.assertEqual([r[0] for r in self.rows(pane.stored)],['Echovald Shield','Worn Shield'])
+        self.assertIn('Armor +10 (vs. Demons)',pane.stored.topLevelItem(0).text(4))
+
+    def test_inventory_materials_and_tomes_collapse_into_one_row_each(self):
+        w=self.window;self.write_snapshots(w);path=w.exe.parent/'Log'/'inv_Character One___storage.tsv'
+        extra=''.join('\t'.join(map(str,(8,i,model,kind,2621,n,0,0x80001,0,0,'',name,'')))+'\r\n' for i,(model,kind,n,name) in enumerate(
+            ((948,11,250,'Iron Ingot'),(955,11,20,'Granite Slab'),(930,11,9,'Glob of Ectoplasm'),(21803,9,4,'Dervish Tome'))))
+        path.write_bytes(path.read_bytes()+extra.encode());pane=self.show_inventory(w)
+        self.assertEqual(self.rows(pane.stored)[:3],[['Consumables','293','1 kind'],['Materials','270','2 kinds'],['Tomes','4','1 kind']])
+        self.assertIn('Glob of Ectoplasm',[r[0] for r in self.rows(pane.stored)])
+        folder=pane.stored.topLevelItem(1);self.assertFalse(folder.isExpanded());folder.setExpanded(True);pane.refresh_stored()
+        folder=pane.stored.topLevelItem(1);self.assertTrue(folder.isExpanded());self.assertFalse(pane.stored.topLevelItem(2).isExpanded())
+        pane.add_items([folder]);self.assertFalse(pane.lines)
+        folder.setSelected(True);folder.child(0).setSelected(True);pane.add_dragged()
+        self.assertEqual([l['item']['name'] for l in pane.lines.values()],['Granite Slab'])
+        pane.search.setText('dervish');pane.refresh_stored();self.assertTrue(pane.stored.topLevelItem(0).isExpanded())
+
+    def stored_row(self,pane,name,tree=None):
+        tree=pane.stored.invisibleRootItem() if tree is None else tree
+        for i in range(tree.childCount()):
+            row=tree.child(i)
+            if row.text(0)==name:return row
+            found=self.stored_row(pane,name,row)
+            if found:return found
+
+    def test_inventory_rows_tick_by_click_and_folders_open(self):
+        from PySide6.QtCore import Qt,QPoint
+        from PySide6.QtTest import QTest
+        w=self.window;self.write_snapshots(w);pane=self.show_inventory(w);tree=pane.stored
+        def click(row,column=2,box=False):
+            rect=tree.visualItemRect(row);x=rect.left()+8 if box else tree.columnViewportPosition(column)+10
+            QTest.mouseClick(tree.viewport(),Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,QPoint(x,rect.center().y()));self.app.processEvents()
+        shield=self.stored_row(pane,'Echovald Shield');self.assertFalse(pane.trade_button.isEnabled())
+        for column in (0,2,4):
+            click(shield,column);self.assertEqual((len(pane.checked),shield.checkState(0)),(1,Qt.CheckState.Checked))
+            click(shield,column);self.assertEqual((len(pane.checked),shield.checkState(0)),(0,Qt.CheckState.Unchecked))
+        click(shield,box=True);self.assertEqual(len(pane.checked),1);click(shield,box=True);self.assertFalse(pane.checked)
+        folder=self.stored_row(pane,'Consumables');click(folder);self.assertTrue(folder.isExpanded());self.assertFalse(pane.checked)
+        click(folder,box=True);self.assertTrue(folder.isExpanded());self.assertEqual(len(pane.checked),3);self.assertEqual(pane.checked_label.text(),'3 selected')
+        cake=folder.child(0);cake.setExpanded(True);self.app.processEvents();click(cake.child(1))
+        self.assertEqual((len(pane.checked),cake.checkState(0),folder.checkState(0)),(2,Qt.CheckState.PartiallyChecked,Qt.CheckState.PartiallyChecked))
+        pane.search.setText('shield');pane.refresh_stored();self.assertIn('2 not shown',pane.checked_label.text())
+        pane.search.setText('');pane.refresh_stored();self.assertEqual(self.stored_row(pane,'Consumables').checkState(0),Qt.CheckState.PartiallyChecked)
+        pane.trade_button.click();self.assertEqual(sorted(l['quantity'] for l in pane.lines.values()),[40,250]);self.assertFalse(pane.checked)
+
+    def test_inventory_hide_and_show_hidden(self):
+        w=self.window;self.write_snapshots(w);pane=self.show_inventory(w)
+        pane.set_checked([self.stored_row(pane,'Birthday Cupcake')],True);self.assertEqual(pane.hide_button.text(),'Hide');pane.hide_button.click()
+        self.assertIsNone(self.stored_row(pane,'Birthday Cupcake'));self.assertIn('1 hidden',pane.count.text());self.assertFalse(pane.checked)
+        self.assertEqual(json.loads(json.dumps(w.settings['inventory_hidden'])),[['Character One',22269,0,'']])
+        pane.show_hidden.setChecked(True);cake=self.stored_row(pane,'Birthday Cupcake');self.assertTrue(cake.font(0).italic())
+        pane.set_checked([cake],True);self.assertEqual(pane.hide_button.text(),'Unhide');pane.hide_button.click();pane.show_hidden.setChecked(False)
+        self.assertIsNotNone(self.stored_row(pane,'Birthday Cupcake'));self.assertEqual(w.settings['inventory_hidden'],[])
+        for bad in ('x',[['a',1,2]],[[1,1,1,'']]):self.assertFalse(w.inventory_hide(bad,True))
+
+    def test_inventory_delete_asks_and_only_takes_what_is_there(self):
+        from PySide6.QtWidgets import QDialog
+        from qt_app import DeleteItemsDialog
+        from supply_manager import inventory_job_text
+        w=self.window;self.write_snapshots(w);pane=self.show_inventory(w);shown=[]
+        def answer(code):
+            def run(dialog):shown[:]=[dialog.list.item(i).text() for i in range(dialog.list.count())];return code
+            return patch.object(DeleteItemsDialog,'exec',run)
+        pane.set_checked([self.stored_row(pane,'Worn Shield')],True)
+        with answer(QDialog.DialogCode.Accepted):pane.delete_button.click()
+        self.assertFalse(shown or w.inventory_jobs.jobs);self.assertIn('Worn',pane.hint.text())
+        pane.set_checked([self.stored_row(pane,'Echovald Shield'),self.stored_row(pane,'Birthday Cupcake').child(1)],True)
+        with answer(QDialog.DialogCode.Rejected):pane.delete_button.click()
+        self.assertEqual(len(shown),2);self.assertFalse(w.inventory_jobs.jobs);self.assertEqual(len(pane.checked),3)
+        with answer(QDialog.DialogCode.Accepted):pane.delete_button.click()
+        job=w.inventory_jobs.jobs[0];self.assertEqual((job['kind'],sorted((i['who'],i['name'],i['quantity']) for i in job['items'])),
+            ('delete',[('Character One','Echovald Shield',1),('Mule Two','Birthday Cupcake',3)]));self.assertFalse(pane.checked)
+        text=inventory_job_text(dict(job,after='farm'));self.assertIn('kind\tdelete\r\n',text);self.assertIn('Birthday Cupcake\t0\t\r\n',text)
+        self.assertIn('Delete 2 item(s)',pane.activity.topLevelItem(0).text(2))
+        self.assertNotIn('queued',w.inventory_delete([dict(job['items'][0],account='Character One',quantity=9999)]))
+        for bad in ([],'x',[{}]):self.assertFalse(w.inventory_delete(bad))
+
+    def test_organize_preview_can_be_changed_and_is_kept(self):
+        from PySide6.QtCore import Qt
+        from qt_app import OrganizeDialog
+        w=self.window;self.write_snapshots(w);mule=w.exe.parent/'Log'/'inv_Character One__Mule Two.tsv'
+        extra=w.exe.parent/'Log'/'inv_Character One__Bank Three.tsv';extra.write_bytes(mule.read_bytes().replace(b'Mule Two',b'Bank Three').replace(b'\t3\t0\t',b'\t5\t0\t'))
+        pane=self.show_inventory(w);dialog=OrganizeDialog(pane);self.addCleanup(dialog.close)
+        def rows():return {dialog.tree.topLevelItem(i).text(0).split(' — ')[-1]:dialog.tree.topLevelItem(i) for i in range(dialog.tree.topLevelItemCount())}
+        main=rows()['Character One'];self.assertEqual(main.checkState(0),Qt.CheckState.Unchecked);self.assertIn('kept free',main.text(4));self.assertEqual(main.childCount(),0)
+        cakes=[n for n,r in rows().items() for i in range(r.childCount()) if r.child(i).text(0)=='Birthday Cupcake'];self.assertEqual(len(cakes),1);old=cakes[0];new='Bank Three' if old=='Mule Two' else 'Mule Two'
+        self.assertIn('nothing moves',dialog.summary.text());self.assertGreater(dialog.moves.topLevelItemCount(),0)
+        row=rows()[old];next(row.child(i) for i in range(row.childCount()) if row.child(i).text(0)=='Birthday Cupcake').setSelected(True)
+        dialog.target.setCurrentIndex(dialog.target.findData(next(i for i,x in enumerate(dialog.wheres) if x[1]==new)));dialog.move_button.click()
+        self.assertIn('Birthday Cupcake',[rows()[new].child(i).text(0) for i in range(rows()[new].childCount())])
+        self.assertEqual(w.settings['inventory_plan'],dialog.options);self.assertEqual(w.inventory_snapshot({})['plan'],dialog.options)
+        rows()[new].setCheckState(0,Qt.CheckState.Unchecked);self.app.processEvents();self.assertEqual(rows()[new].childCount(),0);self.assertIn('left alone',rows()[new].text(4))
+        def pick(name):
+            dialog.tree.clearSelection();next(c for r in rows().values() for c in [r.child(i) for i in range(r.childCount())] if c.text(0)==name).setSelected(True)
+        dialog.reset();self.assertEqual(w.settings['inventory_plan'],{});pick('Weapons');dialog.home.setCurrentIndex(1);dialog.change_home(1);self.assertEqual(list(w.settings['inventory_plan']['homes']),['Weapons'])
+        self.assertTrue(dialog.delete_button.isHidden());pick('Birthday Cupcake');dialog.doom_button.click()
+        self.assertEqual(dialog.tree.topLevelItem(0).text(0),'To be deleted');self.assertFalse(dialog.delete_button.isHidden());self.assertFalse(w.inventory_jobs.jobs)
+        from qt_app import DeleteItemsDialog
+        with patch.object(DeleteItemsDialog,'exec',lambda d:0):dialog.delete_marked()
+        self.assertFalse(w.inventory_jobs.jobs)
+        with patch.object(DeleteItemsDialog,'exec',lambda d:1):dialog.delete_marked()
+        self.assertEqual([(j['kind'],sum(i['quantity'] for i in j['items'])) for j in w.inventory_jobs.jobs],[('delete',298)])
+        dialog.reset();self.assertEqual(w.settings['inventory_plan'],{})
+
+    def test_characters_can_be_left_out_of_list_and_plan(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QDialog
+        from qt_app import ListedCharactersDialog,OrganizeDialog
+        w=self.window;self.write_snapshots(w);pane=self.show_inventory(w);pane.set_checked([self.stored_row(pane,'Birthday Cupcake')],True)
+        def untick(dialog):
+            for i,where in enumerate(dialog.wheres):dialog.list.item(i).setCheckState(Qt.CheckState.Unchecked if where[1]=='Mule Two' else Qt.CheckState.Checked)
+            return QDialog.DialogCode.Accepted
+        with patch.object(ListedCharactersDialog,'exec',untick):pane.characters_button.click()
+        self.assertEqual(w.settings['inventory_away'],[['Character One','Mule Two']]);self.assertEqual(self.stored_row(pane,'Birthday Cupcake').text(1),'290')
+        self.assertIn('1 character(s) left out',pane.count.text());self.assertEqual(len(pane.checked),2)
+        dialog=OrganizeDialog(pane);self.addCleanup(dialog.close);self.assertNotIn('Mule Two',[x[1] for x in dialog.wheres])
+        pane.show_hidden.setChecked(True);self.assertEqual(self.stored_row(pane,'Birthday Cupcake').text(1),'293')
+        for bad in ('x',[['a']],[['a','@storage']]):self.assertFalse(w.inventory_characters(bad))
+
+    def test_registered_traders_reach_the_bots(self):
+        w=self.window;path=w.exe.parent/'Config'/'traders.txt';self.assertFalse(path.exists())
+        self.assertIn('friend list',w.save_traders(['Taco','Friend Bank'])['message']);self.assertEqual(path.read_bytes(),b'Taco\r\nFriend Bank\r\n')
+        path.unlink();w.inventory_scan(['Character One']);w.launch=lambda names:None;w.inventory_jobs.next_tick=0;w.inventory_jobs.tick();self.assertTrue(path.exists())
+        w.save_traders([]);self.assertEqual(path.read_bytes(),b'')
+
+    def test_inventory_same_names_fold_into_one_row_that_opens_to_the_mods(self):
+        w=self.window;self.write_snapshots(w);path=w.exe.parent/'Log'/'inv_Character One___storage.tsv'
+        row='\t'.join(map(str,(8,1,781,24,2624,1,0,1,0,0,'0A289827020088200A0318210810B8A761010824000000C0','Echovald Shield of Fortitude','')))+'\r\n'
+        path.write_bytes(path.read_bytes()+row.encode());pane=self.show_inventory(w)
+        folder=next(pane.stored.topLevelItem(i) for i in range(pane.stored.topLevelItemCount()) if pane.stored.topLevelItem(i).text(0)=='Echovald Shield')
+        self.assertEqual([folder.text(c) for c in range(3)],['Echovald Shield','2','2 places']);self.assertFalse(folder.isExpanded())
+        details=[folder.child(i).text(4) for i in range(folder.childCount())]
+        self.assertTrue(any('vs. Demons' in d for d in details) and any('vs. Cold damage' in d for d in details))
+        self.assertEqual({d.split('  ·  ')[-1] for d in details},{'Armor 16'});self.assertEqual({d.split('  ·  ')[0] for d in details},{'Req. 9 Tactics','Req. 10 Leadership'})
+        folder.setExpanded(True);pane.refresh_stored()
+        folder=next(pane.stored.topLevelItem(i) for i in range(pane.stored.topLevelItemCount()) if pane.stored.topLevelItem(i).text(0)=='Echovald Shield')
+        self.assertTrue(folder.isExpanded());pane.add_items([folder]);self.assertFalse(pane.lines)
+        pane.add_items([folder.child(1)]);self.assertEqual(len(pane.lines),1)
+        pane.search.setText('armor 16 echovald');pane.refresh_stored();self.assertTrue(pane.stored.topLevelItem(0).child(0).text(4).startswith('Armor 16'))
+        pane.search.setText('demon echovald');pane.refresh_stored();self.assertEqual(pane.stored.topLevelItem(0).childCount(),0)
+
+    def test_inventory_trade_needs_a_registered_trader_on_another_account(self):
+        from PySide6.QtCore import QMimeData,QPointF,Qt
+        from PySide6.QtGui import QDropEvent
+        w=self.window;self.write_snapshots(w);pane=self.show_inventory(w)
+        with patch('qt_app.QtDialogs.askyesno',return_value=True) as ask:
+            pane.search.setText('');pane.refresh_stored();pane.stored.expandAll();pane.stored.selectAll()
+            event=QDropEvent(QPointF(5,5),Qt.DropAction.CopyAction,QMimeData(),Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier)
+            with patch.object(QDropEvent,'source',return_value=pane.stored):pane.trade.dropEvent(event)
+            self.assertEqual(sorted(l['quantity'] for l in pane.lines.values()),[1,3,40,250])
+            self.assertNotIn('Worn Shield',[l['item']['name'] for l in pane.lines.values()])
+            pane.start_trade();ask.assert_not_called();self.assertFalse(w.inventory_jobs.jobs)
+            for name,problem in (('Bank Three','itself'),('Friend Bank','')):
+                w.save_traders([name]);pane.poll();pane.trader.setCurrentIndex(1);pane.start_trade()
+                self.assertEqual(bool(w.inventory_jobs.jobs),not problem,pane.hint.text())
+        job=w.inventory_jobs.jobs[0]
+        self.assertEqual((job['partner'],job['district'],len(job['items'])),('Friend Bank',[0,0,1],4));self.assertFalse(pane.lines)
+        self.assertIn('not a registered',w.inventory_trade('Stranger',[0,0,1],job['items'])['message'])
+        too_many=dict(job['items'][0],account='Character One',quantity=9999)
+        self.assertNotIn('queued',w.inventory_trade('Friend Bank',[0,0,1],[too_many]))
+        for bad in ([9,9,1],[0,0,500],'x'):self.assertFalse(w.inventory_trade('Friend Bank',bad,[too_many]))
+        self.assertFalse(w.save_traders(['bad\tname']))
+
+    def inventory_job(self,running,paused=False):
+        """A queued scan, taken through its start. Returns the queue, the job and a function that ticks it."""
+        w=self.window;key='Character One';requests=[];w.requests=Mock(put=requests.append);jobs=w.inventory_jobs
+        session=lambda:{'process':FakeOwnedProcess(None),'phase':'done','stopping':False,'character':key}
+        if running:w.sessions[key]=session()
+        if paused:w.paused_accounts.add(key)
+        def launch(names):w.sessions[key]=session()
+        w.launch=launch;w.inventory_scan([key])
+        def tick():jobs.next_tick=0;jobs.tick()
+        tick();return jobs,jobs.jobs[0],tick,requests
+    def bot_says(self,job,state,text='x'):
+        (self.window.exe.parent/'Log').mkdir(exist_ok=True)
+        (self.window.exe.parent/'Log'/'invjob_Character One.status').write_text('id\t'+job['id']+'\nstate\t'+state+'\ntext\t'+text+'\n')
+
+    def test_inventory_job_interrupts_a_farming_bot_and_lets_it_go_on(self):
+        jobs,job,tick,requests=self.inventory_job(True);path=self.window.exe.parent/'Config'/'invjob_Character One.tsv'
+        self.assertEqual([r[0] for r in requests],['restart']);self.assertIn('after\tfarm',path.read_text())
+        session=self.window.sessions['Character One'];session.update(stopping=True,auto_restart=True);tick();self.assertEqual(job['state'],'starting')
+        session.update(stopping=False,auto_restart=False,auto_restart_at=1);tick();self.assertEqual(job['state'],'starting')
+        session['auto_restart_at']=None;path.unlink();self.bot_says(job,'running','Reading Mule Two');tick()
+        self.assertEqual((job['state'],job['text']),('running','Reading Mule Two'))
+        self.bot_says(job,'done','Scanned 3 characters');tick()
+        self.assertEqual(job['state'],'done');self.assertEqual(len(requests),1);self.assertFalse(session['stopping'])
+        from qt_app import InventoryQueue
+        self.assertEqual(InventoryQueue(self.window).jobs[0]['state'],'done')
+
+    def test_inventory_job_closes_a_bot_it_opened_and_keeps_paused_ones_paused(self):
+        jobs,job,tick,requests=self.inventory_job(False)
+        self.assertEqual((requests,job['after']),([],'stop'))
+        self.bot_says(job,'partial','2 of 3');tick()
+        self.assertEqual([r[0] for r in requests],['stop']);self.assertTrue(self.window.sessions['Character One']['stopping'])
+        self.window.sessions.clear();jobs.jobs.clear()
+        jobs,job,tick,requests=self.inventory_job(True,paused=True);self.assertEqual(job['after'],'pause')
+        self.window.paused_accounts.clear();self.bot_says(job,'done');tick()
+        self.assertIn('Character One',self.window.paused_accounts);self.assertEqual(self.window.tree.set('Character One','command'),'Paused')
+        self.window.sessions.clear();jobs.jobs.clear();jobs,job,tick,requests=self.inventory_job(True,paused=True);self.window.paused_accounts.clear()
+        self.bot_says(job,'failed');tick();self.assertIn('Character One',self.window.paused_accounts)  # the job failed, the bot is still there and paused
+
+    def test_inventory_job_cancel_and_failures_leave_no_job_file_behind(self):
+        jobs,job,tick,requests=self.inventory_job(True);path=self.window.exe.parent/'Config'/'invjob_Character One.tsv'
+        self.assertTrue(jobs.cancel(job['id']));self.assertFalse(path.exists());self.assertEqual(job['state'],'cancelled')
+        self.window.inventory_scan(['Character One']);tick();second=jobs.jobs[-1];path.unlink();self.bot_says(second,'running');tick()
+        self.assertTrue(jobs.cancel(second['id']));self.assertEqual(path.with_suffix('.cancel').read_text(),second['id']);self.assertEqual(second['state'],'running')
+        self.window.sessions['Character One']['process'].alive=False;tick()
+        self.assertEqual(second['state'],'failed');self.assertFalse(path.with_suffix('.cancel').exists());self.assertFalse(jobs.cancel(second['id']))
+
+    def test_layout_jobs_run_in_pairs_and_stop_on_trouble(self):
+        w=self.window;jobs=w.inventory_jobs;run=w.layout_run
+        keys=['Character One','Character Two'];w.rows={**w.rows,'Character Two':w.rows['Character One']};started=[]
+        jobs.character=lambda key:key;w.tree.set=lambda *a:''
+        jobs.start=lambda job:(started.append(job['account']),job.update(state='running',base=job['account']))
+        item={'model':1,'extra':0,'quantity':2,'code':'','name':'Cake','who':'@storage','op':'give'}
+        queued=run.exchange(keys[0],keys[1],[item]);jobs.add('scan',keys[0]);receive,give=jobs.jobs[:2]
+        self.assertEqual([(j['kind'],j['account'],j['partner']) for j in (receive,give)],[('receive',keys[1],jobs.character(keys[0])),('trade',keys[0],jobs.character(keys[1]))])
+        from supply_manager import inventory_job_text
+        text=inventory_job_text(receive|{'after':'stop'});self.assertIn('kind\treceive\r\n',text);self.assertIn('item\t@storage\t1\t0\t2\t\tCake\t0\t\tgive\r\n',text)
+        jobs.next_tick=0;jobs.tick();self.assertEqual(started,[keys[1],keys[0]])  # both sides, but not the scan behind them
+        jobs.finish(give,'failed','No trade');self.assertIn('release_at',receive);self.assertNotIn(receive['state'],('done','cancelled'))
+        run.data={'goal':{},'state':'running','round':1,'jobs':queued,'text':'','before':None}
+        receive['state']='cancelled';jobs.jobs[2]['state']='done';run.tick();self.assertEqual(run.data['state'],'stopped');self.assertIn('No trade',run.data['text'])
+        self.assertIn('Going on',w.inventory_layout('continue')['message']);self.assertTrue(run.running());run.stop();self.assertFalse(run.running())
+        self.assertFalse(w.inventory_layout('x'));self.assertFalse(w.inventory_transfer(keys[0],keys[0],[item]))
+    def test_layout_needs_measured_bags_and_queues_moves(self):
+        w=self.window;self.write_snapshots(w);self.assertIn('Scan',w.inventory_layout('start')['message']);self.assertFalse(w.inventory_jobs.jobs)
+        for path in (w.exe.parent/'Log').glob('inv_*.tsv'):path.write_bytes(path.read_bytes().replace(b'10:00:00\t5\r\n',b'10:00:00\t5\t45\t0\r\n'))
+        self.assertIn('started',w.inventory_layout('start')['message']);w.layout_run.tick()
+        self.assertEqual({j['kind'] for j in w.inventory_jobs.jobs},{'move'});self.assertEqual(w.inventory_snapshot({})['layout']['state'],'running')
+        ids=w.layout_run.round_jobs();w.inventory_layout('stop');self.assertEqual({j['state'] for j in w.inventory_jobs.jobs if j['id'] in ids},{'cancelled'})
+        w.inventory_layout('continue');w.layout_run.tick()
+        for job in w.inventory_jobs.unfinished():job['state']='partial'
+        w.layout_run.tick();self.assertIn('Nothing moved',w.layout_run.data['text'])
+        w.inventory_layout('continue',True);w.layout_run.tick()
+        for job in w.inventory_jobs.unfinished():job['state']='done'
+        w.layout_run.tick();self.assertIn('is finished',w.layout_run.data['text']);self.assertFalse(w.layout_run.running());self.assertFalse(w.inventory_jobs.unfinished())
+
+    def test_restart_request_stops_the_bot_and_relaunches_the_same_character(self):
+        import app_main,queue
+        process=FakeOwnedProcess(None);session={'process':process,'phase':'done','stopping':False,'pending':None}
+        w=self.window;w.monitor_stop.set();w.monitor_worker.join(timeout=5);w.monitor_stop.clear()
+        w.sessions['Character One']=session;w.requests=queue.Queue();w.requests.put(('restart','Character One',session,None))
+        def once(*args):w.monitor_stop.set();return True
+        with patch.object(w,'step',side_effect=once):w.monitor()
+        self.assertTrue(session['auto_restart'] and session['stopping']);self.assertEqual(session['stop_phase'],'bot');self.assertFalse(process.alive)
+
+    def test_inventory_over_the_remote_window(self):
+        from qt_app import RemoteServer,RemoteDesktop,RemoteHub
+        # The remote window saves its connection file; keep every save, also a late one, out of the real profile.
+        env=patch.dict(os.environ,{'LOCALAPPDATA':self.temp.name});env.start();self.addCleanup(env.stop)
+        w=self.window;self.write_snapshots(w);token='t'*32
+        w.remote=RemoteServer('127.0.0.1',0,token);self.addCleanup(w.remote.close)
+        with patch.dict(os.environ,{'LOCALAPPDATA':self.temp.name}):
+            remote=RemoteDesktop(RemoteHub(f'http://127.0.0.1:{w.remote.port}',token),{'url':'x','token':token})
+        self.addCleanup(remote.close);remote.show();pane=remote.inventory_pane
+        def pump(until,limit=10):
+            deadline=time.monotonic()+limit
+            while not until() and time.monotonic()<deadline:w.remote_tick();self.app.processEvents();time.sleep(0.02)
+            self.assertTrue(until())
+        pump(lambda:'Character One' in remote.row_widgets)
+        remote.tabs.setCurrentWidget(pane);pump(lambda:pane.stored.topLevelItemCount()==3)
+        stamps=dict(pane.stamps);self.assertEqual(w.inventory_snapshot(stamps)['files'],{})
+        remote.inventory_request('inventory_traders',[['Friend Bank']],pane.answered);pump(lambda:pane.traders==['Friend Bank'])
+        self.assertEqual(w.settings['traders'],['Friend Bank'])
+        with patch('qt_app.QtDialogs.askyesno',return_value=True):
+            pane.add_items([pane.stored.topLevelItem(0).child(0)]);pane.trader.setCurrentIndex(1);pane.start_trade()
+        pump(lambda:not pane.lines and pane.activity.topLevelItemCount()==1);self.assertEqual(w.inventory_jobs.jobs[0]['kind'],'trade')
+        pane.cancel();pump(lambda:pane.jobs[0]['state']=='cancelled')
+
     def test_remote_api_stop(self):
         import threading,time,urllib.request,urllib.error
         from qt_app import RemoteServer

@@ -12,13 +12,15 @@ import re
 import threading
 import time
 from PySide6.QtCore import Qt, QTimer, QSignalBlocker, QByteArray, QBuffer, QIODevice
-from PySide6.QtGui import QIcon, QPixmap, QImageReader, QAction
+from PySide6.QtGui import QIcon, QPixmap, QImageReader, QAction, QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,
     QCheckBox,QComboBox,QTableWidget,QTableWidgetItem,QHeaderView,QAbstractItemView,QFileDialog,QMessageBox,QLineEdit,QTabWidget,
-    QDialog,QFormLayout,QGroupBox,QSpinBox,QListWidget,QListWidgetItem,QScrollArea,QDialogButtonBox,QDoubleSpinBox,QPlainTextEdit)
+    QDialog,QFormLayout,QGroupBox,QSpinBox,QListWidget,QListWidgetItem,QScrollArea,QDialogButtonBox,QDoubleSpinBox,QPlainTextEdit,QTreeWidget,QTreeWidgetItem,QSplitter)
 import app_main as engine
 from supervisor import ensure, RemoteProcess, command_line
 from supply_manager import SupplyDialog, normalize_config, PROFILES, MARKET_FILE, read_market_prices, apply_market_prices
+from supply_manager import (INVENTORY_STORAGE, INVENTORY_STORAGE_NAME, inventory_file_key, build_inventory, inventory_groups,
+    available_quantity, deletable_quantity, without_characters, hidden_key, plan_layout, valid_plan_options, layout_goal, LayoutState, next_layout_jobs, inventory_job_text, parse_job_status, matching_first, search_tokens)
 
 
 
@@ -2625,6 +2627,921 @@ class RemoteServer:
         except OSError:pass
 
 
+# ----- Inventory tab ----------------------------------------------------------------------------------------------------
+INVENTORY_DISTRICTS=(('American English',0,0),('European English',2,0),('European French',2,2),('European German',2,3),
+    ('European Italian',2,4),('European Spanish',2,5),('European Polish',2,9),('European Russian',2,10),
+    ('International',-2,0),('Korean',1,0),('Chinese',3,0),('Japanese',4,0))
+CHECK_STYLE=('QTreeView::indicator{width:12px;height:12px;border:1px solid #6b7c8f;border-radius:3px;background:#12171d;}'
+            'QTreeView::indicator:checked{background:#4fd1b5;border-color:#4fd1b5;}QTreeView::indicator:indeterminate{background:#2c6e63;border-color:#4fd1b5;}')
+CRAFTING_FARMS=('ConsCrafter','Fiber')
+INVENTORY_FINAL=('done','partial','failed','cancelled')
+INVENTORY_FILE=re.compile(r'inv_[A-Za-z0-9 _-]+__[A-Za-z0-9 _-]+\.tsv')
+RARITY_COLORS={'Blue':'#8fb8ff','Purple':'#c792ea','Gold':'#f2c94c','Green':'#6fdc8c'}
+
+
+class InventoryQueue:
+    """Scans and trades, one account at a time: each stops that account's run, starts its bot with a job file, follows the
+    bot's status file, and leaves the account as it was (farming, paused or closed). Survives a hub restart."""
+    START_SECONDS=900
+    QUIET_SECONDS=600
+
+    def __init__(self,desktop):
+        self.desktop=desktop;self.path=desktop.data/'inventory_jobs.json';self.next_tick=0.0
+        try:jobs=json.loads(self.path.read_text('utf-8'))
+        except (OSError,ValueError):jobs=[]
+        self.jobs=[job for job in jobs if isinstance(job,dict) and job.get('id') and job.get('account')] if isinstance(jobs,list) else []
+
+    def save(self):
+        unfinished=[job for job in self.jobs if job['state'] not in INVENTORY_FINAL]
+        current=self.desktop.layout_run.round_jobs() if hasattr(self.desktop,'layout_run') else ()
+        finished=[job for job in self.jobs if job['state'] in INVENTORY_FINAL];finished=[job for i,job in enumerate(finished) if i>=len(finished)-10 or job['id'] in current]
+        self.jobs=[job for job in self.jobs if job in finished or job in unfinished]
+        temp=self.path.with_suffix('.tmp')
+        try:temp.write_text(json.dumps(self.jobs,indent=1),'utf-8');os.replace(temp,self.path)
+        except OSError as exc:self.desktop.notice.setText('Could not save the inventory jobs: '+str(exc))
+
+    def summary(self):
+        return [{k:job.get(k) for k in ('id','kind','account','partner','state','text','errors','created')}|{'items':len(job.get('items') or [])}
+                for job in self.jobs]
+
+    def add(self,kind,account,**details):
+        job=dict(id=os.urandom(6).hex(),kind=kind,account=account,state='queued',text='Waiting for its turn',errors=[],
+                 created=time.strftime('%Y-%m-%d %H:%M'),**details)
+        self.jobs.append(job);self.save();return job['id']
+
+    def unfinished(self,account=None,kind=None):
+        return [job for job in self.jobs if job['state'] not in INVENTORY_FINAL and account in (None,job['account']) and kind in (None,job['kind'])]
+
+    def file(self,job,extension='.tsv',folder='Config'):
+        return self.desktop.exe.parent/folder/('invjob_'+inventory_file_key(job['base'])+extension)
+
+    def discard(self,path):
+        try:path.unlink();return True
+        except OSError:return False
+
+    def tick(self):
+        now=time.monotonic()
+        if now<self.next_tick:return
+        self.next_tick=now+1
+        active=[job for job in self.jobs if job['state'] in ('starting','running')]
+        for job in active:
+            if job['state'] not in INVENTORY_FINAL:self.watch(job)  # its partner may just have ended it
+        # Both sides of a trade between two bots run at the same time; everything else runs alone.
+        first=active[0] if active else next((job for job in self.jobs if job['state']=='queued'),None)
+        if first is None:return
+        for job in [job for job in self.jobs if job['state']=='queued' and (job is first or job.get('pair') and job.get('pair')==first.get('pair'))]:
+            if job['state']=='queued':self.start(job)
+
+    def show(self,job,text,state=None):
+        changed=text!=job['text'] or (state and state!=job['state'])
+        if not changed:return
+        job['text']=text
+        if state:job['state']=state
+        if job['account'] in self.desktop.rows:self.desktop.tree.set(job['account'],'status','Inventory: '+text)
+        self.save()
+
+    def character(self,key):
+        """Whose bot takes this account's jobs."""
+        return self.desktop.session_character(key) if self.desktop.account_busy(key) else self.desktop.row_character(key)
+
+    def start(self,job):
+        desktop=self.desktop;key=job['account']
+        if key not in desktop.rows:self.finish(job,'failed','That account is no longer in the hub');return
+        session=desktop.sessions.get(key)
+        if session and (session['stopping'] or session.get('auto_restart_at') is not None):
+            self.show(job,'Waiting for the bot to stop or restart');return
+        running=desktop.account_busy(key)
+        if running and session['phase']!='done':self.show(job,'Waiting for the bot to finish starting');return
+        base=self.character(key)
+        if base not in desktop.account_characters.get(key,[]):self.finish(job,'failed','No character of this account can start its bot');return
+        try:desktop.write_traders()
+        except OSError:pass  # the job file names its own trader
+        job.update(base=base,started=time.time(),after='pause' if running and key in desktop.paused_accounts else 'farm' if running else 'stop')
+        self.discard(self.file(job,'.cancel'));self.discard(self.file(job,'.status','Log'))
+        path=self.file(job);temp=path.with_suffix('.tmp')
+        try:
+            path.parent.mkdir(exist_ok=True);temp.write_bytes(inventory_job_text(job).encode('utf-8'));os.replace(temp,path)
+        except OSError as exc:self.finish(job,'failed','Could not write the job file: '+str(exc));return
+        if running:
+            self.show(job,'Stopping the current run','starting');desktop.requests.put(('restart',key,session,None));return
+        self.show(job,'Starting the game','starting');desktop.launch([key])
+        if not desktop.account_busy(key):
+            self.finish(job,'failed','The bot did not start: '+desktop.tree.set(key,'status'))
+
+    def session_gone(self,job):
+        session=self.desktop.sessions.get(job['account'])
+        if session is None:return True
+        if session.get('auto_restart') or session.get('auto_restart_at') is not None:return False
+        return session['stopping'] or session['process'].poll() is not None
+
+    def watch(self,job):
+        if job.get('release_at') and time.time()>job['release_at'] and not job.get('cancelling'):self.cancel(job['id'])  # the other side is gone
+        if job['state'] in INVENTORY_FINAL:return
+        path=self.file(job,'.status','Log')
+        try:status=parse_job_status(path.read_text('utf-8','replace'));age=time.time()-path.stat().st_mtime
+        except OSError:status={};age=0
+        if status.get('id')==job['id']:
+            job['errors']=status['errors'][-8:]
+            job['reported']=True
+            if status.get('state') in INVENTORY_FINAL:self.finish(job,status['state'],status.get('text',''));return
+            if self.session_gone(job):self.finish(job,'failed','The bot closed before it was done. Last step: '+status.get('text',''));return
+            if age>self.QUIET_SECONDS:self.finish(job,'failed','The bot stopped reporting. Last step: '+status.get('text',''));return
+            if not job.get('cancelling'):self.show(job,status.get('text',''),'running')
+            return
+        if self.session_gone(job):self.finish(job,'failed','The bot closed before it could begin')
+        elif time.time()-job.get('started',0)>self.START_SECONDS:self.finish(job,'failed','The game did not get ready within 15 minutes')
+
+    PAIR_SECONDS=60
+    def finish(self,job,state,text):
+        for other in self.jobs:
+            if other is job or not job.get('pair') or other.get('pair')!=job['pair'] or other['state'] in INVENTORY_FINAL or other.get('release_at'):continue
+            if other['state']=='queued':self.show(other,'The other bot did not get ready','cancelled')
+            else:other['release_at']=time.time()+self.PAIR_SECONDS  # time to count and store the last items
+        if job.get('base'):self.discard(self.file(job));self.discard(self.file(job,'.cancel'))
+        self.show(job,text or state,state);self.save()
+        session=self.desktop.sessions.get(job['account'])
+        # The bot goes back to idle by itself; the relaunch cleared what the hub knew about that.
+        if job.get('after')=='pause' and job.get('reported') and session and not self.session_gone(job) and job['account'] in self.desktop.rows:
+            self.desktop.paused_accounts.add(job['account']);self.desktop.tree.set(job['account'],'command','Paused')
+        # The hub opened this bot only for the job.
+        if job.get('after')=='stop' and session and not session['stopping'] and session['process'].poll() is None:
+            session['stopping']=True;self.desktop.requests.put(('stop',job['account'],session,None))
+
+    def cancel(self,identifier):
+        job=next((job for job in self.unfinished() if job['id']==identifier),None)
+        if job is None:return False
+        for other in self.unfinished():
+            if other is not job and job.get('pair') and other.get('pair')==job['pair'] and not other.get('cancelling') and not other.get('release_at'):other['release_at']=time.time()
+        if job['state']=='queued':self.show(job,'Cancelled before it began','cancelled');return True
+        if self.discard(self.file(job)):self.finish(job,'cancelled','Cancelled before it began');return True
+        try:self.file(job,'.cancel').write_text(job['id'],'utf-8')
+        except OSError as exc:self.desktop.notice.setText('Could not cancel: '+str(exc));return False
+        job['cancelling']=True;self.show(job,'Cancelling after the current step');return True
+
+
+class LayoutRun:
+    """Carries the Organize plan out, round by round: what the bots last saw decides the next jobs, so a step that did not
+    work is planned again. It stops by itself when a bot fails or a round changes nothing. Survives a hub restart."""
+    DISTRICT=(-2,0,1)  # Great Temple of Balthazar, International district 1: both bots get there and it is quiet
+
+    def __init__(self,desktop):
+        self.desktop=desktop;self.path=desktop.data/'inventory_layout.json'
+        try:data=json.loads(self.path.read_text('utf-8'))
+        except (OSError,ValueError):data={}
+        self.data=data if isinstance(data,dict) and isinstance(data.get('goal'),dict) else {}
+
+    def save(self):
+        temp=self.path.with_suffix('.tmp')
+        try:temp.write_text(json.dumps(self.data),'utf-8');os.replace(temp,self.path)
+        except OSError as exc:self.desktop.notice.setText('Could not save the layout: '+str(exc))
+
+    def running(self):return self.data.get('state')=='running'
+    def round_jobs(self):return self.data.get('jobs',[])
+    def summary(self):return {k:self.data.get(k) for k in ('state','text','round','left','total')} if self.data else {}
+    def set(self,state,text):self.data.update(state=state,text=text);self.save()
+
+    def start(self,plan,inventory):
+        desktop=self.desktop;mains=desktop.farming_characters()
+        goal=layout_goal(inventory,plan,mains,{tuple(k) for k in desktop.hidden_items()},desktop.crafting_accounts())
+        left=LayoutState(inventory,goal).missing()
+        self.data=dict(goal=goal,state='running',text='Starting',round=0,jobs=[],left=left,total=left,before=None);self.save()
+
+    def resume(self):self.data.update(before=None,jobs=[]);self.set('running','Going on')
+
+    def stop(self,text='Stopped. Continue picks up from where it is.'):
+        self.set('stopped',text);jobs=self.desktop.inventory_jobs
+        for identifier in self.round_jobs():jobs.cancel(identifier)
+
+    def tick(self):
+        if not self.running():return
+        jobs=self.desktop.inventory_jobs
+        if jobs.unfinished():return
+        mine=[job for job in jobs.jobs if job['id'] in self.round_jobs()]
+        bad=next((job for job in mine if job['state'] in ('failed','cancelled') and not job.get('release_at')),None)
+        if bad:self.set('stopped',self.desktop.account_label(bad['account'])+': '+bad['text']+('. '+'; '.join(bad['errors']) if bad['errors'] else '')+'. Continue tries again.');return
+        if self.data.get('single') and self.round_jobs():self.data['single']=False;self.set('stopped',f"Round {self.data['round']} is finished. Continue goes on with the next one.");return
+        state=LayoutState(self.desktop.inventory_now(),self.data['goal']);left=state.missing();seen=self.data.get('before')
+        now=json.dumps(sorted([*where,key,sum(q)] for where,place in state.places.items() for key,q in place['stacks'].items()))
+        self.data['left']=left
+        if left and now==seen:self.set('stopped',f'Nothing moved in the last round; {left:,} items are not in place yet. Continue tries again.');return
+        steps=next_layout_jobs(state)
+        if not steps:self.set('done','Everything is where it belongs.' if not left else f'Done as far as possible; {left:,} items are no longer there or do not fit.');return
+        self.data.update(before=now,round=self.data['round']+1);queued=[]
+        for step in steps:
+            if step['kind']=='move':queued.append(jobs.add('move',step['account'],items=step['items']))
+            else:queued+=self.exchange(step['account'],step['to'],step['items'])
+        self.data['jobs']=queued;self.set('running',f"Round {self.data['round']}: {'moving items inside accounts' if steps[0]['kind']=='move' else 'trading between accounts'}, {left:,} items to go")
+
+    def exchange(self,source,target,items):
+        """One trade between two bots: the main character of one account gives, the other one's receives."""
+        jobs=self.desktop.inventory_jobs;pair=os.urandom(6).hex();mains={key:jobs.character(key) for key in (source,target)}
+        return [jobs.add('receive',target,partner=mains[source],district=list(self.DISTRICT),items=items,pair=pair),
+                jobs.add('trade',source,partner=mains[target],district=list(self.DISTRICT),items=items,pair=pair)]
+
+
+class RegisteredTradersDialog(QDialog):
+    """Characters whose accounts may receive items."""
+    def __init__(self,parent,traders,known):
+        super().__init__(parent);self.setWindowTitle('Registered Traders');self.resize(440,420)
+        layout=QVBoxLayout(self)
+        text=QLabel('Characters that are safe to trade to. One name covers every character on that account: the bots add it to their friend list, '
+                    'which shows who that account is playing. Items are given away for free, so add only your own characters or people you trust, '
+                    'spelled exactly as in the game.')
+        text.setWordWrap(True);layout.addWidget(text)
+        row=QHBoxLayout();layout.addLayout(row)
+        self.name=QComboBox();self.name.setEditable(True);self.name.addItem('');self.name.addItems(sorted(known));self.name.lineEdit().setPlaceholderText('Character name')
+        row.addWidget(self.name,1)
+        add=QPushButton('Add');add.clicked.connect(self.add);row.addWidget(add);self.name.lineEdit().returnPressed.connect(self.add)
+        add.setAutoDefault(False)
+        self.list=QListWidget();self.list.addItems(traders);layout.addWidget(self.list,1)
+        self.problem=QLabel('');self.problem.setWordWrap(True);layout.addWidget(self.problem)
+        bottom=QHBoxLayout();layout.addLayout(bottom)
+        remove=QPushButton('Remove');remove.setAutoDefault(False);remove.clicked.connect(self.remove);bottom.addWidget(remove);bottom.addStretch()
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Save|QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Save).setAutoDefault(False)
+        buttons.accepted.connect(self.accept);buttons.rejected.connect(self.reject);bottom.addWidget(buttons)
+
+    def values(self):return [self.list.item(i).text() for i in range(self.list.count())]
+
+    def add(self):
+        name=' '.join(self.name.currentText().split())
+        if not name:return
+        if not CHARACTER_NAME.fullmatch(name):self.problem.setText('"'+name+'" is not a valid Guild Wars character name.');return
+        self.problem.setText('')
+        if name not in self.values():self.list.addItem(name)
+        self.name.setCurrentIndex(0)
+
+    def remove(self):
+        for item in self.list.selectedItems():self.list.takeItem(self.list.row(item))
+
+
+class DeleteItemsDialog(QDialog):
+    """Shows every item that is about to be destroyed; nothing is cut off, and Cancel is the default."""
+    def __init__(self,parent,lines,accounts):
+        super().__init__(parent);self.setWindowTitle('Delete items');self.resize(560,420)
+        layout=QVBoxLayout(self)
+        text=QLabel('<b>Destroy these items in the game?</b> This cannot be undone.');text.setWordWrap(True);layout.addWidget(text)
+        self.list=QListWidget();self.list.addItems(lines);self.list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection);layout.addWidget(self.list,1)
+        note=QLabel('A farming bot on '+', '.join(accounts)+' drops its current run and goes back to farming afterwards.')
+        note.setWordWrap(True);layout.addWidget(note)
+        buttons=QHBoxLayout();layout.addLayout(buttons);buttons.addStretch()
+        delete=QPushButton('Delete '+str(len(lines))+(' item' if len(lines)==1 else ' items'));delete.setAutoDefault(False);delete.clicked.connect(self.accept);buttons.addWidget(delete)
+        keep=QPushButton('Cancel');keep.setDefault(True);keep.clicked.connect(self.reject);buttons.addWidget(keep);keep.setFocus()
+
+
+class ListedCharactersDialog(QDialog):
+    """Which characters' bags are on the Stored list and in the consumables plan."""
+    def __init__(self,pane):
+        super().__init__(pane);self.setWindowTitle('Characters on the list');self.resize(420,560);layout=QVBoxLayout(self)
+        text=QLabel('Untick a character to take its bags off the list and out of the Organize plan. Nothing changes in the game, and Show Hidden still lists them.')
+        text.setWordWrap(True);layout.addWidget(text)
+        self.list=QListWidget();self.list.setStyleSheet(CHECK_STYLE.replace('QTreeView','QListView'));layout.addWidget(self.list,1);self.wheres=[]
+        for account,names in pane.host.account_characters.items():
+            data=pane.inventory.get(account,{'places':{},'roster':[]})
+            for who in sorted((set(data['places'])|set(data['roster'])|set(names))-{INVENTORY_STORAGE},key=str.lower):
+                item=QListWidgetItem(pane.host.account_label(account)+' — '+who);item.setFlags(item.flags()|Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(Qt.CheckState.Unchecked if (account,who) in pane.away else Qt.CheckState.Checked);self.list.addItem(item);self.wheres.append([account,who])
+        buttons=QHBoxLayout();layout.addLayout(buttons);buttons.addStretch()
+        save=QPushButton('Save');save.setProperty('primary',True);save.clicked.connect(self.accept);buttons.addWidget(save)
+        cancel=QPushButton('Cancel');cancel.clicked.connect(self.reject);buttons.addWidget(cancel)
+    def away(self):return [where for i,where in enumerate(self.wheres) if self.list.item(i).checkState()!=Qt.CheckState.Checked]
+
+
+class OrganizeDialog(QDialog):
+    """Preview of who should hold what. Edits only change the plan (kept by the hub); nothing moves in the game."""
+    WHERE=Qt.ItemDataRole.UserRole
+    THEME=Qt.ItemDataRole.UserRole+1
+
+    def __init__(self,pane):
+        super().__init__(pane);self.pane=pane;self.setWindowTitle('Organize — preview');self.resize(1080,740)
+        self.options=json.loads(json.dumps(pane.plan_options));self.wheres=[];self.inventory=without_characters(pane.inventory,pane.away)
+        layout=QVBoxLayout(self)
+        self.message='';self.run_text='';self.progress=QLabel('');self.progress.setWordWrap(True);self.progress.setStyleSheet('color:#4fd1b5;');layout.addWidget(self.progress)
+        self.summary=QLabel('');self.summary.setWordWrap(True);layout.addWidget(self.summary)
+        bar=QHBoxLayout();layout.addLayout(bar);bar.addWidget(QLabel('Fill this character with the selected item'))
+        self.target=QComboBox();self.target.setMinimumWidth(260);bar.addWidget(self.target)
+        self.move_button=QPushButton('Change');self.move_button.clicked.connect(self.change_target);bar.addWidget(self.move_button);bar.addStretch()
+        bar.addWidget(QLabel('Keep most of it on'));self.home=QComboBox();self.home.addItem('Any account',None)
+        for key in pane.host.account_characters:self.home.addItem(pane.host.account_label(key),key)
+        self.home.activated.connect(self.change_home);bar.addWidget(self.home)
+        self.doom_button=QPushButton('Mark for deletion');self.doom_button.setToolTip('Take the selected item out of the plan; Delete Marked destroys it in the game');self.doom_button.clicked.connect(self.change_doom);bar.addWidget(self.doom_button)
+        self.tabs=QTabWidget();layout.addWidget(self.tabs,1)
+        self.tree=QTreeWidget();self.tree.setColumnCount(5);self.tree.setHeaderLabels(('Character','Filled with','Slots now','Slots after','Notes'));self.tabs.addTab(self.tree,'Layout')
+        self.moves=QTreeWidget();self.moves.setColumnCount(5);self.moves.setHeaderLabels(('Item','Qty','From','To','How'));self.moves.setRootIsDecorated(False);self.tabs.addTab(self.moves,'Moves')
+        for tree,widths in ((self.tree,(300,300,90,100)),(self.moves,(280,80,250,250))):
+            tree.setAlternatingRowColors(True);tree.setUniformRowHeights(True);tree.setStyleSheet(CHECK_STYLE)
+            for column,width in enumerate(widths):tree.setColumnWidth(column,width)
+        note=QLabel('Untick a character to leave it alone. Main characters are emptied and never filled. Free equipment pack slots take weapons; what is in the packs already stays. Kits, armor, quest items, conset items, Res Scrolls, commendations, '
+                    'untradable and hidden items stay where they are, and so do the materials of an account that crafts.')
+        note.setWordWrap(True);note.setStyleSheet('color:#8b9aab;');layout.addWidget(note)
+        buttons=QHBoxLayout();layout.addLayout(buttons)
+        reset=QPushButton('Reset my changes');reset.clicked.connect(self.reset);buttons.addWidget(reset);buttons.addStretch()
+        self.delete_button=QPushButton('Delete Marked…');self.delete_button.clicked.connect(self.delete_marked);buttons.addWidget(self.delete_button)
+        self.stop_button=QPushButton('Stop');self.stop_button.clicked.connect(lambda:self.command('stop'));buttons.addWidget(self.stop_button)
+        self.continue_button=QPushButton('Continue');self.continue_button.clicked.connect(lambda:self.command('continue'));buttons.addWidget(self.continue_button)
+        self.start_button=QPushButton('Start…');self.start_button.setToolTip('Let the bots carry this layout out (asks first)');self.start_button.clicked.connect(self.start);buttons.addWidget(self.start_button)
+        close=QPushButton('Close');close.clicked.connect(self.accept);buttons.addWidget(close)
+        self.timer=QTimer(self);self.timer.timeout.connect(self.show_progress);self.timer.start(1000);self.show_progress()
+        self.tree.itemChanged.connect(self.use_changed);self.tree.itemSelectionChanged.connect(self.show_target)
+        self.refresh()
+
+    def name(self,where):return self.pane.host.account_label(where[0])+' — '+('Shared chest' if where[1]==INVENTORY_STORAGE else where[1])
+
+    def refresh(self):
+        host=self.pane.host
+        self.plan=plan=plan_layout(self.inventory,host.farming_characters(),self.options,self.pane.hidden,host.crafting_accounts())
+        characters,chests,themes,kinds=plan['characters'],plan['chests'],plan['themes'],plan['kinds'];order={key:i for i,key in enumerate(host.account_characters)}
+        self.wheres=sorted(list(characters)+list(chests),key=lambda w:(order.get(w[0],99),w in chests,w[1].lower()));opened={self.tree.topLevelItem(i).text(0) for i in range(self.tree.topLevelItemCount()) if self.tree.topLevelItem(i).isExpanded()}
+        with QSignalBlocker(self.tree):
+            position=self.tree.verticalScrollBar().value();self.tree.clear()
+            for index,where in enumerate(self.wheres):
+                chest=where in chests;c=chests[where] if chest else characters[where];groups=list(c['themes'].items());notes=[]
+                if chest:text=str(len(groups))+' kinds that do not fit elsewhere' if groups else 'nothing but what the bots use' if c['fixed'] else 'empty'
+                elif c['main'] and not c['used']:text='';notes.append('main character, kept free')
+                elif not c['used']:text='';notes.append('left alone')
+                elif c['overflow']:text='Overflow: '+', '.join(themes[t]['label'] for t,_ in groups)
+                else:text=' + '.join(themes[t]['label'] for t,_ in groups) or 'nothing'
+                if c['fixed'] and not notes:notes.append(str(c['fixed'])+' slots stay as they are')
+                if c.get('packed'):notes.append(f"{sum(c['packed'].values())} weapons in the equipment pack ({c['pack_after']} of {c['pack']})")
+                if not c['measured'] and not chest:notes.append('bag size estimated')
+                row=QTreeWidgetItem([self.name(where),text,str(c['before']),f"{c['after']} of {c['slots']}",'  ·  '.join(notes)]);row.setData(0,self.WHERE,index);row.setToolTip(1,text)
+                row.setForeground(4,QColor('#8b9aab'));font=row.font(0);font.setBold(True);row.setFont(0,font)
+                if not chest:row.setCheckState(0,Qt.CheckState.Checked if c['used'] else Qt.CheckState.Unchecked)
+                for theme,(slots,quantity) in groups:
+                    child=QTreeWidgetItem([themes[theme]['label'],f'{quantity:,}','',str(slots),'your choice' if list(where) in self.options.get('pins',{}).get(theme,[]) else ''])
+                    child.setData(0,self.WHERE,index);child.setData(0,self.THEME,theme);row.addChild(child)
+                    names={}
+                    for key,amount in c['items'].items():
+                        if kinds[key]['theme']==theme:names[kinds[key]['name']]=names.get(kinds[key]['name'],0)+amount
+                    if len(names)>1:
+                        for name in sorted(names):
+                            leaf=QTreeWidgetItem([name,f'{names[name]:,}','','','']);leaf.setData(0,self.WHERE,index);leaf.setData(0,self.THEME,theme);child.addChild(leaf)
+                self.tree.addTopLevelItem(row);row.setExpanded(row.text(0) in opened)
+            doomed={}
+            for entry in plan['deletions']:doomed.setdefault(kinds[entry['kind']]['theme'],[]).append(entry)
+            if doomed:
+                row=QTreeWidgetItem(['To be deleted',', '.join(themes[t]['label'] for t in doomed),str(len(plan['deletions'])),'0','not deleted yet']);row.setForeground(0,QColor('#f2a65a'));row.setData(0,self.WHERE,-1)
+                for theme,entries in doomed.items():
+                    child=QTreeWidgetItem([themes[theme]['label'],f"{sum(e['quantity'] for e in entries):,}",str(len(entries)),'',str(len({e['where'] for e in entries}))+' places']);child.setData(0,self.THEME,theme);child.setData(0,self.WHERE,-1);row.addChild(child)
+                self.tree.insertTopLevelItem(0,row);row.setExpanded(True)
+            self.tree.verticalScrollBar().setValue(position)
+        self.delete_button.setVisible(bool(plan['deletions']));self.moves.clear()
+        for move in sorted(plan['moves'],key=lambda m:(m['trade'],kinds[m['kind']]['name'])):
+            how='Trade between bots' if move['trade'] else 'Same account' if INVENTORY_STORAGE in (move['from'][1],move['to'][1]) else 'Same account, through the chest'
+            self.moves.addTopLevelItem(QTreeWidgetItem([kinds[move['kind']]['name'],f"{move['quantity']:,}",self.name(move['from']),self.name(move['to']),how]))
+        trades=sum(m['trade'] for m in plan['moves']);used=[c for c in characters.values() if c['used']]
+        self.summary.setText(f"<b>This is only a preview: nothing moves.</b> {sum(c['single'] for c in used)} of {len(used)} characters end up with one kind of item, "
+            f"{sum(c['after']>=c['slots'] for c in used)} are full.<br>Shared chests go from {sum(c['before'] for c in chests.values())} to {sum(c['after'] for c in chests.values())} used slots, "
+            f"main characters from {sum(c['before'] for c in characters.values() if c['main'])} to {sum(c['after'] for c in characters.values() if c['main'])}. "
+            f"{len(plan['moves'])-trades:,} moves inside accounts, {trades:,} between accounts (at least {plan['windows']:,} trade windows).")
+        with QSignalBlocker(self.target):
+            self.target.clear()
+            for index,where in enumerate(self.wheres):
+                if where in characters and characters[where]['used']:self.target.addItem(self.name(where),index)
+        self.show_target()
+
+    def selected(self):
+        items=self.tree.selectedItems()
+        if not items or not items[0].data(0,self.THEME):return None,None
+        index=items[0].data(0,self.WHERE);return items[0].data(0,self.THEME),self.wheres[index] if index>=0 else None
+
+    def show_target(self):
+        theme,where=self.selected();doomed=theme in self.options.get('delete',[])
+        for widget in (self.move_button,self.target,self.home):widget.setEnabled(bool(theme) and not doomed)
+        self.home.setCurrentIndex(max(0,self.home.findData(self.options.get('homes',{}).get(theme))));self.doom_button.setEnabled(bool(theme))
+        self.doom_button.setText('Keep it' if doomed else 'Mark for deletion')
+
+    def change_home(self,index):
+        theme,_=self.selected();homes=self.options.setdefault('homes',{});homes.pop(theme,None)
+        if theme and self.home.currentData():homes[theme]=self.home.currentData()
+        self.changed()
+
+    def change_doom(self):
+        theme,_=self.selected();marked=self.options.setdefault('delete',[])
+        if theme in marked:marked.remove(theme)
+        elif theme:marked.append(theme)
+        self.changed()
+
+    def delete_marked(self):
+        places=[(e['where'][0],e['where'][1],e['quantity'],e['item']) for e in self.plan['deletions']]
+        self.pane.delete_places(places,lambda queued:self.accept() if queued else None)
+
+    def changed(self):self.pane.save_plan(self.options);self.refresh()
+
+    def show_progress(self):
+        run=self.pane.layout;state=run.get('state');self.stop_button.setVisible(state=='running');self.continue_button.setVisible(state=='stopped')
+        self.start_button.setVisible(state!='running');text=run.get('text') or ''
+        if text!=self.run_text:self.run_text=text;self.message=''
+        text=self.message or text
+        if text!=self.progress.text():self.progress.setText(text)
+        self.progress.setVisible(bool(text))
+
+    def command(self,action):
+        def done(result,error=''):
+            text=(result or {}).get('message') if isinstance(result,dict) else '';self.message=text or error or 'The hub did not accept that.';self.show_progress();self.pane.poll()
+        self.pane.host.inventory_request('inventory_layout',[action],done)
+
+    def start(self):
+        moves=self.plan['moves'];trades=sum(m['trade'] for m in moves)
+        if not moves:self.message='Everything is already where it belongs.';self.show_progress();return
+        if QtDialogs.askyesno('Organize characters',f"Let the bots carry this layout out? {len(moves)-trades:,} moves inside accounts and {trades:,} between them.\n\n"
+            'Bots that farm drop their run for each step and go on afterwards. You can stop at any time; items then stay where they are.'):self.command('start')
+
+    def use_changed(self,item,column):
+        if column or item.data(0,self.THEME) or item.data(0,self.WHERE)<0:return
+        where=self.wheres[item.data(0,self.WHERE)];on=item.checkState(0)==Qt.CheckState.Checked
+        self.options['use']=[u for u in self.options.get('use',[]) if tuple(u[:2])!=where]+[[*where,on]]
+        QTimer.singleShot(0,self.changed)  # not while the tree is still telling us about the tick
+
+    def change_target(self):
+        """The chosen character is filled with this item first; the place it was selected on gives it up."""
+        theme,where=self.selected()
+        if not theme:return
+        new=list(self.wheres[self.target.currentData()]);pins=self.options.setdefault('pins',{})
+        for other in list(pins):
+            pins[other]=[p for p in pins[other] if p!=new]
+            if not pins[other]:del pins[other]
+        pins[theme]=[new]+[p for p in pins.get(theme,[]) if p!=list(where)];self.changed()
+
+    def reset(self):self.options={};self.changed()
+
+
+class TradeTree(QTreeWidget):
+    """Trade pane list: takes items dragged from the Stored list."""
+    def __init__(self,pane):super().__init__();self.pane=pane;self.setAcceptDrops(True)
+    def dragEnterEvent(self,event):
+        if event.source() is self.pane.stored:event.acceptProposedAction()
+        else:event.ignore()
+    def dragMoveEvent(self,event):self.dragEnterEvent(event)
+    def dropEvent(self,event):
+        if event.source() is not self.pane.stored:event.ignore();return
+        event.setDropAction(Qt.DropAction.CopyAction);event.accept();self.pane.add_dragged()
+
+
+class InventoryPane(QWidget):
+    """Stored and Trade panes. host is the hub window or the remote window; host.inventory_request(method,args,done) runs a
+    handler of the hub that owns the bots and calls done(result,error)."""
+    PLACES=Qt.ItemDataRole.UserRole
+    CATEGORY=Qt.ItemDataRole.UserRole+1
+
+    def __init__(self,host):
+        super().__init__();self.host=host;self.files={};self.stamps={};self.inventory={};self.jobs=[];self.traders=[]
+        self.waiting=False;self.loaded=False;self.accounts_shown=None;self.entries=[];self.line_keys=[];self.lines={};self.jobs_shown=None;self.expanded=set()
+        self.entry_keys=[];self.checked={};self.toggled=False;self.hidden=set();self.counts={};self.visible_keys=set();self.plan_options={};self.away=set();self.mains={};self.layout={}
+        layout=QVBoxLayout(self);layout.setContentsMargins(16,16,16,16);layout.setSpacing(12)
+        split=QSplitter(Qt.Orientation.Horizontal);layout.addWidget(split,1)
+
+        left=QWidget();split.addWidget(left);stored=QVBoxLayout(left);stored.setContentsMargins(0,0,8,0)
+        head=QHBoxLayout();stored.addLayout(head)
+        title=QLabel('Stored');title.setStyleSheet('font-size:18px;font-weight:600;');head.addWidget(title);head.addStretch()
+        self.organize_button=QPushButton('Organize');self.organize_button.setToolTip('Preview which character should hold what; moves nothing')
+        self.organize_button.clicked.connect(self.organize);head.addWidget(self.organize_button)
+        self.scan_button=QPushButton('Scan');self.scan_button.setToolTip('Log in every character of the chosen account(s) and read its bags')
+        self.scan_button.clicked.connect(self.scan);head.addWidget(self.scan_button)
+        filters=QHBoxLayout();stored.addLayout(filters)
+        self.search=QLineEdit();self.search.setPlaceholderText('Search: Demon, Cupcake, shield tactics 9…');self.search.setClearButtonEnabled(True);filters.addWidget(self.search,1)
+        self.scope=QComboBox()
+        for label,value in (('Everything','all'),('Names','names'),('Mods','mods')):self.scope.addItem(label,value)
+        filters.addWidget(self.scope)
+        self.account=QComboBox();self.account.setMinimumWidth(130);filters.addWidget(self.account)
+        commands=QHBoxLayout();stored.addLayout(commands)
+        self.trade_button=QPushButton('Trade');self.trade_button.setToolTip('Put the ticked items into the Trade pane');self.trade_button.clicked.connect(self.trade_checked)
+        self.delete_button=QPushButton('Delete');self.delete_button.setToolTip('Destroy the ticked items in the game (asks first)');self.delete_button.clicked.connect(self.delete_checked)
+        self.hide_button=QPushButton('Hide');self.hide_button.setToolTip('Take the ticked items off this list; they stay where they are in the game');self.hide_button.clicked.connect(self.hide_checked)
+        self.clear_button=QPushButton('Clear selection');self.clear_button.clicked.connect(self.clear_checked)
+        for button in (self.trade_button,self.delete_button,self.hide_button,self.clear_button):commands.addWidget(button)
+        self.checked_label=QLabel('');self.checked_label.setStyleSheet('color:#8b9aab;');commands.addWidget(self.checked_label);commands.addStretch()
+        self.characters_button=QPushButton('Characters');self.characters_button.setToolTip('Choose whose bags are on this list and in the Organize plan')
+        self.characters_button.clicked.connect(self.edit_characters);commands.addWidget(self.characters_button)
+        self.show_hidden=QCheckBox('Show Hidden');self.show_hidden.toggled.connect(lambda on:self.refresh_stored());commands.addWidget(self.show_hidden)
+        self.stored=QTreeWidget();self.stored.setColumnCount(5);self.stored.setHeaderLabels(('Item','Qty','Where','Account','Details'))
+        self.stored.setAlternatingRowColors(True);self.stored.setUniformRowHeights(True)
+        self.stored.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.stored.setDragEnabled(True);self.stored.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
+        self.stored.setExpandsOnDoubleClick(False)
+        self.stored.setStyleSheet(CHECK_STYLE)
+        self.stored.itemPressed.connect(lambda item,column:setattr(self,'toggled',False))
+        self.stored.itemChanged.connect(self.box_changed);self.stored.itemClicked.connect(self.row_clicked)
+        self.stored.itemExpanded.connect(lambda item:self.expanded.add(self.row_key(item)))
+        self.stored.itemCollapsed.connect(lambda item:self.expanded.discard(self.row_key(item)))
+        for column,width in enumerate((230,68,125,90)):self.stored.setColumnWidth(column,width)
+        stored.addWidget(self.stored,1)
+        self.count=QLabel('');self.count.setWordWrap(True);stored.addWidget(self.count)
+        self.scanned=QLabel('');self.scanned.setWordWrap(True);self.scanned.setStyleSheet('color:#8b9aab;');stored.addWidget(self.scanned)
+
+        right=QWidget();split.addWidget(right);trade=QVBoxLayout(right);trade.setContentsMargins(8,0,0,0)
+        head=QHBoxLayout();trade.addLayout(head)
+        title=QLabel('Trade');title.setStyleSheet('font-size:18px;font-weight:600;');head.addWidget(title);head.addStretch()
+        traders=QPushButton('Registered Traders');traders.clicked.connect(self.edit_traders);head.addWidget(traders)
+        target=QHBoxLayout();trade.addLayout(target)
+        target.addWidget(QLabel('Trade to'));self.trader=QComboBox();self.trader.setMinimumWidth(150);target.addWidget(self.trader,1)
+        self.district=QComboBox();self.district.setToolTip('District of Great Temple of Balthazar')
+        for name,region,language in INVENTORY_DISTRICTS:self.district.addItem(name,[region,language])
+        target.addWidget(self.district)
+        self.district_number=QSpinBox();self.district_number.setRange(1,99);self.district_number.setToolTip('District number');target.addWidget(self.district_number)
+        self.trade=TradeTree(self);self.trade.setColumnCount(3);self.trade.setHeaderLabels(('Item','Qty','From'));self.trade.setRootIsDecorated(False)
+        self.trade.setAlternatingRowColors(True);self.trade.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.trade.setColumnWidth(0,200);self.trade.setColumnWidth(1,90);trade.addWidget(self.trade,1)
+        self.hint=QLabel('Drag items here from Stored, or tick them and press Trade.');self.hint.setWordWrap(True);self.hint.setStyleSheet('color:#8b9aab;');trade.addWidget(self.hint)
+        actions=QHBoxLayout();trade.addLayout(actions)
+        self.start_button=QPushButton('Start Trade');self.start_button.setProperty('primary',True);self.start_button.clicked.connect(self.start_trade);actions.addWidget(self.start_button)
+        remove=QPushButton('Remove');remove.clicked.connect(self.remove_selected);actions.addWidget(remove)
+        clear=QPushButton('Clear');clear.clicked.connect(self.clear_trade);actions.addWidget(clear);actions.addStretch()
+        QShortcut(QKeySequence(QKeySequence.StandardKey.Delete),self.trade,self.remove_selected,context=Qt.ShortcutContext.WidgetShortcut)
+        split.setStretchFactor(0,3);split.setStretchFactor(1,2);split.setSizes([820,520])
+
+        activity=QHBoxLayout();layout.addLayout(activity)
+        self.activity=QTreeWidget();self.activity.setColumnCount(4);self.activity.setHeaderLabels(('Started','Account','Task','Progress'))
+        self.activity.setRootIsDecorated(False);self.activity.setMaximumHeight(118);self.activity.setAlternatingRowColors(True)
+        for column,width in enumerate((130,130,190)):self.activity.setColumnWidth(column,width)
+        activity.addWidget(self.activity,1)
+        self.cancel_button=QPushButton('Cancel');self.cancel_button.setEnabled(False);self.cancel_button.clicked.connect(self.cancel);activity.addWidget(self.cancel_button,0,Qt.AlignmentFlag.AlignTop)
+
+        self.debounce=QTimer(self);self.debounce.setSingleShot(True);self.debounce.setInterval(200);self.debounce.timeout.connect(self.refresh_stored)
+        self.search.textChanged.connect(lambda text:self.debounce.start())
+        self.scope.currentIndexChanged.connect(lambda index:self.refresh_stored());self.account.currentIndexChanged.connect(lambda index:self.refresh_stored())
+        self.poller=QTimer(self);self.poller.timeout.connect(self.poll);self.poller.start(2500)
+
+    # ----- data -----------------------------------------------------------------------------------------------------
+    def showEvent(self,event):
+        super().showEvent(event);self.poll()
+
+    def poll(self):
+        if self.waiting or not self.isVisible():return
+        self.waiting=True;self.host.inventory_request('inventory',[self.stamps],self.received)
+
+    def received(self,result,error=''):
+        self.waiting=False
+        if not isinstance(result,dict):
+            old='unknown method' in error
+            self.count.setText('The hub on the other PC is too old for this tab; update it first.' if old else 'Could not read the inventory: '+(error or 'no answer'));return
+        changed=not self.loaded;self.loaded=True
+        for name in result.get('gone') or []:changed=True;self.files.pop(name,None);self.stamps.pop(name,None)
+        for name,(stamp,text) in (result.get('files') or {}).items():changed=True;self.files[name]=text;self.stamps[name]=stamp
+        self.jobs=result.get('jobs') or [];self.show_jobs()
+        if result.get('traders')!=self.traders or self.trader.count()==0:self.traders=list(result.get('traders') or []);self.show_traders()
+        self.mains=result.get('mains') or {};self.layout=result.get('layout') or {}
+        if isinstance(result.get('plan'),dict):self.plan_options=result['plan']
+        hidden={tuple(key) for key in result.get('hidden') or []}
+        if hidden!=self.hidden:self.hidden=hidden;changed=True
+        away={tuple(where) for where in result.get('away') or []}
+        if away!=self.away:
+            self.away=away;changed=True
+            self.checked={key:entry for key,entry in self.checked.items() if (entry[0],entry[1]) not in away}
+        if self.show_accounts() or changed:
+            self.inventory=build_inventory(self.files,self.host.account_characters)
+            # Ticks stay on what is still there, with the new amounts.
+            if self.checked:
+                present={key:entry for group in inventory_groups(self.inventory) for key,entry in self.group_entries(group,self.counts)};self.counts={}
+                self.checked={key:present[key] for key in self.checked if key in present}
+            self.refresh_stored();self.check_lines()
+        if result.get('more'):QTimer.singleShot(0,self.poll)
+        self.show_commands()
+
+    def show_accounts(self):
+        accounts=[(key,self.host.account_label(key),tuple(names)) for key,names in self.host.account_characters.items()]
+        if accounts==self.accounts_shown:return False
+        self.accounts_shown=accounts;current=self.account.currentData()
+        with QSignalBlocker(self.account):
+            self.account.clear();self.account.addItem('All accounts',None)
+            for key,label,_ in accounts:self.account.addItem(label,key)
+            self.account.setCurrentIndex(max(0,self.account.findData(current)))
+        return True
+
+    def show_traders(self):
+        current=self.trader.currentData()
+        with QSignalBlocker(self.trader):
+            self.trader.clear();self.trader.addItem('Choose a trader…' if self.traders else 'No registered traders',None)
+            for name in self.traders:self.trader.addItem(name,name)
+            self.trader.setCurrentIndex(max(0,self.trader.findData(current)))
+
+    def show_jobs(self):
+        if self.jobs==self.jobs_shown:return
+        selected={item.data(0,self.PLACES) for item in self.activity.selectedItems()}
+        self.jobs_shown=self.jobs;self.activity.clear()
+        words={'queued':'','starting':'','running':'','done':'Done','partial':'Partly done','failed':'Failed','cancelled':'Cancelled'}
+        for job in reversed(self.jobs):
+            task='Scan all characters' if job['kind']=='scan' else 'Delete '+str(job.get('items') or 0)+' item(s)' if job['kind']=='delete' else 'Organize: '+str(job.get('items') or 0)+' step(s)' if job['kind']=='move' else 'Receive '+str(job.get('items') or 0)+' item(s) from '+str(job.get('partner')) if job['kind']=='receive' else 'Trade '+str(job.get('items') or 0)+' item(s) to '+str(job.get('partner'))
+            word=words.get(job['state'],'');text=': '.join(part for part in (word,job.get('text') or '') if part)
+            if job.get('errors'):text+='  ·  '+'; '.join(job['errors'])
+            item=QTreeWidgetItem([job.get('created') or '',self.host.account_label(job['account']),task,text]);item.setData(0,self.PLACES,job['id'])
+            item.setToolTip(3,text);self.activity.addTopLevelItem(item);item.setSelected(job['id'] in selected)
+            if job['state'] in ('failed','partial'):item.setForeground(3,QColor('#f2a65a'))
+        self.cancel_button.setEnabled(any(job['state'] not in INVENTORY_FINAL for job in self.jobs))
+
+    # ----- Stored ---------------------------------------------------------------------------------------------------
+    def place_name(self,who):return INVENTORY_STORAGE_NAME if who==INVENTORY_STORAGE else who
+
+    def folder_row(self,key,name,members,where):
+        """A row that only opens: the total of its members, which are added, dragged and searched one by one."""
+        owners={group['account'] for _,group in members}
+        folder=QTreeWidgetItem([name,f"{sum(group['quantity'] for _,group in members):,}",where,
+            self.host.account_label(next(iter(owners))) if len(owners)==1 else str(len(owners))+' accounts',''])
+        folder.setData(0,self.CATEGORY,key);folder.setFlags(folder.flags()&~Qt.ItemFlag.ItemIsDragEnabled)
+        folder.setTextAlignment(1,Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter)
+        return folder
+
+    def fold_names(self,category,members,folders,tokens):
+        """Rows of one category with items of the same name behind one row, whatever prefix or suffix they carry."""
+        names={}
+        for row,group in members:names.setdefault(group['item']['base'],[]).append((row,group))
+        result=[]
+        for name,same in names.items():
+            if len(same)==1:result.append(same[0][0]);continue
+            places={(group['account'],who) for _,group in same for who,_ in group['places']}
+            where=self.place_name(next(iter(places))[1]) if len(places)==1 else str(len(places))+' places'
+            folder=self.folder_row(category+'/'+name,name,same,where)
+            colors={group['item']['rarity'] for _,group in same}
+            if len(colors)==1 and colors<=set(RARITY_COLORS):folder.setForeground(0,QColor(RARITY_COLORS[next(iter(colors))]))
+            folder.setText(4,str(len(same))+' versions; open for details');folder.setForeground(4,QColor('#8b9aab'))
+            # Searched mods lead, then what tells them apart; what they all share goes to the end.
+            texts=[row.text(4).split('  ·  ') for row,_ in same];shared=set(texts[0]).intersection(*texts[1:])
+            for (row,_),parts in zip(same,texts):row.setText(4,'  ·  '.join(matching_first(sorted(parts,key=lambda part:part in shared),tokens)))
+            folder.addChildren([row for row,_ in same]);folders.append(folder);result.append(folder)
+        return sorted(result,key=lambda row:row.text(0).lower())
+
+    # Tree rows carry only an index: Qt would convert richer Python objects stored on them.
+    def places_of(self,item):
+        index=item.data(0,self.PLACES)
+        return self.entries[index] if isinstance(index,int) and index<len(self.entries) else []
+
+    def add_entry(self,item,places,keys):
+        self.entries.append(places);self.entry_keys.append(keys);item.setData(0,self.PLACES,len(self.entries)-1)
+
+    @staticmethod
+    def group_entries(group,counts):
+        """(key, place) of a group. Equal items in one place are told apart by a running number."""
+        item=group['item'];result=[]
+        for who,quantity in group['places']:
+            base=(group['account'],who,item['model'],item['extra'],item['code'],item['blocked']);counts[base]=counts.get(base,0)+1
+            result.append((base+(counts[base],),(group['account'],who,quantity,item)))
+        return result
+
+    # ----- ticks ----------------------------------------------------------------------------------------------------
+    def entries_of(self,row):
+        """Everything a row stands for, as {key: place}; a folder stands for all rows in it."""
+        if row.data(0,self.CATEGORY):
+            found={}
+            for i in range(row.childCount()):found.update(self.entries_of(row.child(i)))
+            return found
+        index=row.data(0,self.PLACES)
+        return dict(zip(self.entry_keys[index],self.entries[index])) if isinstance(index,int) and index<len(self.entries) else {}
+
+    def set_checked(self,rows,on):
+        for row in rows:
+            for key,entry in self.entries_of(row).items():
+                if on:self.checked[key]=entry
+                else:self.checked.pop(key,None)
+        self.mark_checked()
+
+    def mark_checked(self):
+        def mark(row):
+            children=[mark(row.child(i)) for i in range(row.childCount())]
+            keys=[key for part in children for key in part] if row.data(0,self.CATEGORY) else list(self.entries_of(row))
+            on=sum(key in self.checked for key in keys)
+            row.setCheckState(0,Qt.CheckState.Unchecked if not on else Qt.CheckState.Checked if on==len(keys) else Qt.CheckState.PartiallyChecked)
+            return keys
+        with QSignalBlocker(self.stored):
+            self.visible_keys={key for i in range(self.stored.topLevelItemCount()) for key in mark(self.stored.topLevelItem(i))}
+        self.show_commands()
+
+    def box_changed(self,row,column):
+        if column==0:self.toggled=True;self.set_checked([row],row.checkState(0)==Qt.CheckState.Checked)
+
+    def row_clicked(self,row,column):
+        """The whole row of an item is its checkbox. A folder's row opens it, so a stray click cannot tick a whole category."""
+        if self.toggled:self.toggled=False;return
+        if row.data(0,self.CATEGORY):row.setExpanded(not row.isExpanded());return
+        if QApplication.keyboardModifiers()&Qt.KeyboardModifier.ShiftModifier:
+            self.set_checked([r for r in self.stored.selectedItems() if not r.data(0,self.CATEGORY)],True);return
+        self.set_checked([row],row.checkState(0)!=Qt.CheckState.Checked)
+
+    def clear_checked(self):self.checked.clear();self.mark_checked()
+
+    def all_hidden(self):
+        return bool(self.checked) and all(hidden_key(account,item) in self.hidden for account,_,_,item in self.checked.values())
+
+    def show_commands(self):
+        count=len(self.checked);unseen=sum(key not in self.visible_keys for key in self.checked)
+        for button in (self.trade_button,self.delete_button,self.hide_button):button.setEnabled(count>0)
+        self.clear_button.setVisible(count>0);self.hide_button.setText('Unhide' if self.all_hidden() else 'Hide')
+        self.checked_label.setText('' if not count else f'{count:,} selected'+(f' ({unseen:,} not shown right now)' if unseen else ''))
+
+    def trade_checked(self):
+        self.add_places(self.checked.values());self.clear_checked()
+
+    def hide_checked(self):
+        keys=[list(key) for key in dict.fromkeys(hidden_key(account,item) for account,_,_,item in self.checked.values())]
+        if not keys:return
+        hide=not self.all_hidden()
+        def done(result,error=''):
+            if isinstance(result,dict) and result.get('changed') is not None:self.clear_checked()
+            self.answered(result,error)
+        self.host.inventory_request('inventory_hide',[keys,hide],done)
+
+    def delete_checked(self):self.delete_places(self.checked.values(),lambda queued:self.clear_checked() if queued else None)
+
+    def delete_places(self,places,after):
+        items={};worn=[]
+        for account,who,quantity,item in places:
+            if item['equipped']:worn.append(item['name']);continue
+            key=(account,who,item['model'],item['extra'],item['code'],item['customized'],item['owner'])
+            if key in items:items[key]['quantity']+=quantity
+            else:items[key]={'account':account,'who':who,'quantity':quantity,**{k:item[k] for k in ('model','extra','code','name','customized','owner')}}
+        if worn:self.hint.setText('Worn items cannot be deleted: '+', '.join(dict.fromkeys(worn)))
+        if not items:return
+        items=list(items.values())
+        lines=[f"{i['quantity']:,} × {i['name']}  ({self.host.account_label(i['account'])}, {self.place_name(i['who'])})" for i in items]
+        if DeleteItemsDialog(self,lines,list(dict.fromkeys(self.host.account_label(i['account']) for i in items))).exec()!=QDialog.DialogCode.Accepted:return
+        def done(result,error=''):
+            after(isinstance(result,dict) and bool(result.get('queued')))
+            self.answered(result,error)
+        self.host.inventory_request('inventory_delete',[items],done)
+
+    def row_key(self,item):
+        if item.data(0,self.CATEGORY):return item.data(0,self.CATEGORY)
+        places=self.places_of(item)
+        return (places[0][0],places[0][3]['model'],places[0][3]['extra'],places[0][3]['code']) if places else None
+
+    def refresh_stored(self):
+        self.debounce.stop();account=self.account.currentData()
+        shown=self.inventory if self.show_hidden.isChecked() else without_characters(self.inventory,self.away)
+        groups=inventory_groups(shown,self.search.text(),self.scope.currentData(),account)
+        tree=self.stored;tree.setUpdatesEnabled(False);position=tree.verticalScrollBar().value();expanded=set(self.expanded);tree.clear();self.entries=[];self.entry_keys=[]
+        concealed=[g for g in groups if hidden_key(g['account'],g['item']) in self.hidden];counts={}
+        if concealed and not self.show_hidden.isChecked():
+            keep=[]
+            for group in groups:
+                if hidden_key(group['account'],group['item']) in self.hidden:self.group_entries(group,counts)  # keeps the running numbers
+                else:keep.append(group)
+            groups=keep
+        rows=[];categories={};total=0;tokens=search_tokens(self.search.text())
+        for group in groups:
+            item=group['item'];total+=group['quantity'];label=self.host.account_label(group['account'])
+            hidden=hidden_key(group['account'],item) in self.hidden;entries=self.group_entries(group,counts)
+            details=(['Hidden'] if hidden else [])+([item['blocked']] if item['blocked'] else [])+(['Unidentified'] if item['unidentified'] else [])+matching_first(item['details'],tokens)
+            where=self.place_name(group['places'][0][0]) if len(group['places'])==1 else str(len(group['places']))+' places'
+            row=QTreeWidgetItem([item['name'],f"{group['quantity']:,}",where,label,'  ·  '.join(details)])
+            self.add_entry(row,[entry for _,entry in entries],[key for key,_ in entries])
+            row.setTextAlignment(1,Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter)
+            row.setToolTip(4,'\n'.join(details));row.setToolTip(0,'\n'.join([item['name'],' '.join(p for p in (item['rarity'],item['type']) if p)]+details))
+            if item['rarity'] in RARITY_COLORS:row.setForeground(0,QColor(RARITY_COLORS[item['rarity']]))
+            if hidden:
+                font=row.font(0);font.setItalic(True);row.setFont(0,font)
+            if item['blocked']:row.setFlags(row.flags()&~Qt.ItemFlag.ItemIsDragEnabled);row.setForeground(4,QColor('#8b9aab'))
+            if len(group['places'])>1:
+                for key,entry in entries:
+                    child=QTreeWidgetItem(['',f'{entry[2]:,}',self.place_name(entry[1]),'','']);self.add_entry(child,[entry],[key])
+                    child.setTextAlignment(1,Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter)
+                    if item['blocked']:child.setFlags(child.flags()&~Qt.ItemFlag.ItemIsDragEnabled)
+                    row.addChild(child)
+            rows.append(row)
+            categories.setdefault(item['category'],[]).append((row,group))
+        folders=[];top=[]
+        for name in sorted(categories):
+            members=self.fold_names(name,categories[name],folders,tokens)
+            if name:
+                kinds=len({group['item']['name'] for _,group in categories[name]})
+                folder=self.folder_row(name,name,categories[name],str(kinds)+(' kind' if kinds==1 else ' kinds'));folder.addChildren(members);folders.append(folder)
+                font=folder.font(0);font.setBold(True);folder.setFont(0,font);top.append(folder)
+            else:loose=members
+        tree.addTopLevelItems(top+(loose if '' in categories else []))
+        # A search for one thing should show right away who has it.
+        few=bool(self.search.text().strip()) and len(rows)<=12
+        with QSignalBlocker(tree):
+            for row in folders+rows:
+                if row.childCount() and (few or self.row_key(row) in expanded):row.setExpanded(True)
+        self.mark_checked();tree.verticalScrollBar().setValue(position);tree.setUpdatesEnabled(True)
+        self.count.setText(f'{len(rows):,} item(s), {total:,} in total' if rows else 'Nothing found.' if any(d['places'] for d in self.inventory.values())
+                           else 'Nothing logged yet. Running bots log themselves between runs; Scan reads every character.')
+        if concealed:self.count.setText(self.count.text()+f'  ·  {len(concealed):,} hidden'+(' (shown in italics)' if self.show_hidden.isChecked() else ''))
+        away=[who for key,who in self.away if account in (None,key)]
+        if away and not self.show_hidden.isChecked():self.count.setText(self.count.text()+f'  ·  {len(away)} character(s) left out');self.count.setToolTip('Left out: '+', '.join(sorted(away)))
+        else:self.count.setToolTip('')
+        self.show_scanned(account)
+
+    def show_scanned(self,account):
+        parts=[]
+        for key,data in self.inventory.items():
+            if account and key!=account:continue
+            places=data['places'];characters=[w for w in places if w!=INVENTORY_STORAGE];missing=[n for n in data['roster'] if n not in places]
+            if not places:text='never scanned'
+            else:
+                text='chest '+(places[INVENTORY_STORAGE]['updated'][5:16] if INVENTORY_STORAGE in places else 'not read')
+                text+=', '+str(len(characters))+(' of '+str(len(data['roster'])) if data['roster'] else '')+' characters'
+                if characters:text+=' (oldest '+min(places[w]['updated'] for w in characters)[5:16]+')'
+                if missing and account:text+='; not read yet: '+', '.join(missing)
+            parts.append(self.host.account_label(key)+': '+text)
+        self.scanned.setText('Last read — '+'   |   '.join(parts) if parts else '')
+
+    def scan(self):
+        account=self.account.currentData();keys=[account] if account else list(self.host.account_characters)
+        if not keys:return
+        names=', '.join(self.host.account_label(key) for key in keys)
+        if not QtDialogs.askyesno('Scan characters','Scan every character of '+names+'?\n\nOne account at a time: a farming bot drops its current run, logs in each '
+            'character for a moment, then goes back to farming. Accounts that are not running are opened and closed again.\n\n'
+            'Accounts you are playing yourself get disconnected, so leave those out.'):return
+        self.host.inventory_request('inventory_scan',[keys],self.answered)
+
+    def edit_characters(self):
+        dialog=ListedCharactersDialog(self)
+        if dialog.exec()==QDialog.DialogCode.Accepted:self.host.inventory_request('inventory_characters',[dialog.away()],self.answered)
+
+    def organize(self):
+        if not any(d['places'] for d in self.inventory.values()):self.hint.setText('Scan the characters first.');return
+        OrganizeDialog(self).exec()
+
+    def save_plan(self,options):
+        self.plan_options=json.loads(json.dumps(options))
+        self.host.inventory_request('inventory_plan',[options],lambda result,error='':None if isinstance(result,dict) else self.hint.setText('The layout changes were not saved: '+(error or 'not accepted')))
+
+    def answered(self,result,error=''):
+        text=(result or {}).get('message') if isinstance(result,dict) else ''
+        self.hint.setText(text or error or 'The hub did not accept that.');self.poll()
+
+    # ----- Trade ----------------------------------------------------------------------------------------------------
+    def add_dragged(self):
+        """Dragging a ticked row brings everything that is ticked, any other row just the marked ones."""
+        selected=self.stored.selectedItems()
+        if any(key in self.checked for row in selected for key in self.entries_of(row)):self.trade_checked();return
+        # A place inside a selected row is already part of that row.
+        self.add_items([item for item in selected if not (item.parent() in selected and self.places_of(item.parent()))])
+
+    def add_items(self,items):self.add_places([place for tree_item in items for place in self.places_of(tree_item)])
+
+    def add_places(self,places):
+        blocked=[]
+        for account,who,quantity,item in places:
+            if item['blocked']:blocked.append(item['name']+' ('+item['blocked']+')');continue
+            key=(account,who,item['model'],item['extra'],item['code'])
+            available=available_quantity(self.inventory,account,who,item)
+            if available<1:continue
+            line=self.lines.get(key)
+            if line:line['quantity']=min(available,line['quantity']+quantity);line['available']=available
+            else:self.lines[key]={'account':account,'who':who,'item':item,'quantity':min(quantity,available),'available':available}
+        self.show_lines()
+        if blocked:self.hint.setText('Cannot be traded: '+', '.join(dict.fromkeys(blocked)))
+
+    def show_lines(self):
+        self.trade.clear();self.line_keys=list(self.lines)
+        for index,(key,line) in enumerate(self.lines.items()):
+            row=QTreeWidgetItem([line['item']['name'],'',self.host.account_label(line['account'])+' — '+self.place_name(line['who'])])
+            row.setData(0,self.PLACES,index);row.setToolTip(0,'\n'.join([line['item']['name']]+line['item']['details']))
+            if line['item']['rarity'] in RARITY_COLORS:row.setForeground(0,QColor(RARITY_COLORS[line['item']['rarity']]))
+            self.trade.addTopLevelItem(row)
+            if line['available']>1:
+                spin=QSpinBox();spin.setRange(1,line['available']);spin.setValue(line['quantity']);spin.setToolTip('of '+str(line['available']))
+                spin.valueChanged.connect(lambda value,entry=line:entry.update(quantity=value));self.trade.setItemWidget(row,1,spin)
+            else:row.setText(1,'1')
+        self.hint.setText(str(len(self.lines))+' item(s) to trade.' if self.lines else 'Drag items here from Stored, or tick them and press Trade.')
+
+    def check_lines(self):
+        """New snapshots: drop what is gone, lower what shrank."""
+        changed=False
+        for key,line in list(self.lines.items()):
+            available=available_quantity(self.inventory,line['account'],line['who'],line['item'])
+            if available==line['available']:continue
+            changed=True
+            if available<1:del self.lines[key]
+            else:line['available']=available;line['quantity']=min(line['quantity'],available)
+        if changed:self.show_lines()
+
+    def remove_selected(self):
+        for item in self.trade.selectedItems():self.lines.pop(self.line_keys[item.data(0,self.PLACES)],None)
+        self.show_lines()
+
+    def clear_trade(self):self.lines.clear();self.show_lines()
+
+    def edit_traders(self):
+        known={name for names in self.host.account_characters.values() for name in names}|{name for data in self.inventory.values() for name in data['roster']}
+        dialog=RegisteredTradersDialog(self,self.traders,known)
+        if dialog.exec()!=QDialog.DialogCode.Accepted:return
+        self.host.inventory_request('inventory_traders',[dialog.values()],self.answered)
+
+    def start_trade(self):
+        partner=self.trader.currentData()
+        if not self.lines:self.hint.setText('Drag items here from Stored first.');return
+        if not partner:self.hint.setText('Choose who to trade to. Names come from Registered Traders.');return
+        lines=list(self.lines.values());accounts=list(dict.fromkeys(line['account'] for line in lines))
+        region,language=self.district.currentData();place=self.district.currentText()+' '+str(self.district_number.value())
+        listing=[f"{line['quantity']:,} × {line['item']['name']}  ({self.host.account_label(line['account'])}, {self.place_name(line['who'])})" for line in lines]
+        if len(listing)>12:listing=listing[:12]+['… and '+str(len(listing)-12)+' more']
+        if not QtDialogs.askyesno('Start trade','Give these to '+partner+' in Great Temple of Balthazar, '+place+'?\n\n'+'\n'.join(listing)+
+            '\n\nAny character on '+partner+'\'s account can pick them up. The items are handed over as soon as they submit their side of the trade, even an empty one.\n'
+            'A farming bot on '+', '.join(self.host.account_label(key) for key in accounts)+' drops its current run and goes back to farming afterwards.'):return
+        items=[{'account':line['account'],'who':line['who'],'model':line['item']['model'],'extra':line['item']['extra'],'code':line['item']['code'],
+                'name':line['item']['name'],'quantity':line['quantity']} for line in lines]
+        def done(result,error=''):
+            if isinstance(result,dict) and result.get('queued'):self.lines.clear();self.show_lines()
+            self.answered(result,error)
+        self.host.inventory_request('inventory_trade',[partner,[region,language,self.district_number.value()],items],done)
+
+    def cancel(self):
+        waiting=[job['id'] for job in self.jobs if job['state'] not in INVENTORY_FINAL]
+        chosen=[item.data(0,self.PLACES) for item in self.activity.selectedItems() if item.data(0,self.PLACES) in waiting] or waiting[:1]
+        for identifier in chosen:self.host.inventory_request('inventory_cancel',[identifier],self.answered)
+
+
 class Desktop(QMainWindow):
     # Reuse only background controller behavior, not Tk layout or callbacks.
     step=engine.Hub.step
@@ -2697,6 +3614,10 @@ class Desktop(QMainWindow):
         footer.addStretch()
         self.notice=QLabel(status);self.notice.setWordWrap(True);outer.addWidget(self.notice)
         self.build_character_tab()
+        self.inventory_jobs=InventoryQueue(self);self.layout_run=LayoutRun(self)
+        try:self.write_traders()
+        except OSError:pass
+        self.inventory_pane=InventoryPane(self);self.tabs.addTab(self.inventory_pane,'Inventory')
         self.load_names()
         if self.broker:self.reconnect()
         self.monitor_worker=threading.Thread(target=self.monitor,daemon=True);self.monitor_worker.start()
@@ -3293,8 +4214,169 @@ class Desktop(QMainWindow):
                 'edit_account':saved(self.apply_edit_account,dict),
                 'remove_account':saved(self.apply_remove_account,str),
                 'bot_log':lambda key,lines=300:self.bot_log(key,lines) if is_row(key) and isinstance(lines,int) else False,
+                'inventory':self.inventory_snapshot,'inventory_scan':self.inventory_scan,'inventory_trade':self.inventory_trade,
+                'inventory_delete':self.inventory_delete,'inventory_hide':self.inventory_hide,'inventory_plan':self.inventory_plan,'inventory_layout':self.inventory_layout,'inventory_transfer':self.inventory_transfer,'inventory_characters':self.inventory_characters,'inventory_cancel':self.inventory_cancel,'inventory_traders':self.save_traders,
                 'check_update':lambda:self.check_update() is None,
                 'update_now':lambda:self.update_now() is None}
+
+    # ----- Inventory tab: the same handlers serve this window and a remote one ---------------------------------------
+    INVENTORY_REPLY_BYTES=1500000
+
+    def inventory_request(self,method,args,done):
+        """Run one of the handlers below for this window's own Inventory tab."""
+        try:result=self.remote_handlers()[method](*args)
+        except (OSError,TypeError,ValueError) as exc:done(None,str(exc));return
+        done(result,'')
+
+    def inventory_files(self):
+        found={}
+        try:entries=list(os.scandir(self.exe.parent/'Log'))
+        except OSError:return found
+        for entry in entries:
+            if not INVENTORY_FILE.fullmatch(entry.name):continue
+            try:info=entry.stat()
+            except OSError:continue
+            found[entry.name]=str(info.st_mtime_ns)+'-'+str(info.st_size)
+        return found
+
+    def inventory_snapshot(self,known):
+        """Snapshot files that differ from the caller's copies, plus jobs and traders. Big answers come in parts."""
+        if not isinstance(known,dict):return False
+        found=self.inventory_files();files={};size=0;more=False
+        for name in sorted(found):
+            if known.get(name)==found[name]:continue
+            if size>self.INVENTORY_REPLY_BYTES:more=True;break
+            try:text=(self.exe.parent/'Log'/name).read_text('utf-8','replace')
+            except OSError:continue
+            files[name]=[found[name],text];size+=len(text)
+        return {'files':files,'gone':[name for name in known if name not in found],'more':more,'jobs':self.inventory_jobs.summary(),
+                'traders':self.registered_traders(),'hidden':self.hidden_items(),'plan':self.settings.get('inventory_plan',{}),
+                'away':self.settings.get('inventory_away',[]),'mains':self.farming_characters(),'layout':self.layout_run.summary()}
+
+    def registered_traders(self):
+        return [name for name in self.settings.get('traders',[]) if isinstance(name,str) and CHARACTER_NAME.fullmatch(name)]
+
+    def save_traders(self,names):
+        if not isinstance(names,list) or not all(isinstance(n,str) and CHARACTER_NAME.fullmatch(n) for n in names):return False
+        self.settings['traders']=list(dict.fromkeys(names));self.save()
+        try:self.write_traders()
+        except OSError as exc:return {'message':'Saved, but the bots could not be told: '+str(exc)}
+        return {'message':str(len(self.settings['traders']))+' registered trader(s) saved. Running bots add them to their friend list.'}
+
+    def write_traders(self):
+        """Config\\traders.txt: the bots read it again every few seconds, also in the middle of a trading session."""
+        path=self.exe.parent/'Config'/'traders.txt';text=''.join(name+'\r\n' for name in self.registered_traders())
+        try:
+            if path.read_bytes()==text.encode('utf-8'):return
+        except OSError:
+            if not text:return
+        path.parent.mkdir(exist_ok=True);temp=path.with_suffix('.tmp');temp.write_bytes(text.encode('utf-8'));os.replace(temp,path)
+
+    def inventory_scan(self,keys):
+        if not isinstance(keys,list):return False
+        queued=[self.inventory_jobs.add('scan',key) for key in dict.fromkeys(k for k in keys if isinstance(k,str) and k in self.rows)
+                if not self.inventory_jobs.unfinished(key,'scan')]
+        return {'queued':queued,'message':'Scanning '+str(len(queued))+' account(s), one at a time.' if queued else 'Those accounts are already waiting for a scan.'}
+
+    def inventory_trade(self,partner,district,items):
+        """Queue one trade per account. Checked again here: the trader is registered and the items are where the last snapshot saw them."""
+        if partner not in self.registered_traders():return {'message':str(partner)+' is not a registered trader.'}
+        if not (isinstance(district,list) and len(district)==3 and all(type(n) is int for n in district)) or \
+            tuple(district[:2]) not in {(r,l) for _,r,l in INVENTORY_DISTRICTS} or not 0<=district[2]<=99:return False
+        if not isinstance(items,list) or not items:return False
+        inventory=build_inventory({name:(self.exe.parent/'Log'/name).read_text('utf-8','replace') for name in self.inventory_files()},self.account_characters)
+        accounts={}
+        for item in items:
+            if not isinstance(item,dict) or not all(isinstance(item.get(k),str) for k in ('account','who','code','name')) or \
+                not all(type(item.get(k)) is int for k in ('model','extra','quantity')) or item['quantity']<1:return False
+            key=item['account'];label=self.account_label(key)
+            if key not in self.rows:return {'message':'Unknown account: '+key}
+            if partner in inventory[key]['roster'] or partner in self.account_characters.get(key,[]):
+                return {'message':partner+' is on '+label+' itself, so that account cannot trade to them. Remove its items first.'}
+            if available_quantity(inventory,key,item['who'],item)<item['quantity']:
+                return {'message':item['name']+' is no longer where it was on '+label+'. Search again and re-add it.'}
+            accounts.setdefault(key,[]).append({k:item[k] for k in ('who','model','extra','quantity','code','name')})
+        queued=[self.inventory_jobs.add('trade',key,partner=partner,district=district,items=rows) for key,rows in accounts.items()]
+        return {'queued':queued,'message':'Trading to '+partner+' from '+str(len(queued))+' account(s), one at a time.'}
+
+    def inventory_delete(self,items):
+        """Queue one delete job per account, only for items the last snapshot really shows there."""
+        if not isinstance(items,list) or not items:return False
+        inventory=build_inventory({name:(self.exe.parent/'Log'/name).read_text('utf-8','replace') for name in self.inventory_files()},self.account_characters)
+        accounts={}
+        for item in items:
+            if not isinstance(item,dict) or not all(isinstance(item.get(k),str) for k in ('account','who','code','name','owner')) or \
+                not all(type(item.get(k)) is int for k in ('model','extra','quantity')) or type(item.get('customized')) is not bool or item['quantity']<1:return False
+            key=item['account']
+            if key not in self.rows:return {'message':'Unknown account: '+key}
+            if deletable_quantity(inventory,key,item['who'],item)<item['quantity']:
+                return {'message':item['name']+' is no longer where it was on '+self.account_label(key)+'. Nothing was deleted.'}
+            accounts.setdefault(key,[]).append({k:item[k] for k in ('who','model','extra','quantity','code','name','customized','owner')})
+        queued=[self.inventory_jobs.add('delete',key,items=rows) for key,rows in accounts.items()]
+        return {'queued':queued,'message':'Deleting on '+str(len(queued))+' account(s), one at a time.'}
+
+    def hidden_items(self):
+        return [key for key in self.settings.get('inventory_hidden',[]) if isinstance(key,list) and len(key)==4]
+
+    def inventory_hide(self,keys,hide):
+        if not isinstance(keys,list) or type(hide) is not bool or not all(isinstance(k,list) and len(k)==4 and isinstance(k[0],str) and isinstance(k[3],str)
+            and type(k[1]) is int and type(k[2]) is int for k in keys):return False
+        old=self.hidden_items();new=old+[k for k in keys if k not in old] if hide else [k for k in old if k not in keys]
+        self.settings['inventory_hidden']=new;self.save()
+        return {'changed':abs(len(new)-len(old)),'message':str(len(keys))+(' item(s) hidden. Tick Show Hidden to see them.' if hide else ' item(s) back on the list.')}
+
+    def inventory_characters(self,away):
+        if not isinstance(away,list) or not all(isinstance(w,list) and len(w)==2 and all(isinstance(x,str) for x in w) and w[1]!=INVENTORY_STORAGE for w in away):return False
+        self.settings['inventory_away']=away;self.save()
+        return {'message':str(len(away))+' character(s) left out of the list and the plan.' if away else 'All characters are on the list.'}
+
+    def inventory_plan(self,options):
+        if not valid_plan_options(options):return False
+        self.settings['inventory_plan']=options;self.save();return {'message':'Saved.'}
+
+    def farming_characters(self):return {key:self.row_character(key,'Ministerial') for key in self.account_characters}
+    def crafting_accounts(self):return {key for key in self.account_characters if self.account_record(key)['farm'] in CRAFTING_FARMS}
+
+    def inventory_now(self):
+        """The inventory as the bots last saw it, without the characters taken off the list."""
+        files={}
+        for name in self.inventory_files():
+            try:files[name]=(self.exe.parent/'Log'/name).read_text('utf-8','replace')
+            except OSError:pass
+        return without_characters(build_inventory(files,self.account_characters),{tuple(w) for w in self.settings.get('inventory_away',[])})
+
+    def inventory_layout(self,action,single=False):
+        """Start, stop or continue carrying out the Organize plan; single stops again after one round."""
+        run=self.layout_run
+        if type(single) is not bool:return False
+        if action=='stop':
+            if not run.running():return {'message':'Nothing is being organized.'}
+            run.stop();return {'message':run.data['text']}
+        if action not in ('start','continue'):return False
+        if run.running():return {'message':'The characters are already being organized.'}
+        if self.inventory_jobs.unfinished():return {'message':'Wait until the current inventory task is finished.'}
+        if action=='continue':
+            if run.data.get('state')!='stopped':return {'message':'There is nothing to continue.'}
+            run.resume();run.data['single']=single;run.save();return {'message':'Going on with organizing.'}
+        inventory=self.inventory_now();plan=plan_layout(inventory,self.farming_characters(),self.settings.get('inventory_plan',{}),{tuple(k) for k in self.hidden_items()},self.crafting_accounts())
+        guessed=sorted({self.account_label(w[0]) for w,c in plan['characters'].items() if c['used'] and not c['measured']})
+        if guessed:return {'message':'Scan '+', '.join(guessed)+' first: the bag sizes there are only estimated.'}
+        if not plan['moves']:return {'message':'Everything is already where it belongs.'}
+        run.start(plan,inventory);run.data['single']=single;run.save();return {'message':'Organizing has started.'}
+
+    def inventory_transfer(self,source,target,items):
+        """One trade between the main characters of two accounts, out of one shared chest and into the other."""
+        if source not in self.rows or target not in self.rows or source==target or not isinstance(items,list) or not items:return False
+        if self.layout_run.running() or self.inventory_jobs.unfinished():return {'message':'Wait until the current inventory task is finished.'}
+        inventory=self.inventory_now();rows=[]
+        for item in items:
+            if not isinstance(item,dict) or not all(isinstance(item.get(k),str) for k in ('code','name')) or not all(type(item.get(k)) is int for k in ('model','extra','quantity')) or item['quantity']<1:return False
+            if available_quantity(inventory,source,INVENTORY_STORAGE,item)<item['quantity']:return {'message':item['name']+' is not in the shared chest of '+self.account_label(source)+'.'}
+            rows.append({'who':INVENTORY_STORAGE,'op':'give',**{k:item[k] for k in ('model','extra','quantity','code','name')}})
+        return {'queued':self.layout_run.exchange(source,target,rows),'message':'Trading from '+self.account_label(source)+' to '+self.account_label(target)+'.'}
+
+    def inventory_cancel(self,identifier):
+        return {'message':'Cancelled.' if self.inventory_jobs.cancel(identifier) else 'That task is already finished.'}
 
     def remote_call(self,payload):
         method=payload.get('method');args=payload.get('args',[])
@@ -3698,7 +4780,7 @@ class Desktop(QMainWindow):
 
     def tick(self):
         if self.closing:return
-        self.refresh_market_prices()
+        self.refresh_market_prices();self.inventory_jobs.tick();self.layout_run.tick()
         try:
             while True:
                 name,column,value=self.monitor_events.get_nowait()
@@ -4059,6 +5141,7 @@ class RemoteDesktop(QMainWindow):
         self.log_windows={}
         self.notice=QLabel('Connecting to '+client.url+' …');self.notice.setWordWrap(True);outer.addWidget(self.notice)
         self.build_character_tab()
+        self.inventory_pane=InventoryPane(self);self.tabs.addTab(self.inventory_pane,'Inventory')
         menu=self.menuBar().addMenu('Connection')
         change=QAction('Change hub address or token…',self);change.triggered.connect(self.change_connection);menu.addAction(change)
         refresh=QAction('Refresh now',self);refresh.triggered.connect(self.poll);menu.addAction(refresh)
@@ -4082,6 +5165,15 @@ class RemoteDesktop(QMainWindow):
             except OSError as exc:self.events.put(('failed',(method,str(exc),done)))
         threading.Thread(target=work,daemon=True).start()
 
+    def inventory_request(self,method,args,done):
+        """A quiet call for the Inventory tab: it polls, so it must not touch the notice line."""
+        def work():
+            try:
+                answer=self.client.call(method,*args)
+                self.events.put(('inventory',(done,answer.get('result'),'' if answer.get('ok') else 'The hub did not accept that.')))
+            except OSError as exc:self.events.put(('inventory',(done,None,str(exc))))
+        threading.Thread(target=work,daemon=True).start()
+
     def drain(self):
         while True:
             try:kind,value=self.events.get_nowait()
@@ -4100,6 +5192,8 @@ class RemoteDesktop(QMainWindow):
                 if messages:QMessageBox.information(self,'Encounter Hub — '+self.place,'\n\n'.join(messages))
                 if done:done(result)
                 QTimer.singleShot(250,self.poll)
+            elif kind=='inventory':
+                done,result,error=value;done(result,error)
             elif kind=='failed':
                 method,error,done=value
                 self.notice.setText('Could not send to the '+self.place.lower()+': '+error);self.set_link(False,error)
@@ -4244,6 +5338,8 @@ class RemoteDesktop(QMainWindow):
                               'the hub there restarts.'):self.call('update_now')
 
     def account_label(self,key):return self.state.get('accounts',{}).get(key) or key
+    def farming_characters(self):return dict(self.inventory_pane.mains)
+    def crafting_accounts(self):return {row['key'] for row in self.state.get('rows',[]) if (row.get('farm') or {}).get('value') in CRAFTING_FARMS}
 
     # ----- dialogs: the same windows as the local hub, saved on the remote hub --------------------------------------
     def remote_settings(self):return self.state.get('settings',{})
