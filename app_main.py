@@ -13,7 +13,7 @@ import time
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
-VERSION = '2.8.0'
+VERSION = '2.8.1'
 
 
 def command_action(command, buttons):
@@ -620,7 +620,8 @@ class Hub:
                     action,name,s,command=self.requests.get_nowait()
                     if self.sessions.get(name) is not s:continue
                     if action=='stop':
-                        s.update(pending=None,stopping=True,stop_phase='bot')
+                        # A stop also cancels a pending automatic relaunch.
+                        s.update(pending=None,stopping=True,stop_phase='bot',auto_restart=False,auto_restart_at=None)
                         try:s['process'].terminate()
                         except OSError as exc:self.report(name,'command','Stop failed: '+str(exc))
                     elif action=='option' and not s['stopping']:
@@ -728,7 +729,9 @@ class Hub:
         if not h:
             if time.monotonic()>s['deadline']:self.report(name,'status','No bot window; inspect manually')
             return
-        if s['controls'] is None:
+        # The bot titles its window before adding the character list and Start button, so a list read
+        # while it is still opening can be incomplete: read it again on every pass until the bot started.
+        if s['controls'] is None or s['phase']!='done':
             all_children=self.native.children(h)
             # Cache only the three command buttons and combo boxes.
             captions={'Start','Starting bot...','Pause','Resume','Waiting for pause...','Force pause now',

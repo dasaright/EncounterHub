@@ -51,14 +51,19 @@ def ensure():
 
 
 class RemoteProcess:
-    def __init__(self,broker,identifier,pid):self.broker=broker;self.identifier=identifier;self.pid=pid
-    def poll(self):return self.broker.call('poll',identifier=self.identifier)
-    def terminate(self):return self.broker.call('stopbot',identifier=self.identifier)
-    def shutdown(self):return self.broker.call('shutdown',identifier=self.identifier)
-    def members(self):return self.broker.call('members',identifier=self.identifier)
-    def games(self):return self.broker.call('games',identifier=self.identifier)
+    # Once released, the supervisor no longer knows the identifier: answer as an exited process instead of
+    # asking it, because the hub keeps the session while it waits to relaunch the bot.
+    def __init__(self,broker,identifier,pid):self.broker=broker;self.identifier=identifier;self.pid=pid;self.released=False
+    def poll(self):return 0 if self.released else self.broker.call('poll',identifier=self.identifier)
+    def terminate(self):return None if self.released else self.broker.call('stopbot',identifier=self.identifier)
+    def shutdown(self):return None if self.released else self.broker.call('shutdown',identifier=self.identifier)
+    def members(self):return [] if self.released else self.broker.call('members',identifier=self.identifier)
+    def games(self):return [] if self.released else self.broker.call('games',identifier=self.identifier)
     def close(self):pass  # Lifetime belongs to the supervisor, not a GUI handle.
-    def release(self):return self.broker.call('release',identifier=self.identifier)
+    def release(self):
+        self.released=True  # set first: the window's thread may ask while the supervisor forgets it
+        try:return self.broker.call('release',identifier=self.identifier)
+        except Exception:self.released=False;raise
 
 
 def serve(endpoint_path=ENDPOINT):
