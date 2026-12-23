@@ -891,6 +891,7 @@ EndFunc   ;==>AddOns_GetEmptyInventorySlot
 ;                  - Uses AddOns_GetEmptySlot() per pane; first match wins by chosen direction.
 ; Related........: AddOns_GetEmptySlot, AddOns_GetEmptyStorageSlotCount, Item_GetBagPtr
 ; ===============================================================================================================================
+Global $g_i_StoragePanes = 14, $g_i_StorageLastPane = 0
 Func AddOns_GetEmptyStorageSlot($a_b_FrontToBack = True)
     Local $l_ai_StorageSlot[] = [0, 0]
     Local $l_ai_BagList[] = [ _
@@ -915,9 +916,11 @@ Func AddOns_GetEmptyStorageSlot($a_b_FrontToBack = True)
     EndIf
 
     For $i = $l_i_Start To $l_i_End Step $l_i_Step
+        If $l_ai_BagList[$i] >= $GC_I_INVENTORY_STORAGE1 + AddOns_StoragePanes() Then ContinueLoop
         Local $l_p_Storage = Item_GetBagPtr($l_ai_BagList[$i])
         If $l_p_Storage = 0 Then ContinueLoop
 
+        $g_i_StorageLastPane = $l_ai_BagList[$i] - $GC_I_INVENTORY_STORAGE1
         Local $l_i_Slot = AddOns_GetEmptySlot($l_p_Storage, $a_b_FrontToBack)
         If $l_i_Slot <> 0 Then
             $l_ai_StorageSlot[0] = $l_ai_BagList[$i]
@@ -928,6 +931,12 @@ Func AddOns_GetEmptyStorageSlot($a_b_FrontToBack = True)
 
     Return $l_ai_StorageSlot
 EndFunc   ;==>AddOns_GetEmptyStorageSlot
+
+; How many tabs of the shared chest take items. The game also lists a tab that is not unlocked, and never moves anything
+; into it: AddOns_DepositTimeout notices that and leaves the tab out for as long as the bot runs.
+Func AddOns_StoragePanes()
+    Return $g_i_StoragePanes
+EndFunc   ;==>AddOns_StoragePanes
 
 ; #FUNCTION# ====================================================================================================================
 ; Name...........: AddOns_GetEmptyInventorySlotCount
@@ -963,6 +972,7 @@ EndFunc   ;==>AddOns_GetEmptyInventorySlotCount
 
 ; #FUNCTION# ====================================================================================================================
 ; Name...........: AddOns_GetEmptyStorageSlotCount
+; Remarks........: Tabs the account has not unlocked are left out, see AddOns_StoragePanes
 ; Description....: Counts free slots across all storage panes.
 ; Syntax.........: AddOns_GetEmptyStorageSlotCount ( )
 ; Parameters.....: None
@@ -984,7 +994,7 @@ Func AddOns_GetEmptyStorageSlotCount()
     ]
     
     Local $l_p_Storage
-    For $i = 0 To UBound($l_ai_BagList) - 1
+    For $i = 0 To AddOns_StoragePanes() - 1
         $l_p_Storage = Item_GetBagPtr($l_ai_BagList[$i])
         If $l_p_Storage <> 0 Then
             $l_i_EmptySlots += (Memory_Read($l_p_Storage + 0x20, "long") - Memory_Read($l_p_Storage + 0x10, "dword"))
@@ -1637,6 +1647,13 @@ EndFunc   ;==>AddOns_DepositItemsToStorage
 
 ; A deposit move was not confirmed in time: say so instead of stopping silently, and still post what did get stored.
 Func AddOns_DepositTimeout($a_i_ModelID)
+    If $g_i_StorageLastPane >= 4 And Item_GetBagInfo($GC_I_INVENTORY_STORAGE1 + $g_i_StorageLastPane, "ItemCount") = 0 Then
+        AddOns_Out("[INFO] Chest tab " & ($g_i_StorageLastPane + 1) & " is not unlocked; the other tabs are full")
+        $g_i_StoragePanes = $g_i_StorageLastPane
+        $g_i_StorageLastPane = 0
+        If StoreNotify_Enabled() Then StoreNotify_Flush()
+        Return False
+    EndIf
     AddOns_Out("[WARN] Moving item model " & $a_i_ModelID & " to storage was not confirmed; it stays in the bags for the next visit")
     If StoreNotify_Enabled() Then StoreNotify_Flush()
     Return False

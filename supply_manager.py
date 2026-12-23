@@ -944,8 +944,8 @@ def plan_layout(inventory, mains, options=None, hidden=(), crafters=()):
     for account, data in inventory.items():
         for who, place in data["places"].items():
             where, chest = (account, who), who == INVENTORY_STORAGE
-            main = who == mains.get(account)
-            used = use.get(where, not main) if not chest else False
+            main = who == mains.get(account) and use.get(where) is not False  # an ignored main character is not emptied
+            used = use.get(where, who != mains.get(account)) if not chest else False
             fixed = before = 0
             for row in place["rows"]:
                 if not (8 <= row[0] <= 21 if chest else 1 <= row[0] <= 4):
@@ -1202,6 +1202,8 @@ class LayoutState:
         return sum(self.places[where]["stacks"].get(key, ())) if where in self.places else 0
 
     def wants(self, where, key):
+        if list(where) in self.goal.get("loose", ()) and key not in self.goal["places"][where[0]][where[1]]:
+            return self.has(where, key)  # not part of the plan: stays there
         return self.goal["places"].get(where[0], {}).get(where[1], {}).get(key, 0)
 
     def missing(self):
@@ -1381,19 +1383,24 @@ def _trades(state, only_with_room):
 def open_space_goal(inventory, mains, options=None, hidden=(), crafters=(), low=15, every=False):
     """Stacks of nearly full shared chests -> free slots of the storage characters, without rearranging anything else.
 
-    A chest with fewer than low free slots (every: any chest) gives what fits to the characters of its own account; if it is
-    still low, characters of other accounts take some too, and at last the chests of other accounts that have plenty of room. Returns {"goal", "slots" freed, "open": {account: (free chest
-    slots, open character slots)}}; the goal is what LayoutRun carries out and holds only the places involved."""
-    use = {(a, w): on for a, w, on in (options or {}).get("use", [])}
+    every is the Organize button: whatever lies loose in any chest or on a main character goes to a character that already
+    collects it, on any account, and what has no such home into open slots of its own account. Without it only a chest with
+    fewer than low free slots gives what fits to the characters of its own account. If a chest is then still low, characters of other accounts take some too, and at last the chests of other accounts that have plenty of room. Returns {"goal", "slots" freed, "open": {account: (free chest
+    slots, open character slots)}, "moves": [(kind, from, to, quantity, stacks)]}; the goal is what LayoutRun carries out and holds only the places involved."""
+    options = options or {}
+    use = {(a, w): on for a, w, on in options.get("use", [])}
+    pinned = {(theme, tuple(where)) for theme, places in options.get("pins", {}).items() for where in places}
+    homes = options.get("homes", {})
     hidden, crafters = set(hidden), set(crafters)
+    loose = [(a, w) for a, w in mains.items() if every and use.get((a, w), True) and w in inventory.get(a, {"places": {}})["places"]]
     goal = {"kinds": {}, "places": {}, "mains": dict(mains), "hidden": [list(h) for h in hidden], "crafters": sorted(crafters)}
     items = {}
     for account, data in inventory.items():
         if INVENTORY_STORAGE not in data["places"]:
             continue
         for who, place in data["places"].items():
-            if who != INVENTORY_STORAGE and (who == mains.get(account) or not use.get((account, who), True) or not place.get("slots")):
-                continue  # main characters stay out of it: what they pick up while farming is none of this
+            if who != INVENTORY_STORAGE and (account, who) not in loose and (who == mains.get(account) or not use.get((account, who), True) or not place.get("slots")):
+                continue  # by itself it leaves the main characters out: what they pick up while farming is none of this
             goal["places"].setdefault(account, {})[who] = {}
             for row in place["rows"]:
                 item = describe_item(row)
@@ -1403,16 +1410,31 @@ def open_space_goal(inventory, mains, options=None, hidden=(), crafters=(), low=
     state = LayoutState(inventory, goal)
     for (account, who), place in state.places.items():
         goal["places"][account][who] = {key: sum(stacks) for key, stacks in place["stacks"].items() if stacks}
-    takers = [w for w in state.places if w[1] != INVENTORY_STORAGE]
+    takers = [w for w in state.places if w[1] != INVENTORY_STORAGE and w not in loose]
     opened = {account: (state.places[account, INVENTORY_STORAGE]["free"], sum(max(0, state.places[w]["free"]) for w in takers if w[0] == account)) for account in goal["places"]}
     themes = {w: {item_theme(items[key])[0] for key, stacks in state.places[w]["stacks"].items() if stacks} for w in state.places}
-    involved, changed, freed = set(), set(), 0
+    involved, changed, moves = set(), set(), []
+    theme_of = {key: item_theme(item)[0] for key, item in items.items()}
+    collects = {}  # slots of each theme on every storage character, before anything moves
+    for where in takers:
+        for key, stacks in state.places[where]["stacks"].items():
+            collects[where, theme_of[key]] = collects.get((where, theme_of[key]), 0) + len(stacks)
 
-    def best(chest, targets, limit):
-        """The move that keeps equal and similar items together: (chest, key, target, quantity, stacks)."""
+    def at_home(key, target):
+        """The character already collects this item: a full stack of it, or several slots of its kind."""
+        kind = goal["kinds"][key]
+        return ((theme_of[key], target) in pinned or collects.get((target, theme_of[key]), 0) >= 5
+                or kind["stack"] > 1 and state.has(target, key) >= kind["stack"])
+
+    def best(chest, targets, limit, fitting=False):
+        """The move that keeps equal and similar items together: (rank, key, target, quantity, stacks)."""
         found = None
         for key, stacks in state.places[chest]["stacks"].items():
+            if chest in loose and state.places[chest]["packed"].get(key):
+                continue  # equipment packs stay as they are
             for target in targets if stacks else ():
+                if fitting and not at_home(key, target):
+                    continue
                 if hidden_key(target[0], items[key]) in hidden or target[0] in crafters and items[key]["type"] == "Material":
                     continue  # it could never leave that account's bags again
                 room, count, quantity = state.room(target, key, max(25, low + 10) if target[1] == INVENTORY_STORAGE else 0), 0, 0
@@ -1422,34 +1444,49 @@ def open_space_goal(inventory, mains, options=None, hidden=(), crafters=(), low=
                     count, quantity = count + 1, quantity + stack
                 if not count:
                     continue
-                rank = (state.has(target, key) > 0, item_theme(items[key])[0] in themes[target], count, quantity)
+                rank = (state.has(target, key) > 0, theme_of[key] in themes[target], count, quantity)
+                if fitting:
+                    theme = theme_of[key]
+                    rank = (homes.get(theme) == target[0], (theme, target) in pinned, target[0] == chest[0], collects.get((target, theme), 0), count, quantity)
                 if found is None or rank > found[0]:
                     found = (rank, key, target, quantity, count)
         return found
 
+    def move_out(source, targets, limit, going=lambda: True, fitting=False):
+        while going():
+            move = best(source, targets, limit(), fitting)
+            if not move:
+                break
+            _, key, target, quantity, count = move
+            state.take(source, key, quantity)
+            state.add(target, key, quantity)
+            for where, change in ((source, -quantity), (target, quantity)):
+                wanted = goal["places"][where[0]][where[1]]
+                wanted[key] = wanted.get(key, 0) + change
+            themes[target].add(theme_of[key])
+            involved.update((source, target, (source[0], INVENTORY_STORAGE), (target[0], INVENTORY_STORAGE)))
+            changed.add(key)
+            moves.append((key, source, target, quantity, count))
+
+    if every:  # good homes first, for everything, before other things take the room
+        for account in list(goal["places"]):
+            fits = sorted(w for w in takers if w[0] == account or state.places[w[0], INVENTORY_STORAGE]["free"] >= CHEST_RESERVE)
+            for source in [w for w in loose if w[0] == account] + [(account, INVENTORY_STORAGE)]:
+                move_out(source, fits, lambda: 999, fitting=True)
+        for source in loose:
+            if source[0] in goal["places"]:
+                move_out(source, sorted(w for w in takers if w[0] == source[0]), lambda: 999)
     for account in list(goal["places"]):
         chest = (account, INVENTORY_STORAGE)
         others = [w for w in takers if w[0] != account and state.places[w[0], INVENTORY_STORAGE]["free"] >= CHEST_RESERVE]
         chests = sorted((w for w in state.places if w[1] == INVENTORY_STORAGE and w != chest), key=lambda w: -state.places[w]["free"])[:1]
         for own, targets in ((True, sorted(w for w in takers if w[0] == account)), (False, sorted(others)), (False, chests)):
-            while (every and own) or state.places[chest]["free"] < low:
-                move = best(chest, targets, 999 if own else low - state.places[chest]["free"])
-                if not move:
-                    break
-                _, key, target, quantity, count = move
-                state.take(chest, key, quantity)
-                state.add(target, key, quantity)
-                for where, change in ((chest, -quantity), (target, quantity)):
-                    wanted = goal["places"][where[0]][where[1]]
-                    wanted[key] = wanted.get(key, 0) + change
-                themes[target].add(item_theme(items[key])[0])
-                involved |= {chest, target, (target[0], INVENTORY_STORAGE)}
-                changed.add(key)
-                freed += count
-    # Of a chest only the kinds that move matter: the bots go on using the rest.
-    goal["places"] = {a: {w: {k: n for k, n in wanted.items() if w != INVENTORY_STORAGE or k in changed} for w, wanted in places.items() if (a, w) in involved}
+            move_out(chest, targets, lambda: 999 if own else low - state.places[chest]["free"], lambda: (every and own) or state.places[chest]["free"] < low)
+    # Of a chest or a main character only the kinds that move matter: the bots go on using the rest.
+    goal["loose"] = [list(w) for w in loose if w in involved]
+    goal["places"] = {a: {w: {k: n for k, n in wanted.items() if w != INVENTORY_STORAGE and (a, w) not in loose or k in changed} for w, wanted in places.items() if (a, w) in involved}
                       for a, places in goal["places"].items() if any(w[0] == a for w in involved)}
-    return {"goal": goal, "slots": freed, "open": opened}
+    return {"goal": goal, "slots": sum(move[4] for move in moves), "open": opened, "moves": moves}
 
 
 # ----- Trade requests by whisper: "Trade me 7 pie" ----------------------------------------------------------------------
