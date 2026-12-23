@@ -2392,7 +2392,7 @@ class TableAdapter:
         item=self.desktop.table.item(row,index)
         if value is None:return item.text() if item else ''
         if not item:item=QTableWidgetItem();self.desktop.table.setItem(row,index,item)
-        item.setText(str(value));return str(value)
+        item.setText(str(value));item.setToolTip(str(value) if column in ('status','command') else '');return str(value)
 
 class EditAccountDialog(QDialog):
     """Edit the shared Guild Wars login used by every character on one account."""
@@ -2540,6 +2540,51 @@ def bot_log_state(path):
         match=re.search(r'Starting run #(\d+)',line)
         if match:run=int(match.group(1))
     return state,run,last
+
+
+# What the three buttons of a bot window say about it: (state, text for the Command column).
+BUTTON_STATES=(('Stop Trade Mode','trade','In Trade Mode'),('Stop Opening','opening','Opening lockboxes'),('Waiting for restart...','restarting','Waiting for restart'),
+    ('Waiting to resume...','resuming','Waiting to resume'),('Force pause now','pausing','Pausing after current run'),('Waiting for pause...','pausing','Pausing after current run'),
+    ('Resume','paused','Paused'),('Pause','running','Running'))
+ACTIVITY_NOISE=re.compile(r'registered trader|PID:|E-Mail|Posted |Deleted |Whispered|Trade request|Foes to spike|Superior ID kits|Listening for|Quote for|Crafted totals|Moving item model|'
+    r'Rendering settings|Loading settings|Will (pause|resume)|\[INIT\] Character:|is not unlocked|Invited |Ignored a trade',re.I)
+QUIET_MINUTES=15
+
+
+def bot_activity(path,state='',now=None):
+    """What a running bot is doing, from the end of its log: 'Run #14 · Preparing to spike foes'; '' without a log."""
+    try:
+        with open(path,'rb') as handle:
+            handle.seek(0,2);size=handle.tell();handle.seek(max(0,size-32768));lines=handle.read().decode('utf-8','replace').splitlines()
+        quiet=((time.time() if now is None else now)-os.path.getmtime(path))/60
+    except OSError:return ''
+    if state=='paused':return 'Paused'
+    if state=='trade':return 'Trade Mode'
+    if state=='opening':return 'Opening lockboxes'
+    run=last=item=reason='';waiting=''
+    for line in lines:
+        match=re.match(r'\[[\d:]+\] \[(\w+)\] (.*)',line)
+        if not match or ACTIVITY_NOISE.search(line):continue
+        tag,text=match.groups();text=text.strip()
+        begun=re.search(r'Starting run #(\d+)',text)
+        if begun or 'Launching account' in text:item=reason=waiting=''
+        if begun:run=begun.group(1)
+        if tag=='CRAFT':
+            now_at=re.match(r'== (.+?) \((\d+ of \d+)\)',text);stored=re.match(r'The stored materials make ([\d,]+) (.+?); ',text)
+            if now_at:item=now_at.group(1)+' ('+now_at.group(2)+')';last='Working on '+item;continue
+            if stored:item=stored.group(2);last='Crafting '+stored.group(1)+' '+item+' from stored materials';continue
+            done=re.match(r'Finished: (.+?)\. Crafted ',text);wait=re.search(r'next run at (\S+(?: [AP]M)?)',text)
+            if done:reason=re.sub(r' \(.*','',done.group(1))
+            if wait:waiting='Waiting until '+wait.group(1)+(' ('+reason+')' if reason else '');continue
+            if text.startswith(('Crafting ','Argus pays')) or ': profit ' in text:continue
+        npc=re.match(r'Talking to (\w+)',text) if tag=='SUPPLY' else None
+        if npc:last=('Selling ectos' if not item else 'Buying materials for '+item) if npc.group(1) in ('Shad','Argus') else 'Crafting '+(item or 'consumables');continue
+        last={'WARN':'Warning: ','ERR':'Problem: '}.get(tag,'')+text
+    if waiting:return waiting
+    text=last if not run or last.startswith('Starting run') else 'Run #'+run+' · '+last
+    if state=='pausing':text+=' · pauses after this run'
+    if quiet>=QUIET_MINUTES:text+=f' · nothing new for {int(quiet)} min'
+    return text
 
 
 class RemoteServer:
@@ -2819,6 +2864,14 @@ class LayoutRun:
         left=LayoutState(inventory,goal).missing()
         self.data=dict(goal=goal,state='running',text='Starting',round=0,jobs=[],left=left,total=left,before=None,auto=auto);self.save()
 
+    def survey(self,single=False):
+        """First an inventory of every account; the layout is worked out from what it finds."""
+        self.data=dict(goal={},state='running',scan=True,text='',round=0,jobs=[],left=0,total=0,before=None,auto=False,single=single);self.scan()
+
+    def scan(self):
+        desktop=self.desktop;self.data['jobs']=[desktop.inventory_jobs.add('scan',key) for key in desktop.account_characters if key in desktop.rows]
+        self.set('running','Taking inventory of every character')
+
     def resume(self):self.data.update(before=None,jobs=[]);self.set('running','Going on')
 
     def stop(self,text='Stopped. Continue picks up from where it is.'):
@@ -2846,6 +2899,11 @@ class LayoutRun:
         mine=[job for job in jobs.jobs if job['id'] in self.round_jobs()]
         bad=next((job for job in mine if job['state'] in ('failed','cancelled') and not job.get('release_at')),None)
         if bad:self.set('stopped',self.desktop.account_label(bad['account'])+': '+bad['text']+('. '+'; '.join(bad['errors']) if bad['errors'] else '')+'. Continue tries again.');return
+        if self.data.get('scan'):
+            if not mine:self.scan();return
+            single=self.data.get('single',False);text=self.desktop.start_layout(single)
+            if text:self.set('done' if not text.startswith('Scan ') else 'stopped',text)
+            return
         if self.data.get('single') and self.round_jobs():self.data['single']=False;self.set('stopped',f"Round {self.data['round']} is finished. Continue goes on with the next one.");return
         state=LayoutState(self.desktop.inventory_now(),self.data['goal']);left=state.missing();seen=self.data.get('before')
         now=json.dumps(sorted([*where,key,sum(q)] for where,place in state.places.items() for key,q in place['stacks'].items()))
@@ -3022,13 +3080,54 @@ class ListedCharactersDialog(QDialog):
     def away(self):return [where for i,where in enumerate(self.wheres) if self.list.item(i).checkState()!=Qt.CheckState.Checked]
 
 
+class IgnoredCharactersDialog(QDialog):
+    """Characters that Organize and Defrag Organize leave alone: nothing is put on them and nothing is taken from them."""
+    def __init__(self,pane):
+        super().__init__(pane);self.pane=pane;self.setWindowTitle('Ignore Character Organization');self.resize(460,480);layout=QVBoxLayout(self)
+        self.ignored={tuple(u[:2]) for u in pane.plan_options.get('use',[]) if not u[2]}|set(pane.away);self.everyone=[]
+        for account,names in pane.host.account_characters.items():
+            data=pane.inventory.get(account,{'places':{},'roster':[]})
+            for who in sorted((set(data['places'])|set(data['roster'])|set(names))-{INVENTORY_STORAGE},key=str.lower):self.everyone.append((account,who))
+        self.ignored&=set(self.everyone)
+        text=QLabel('Organize and Defrag Organize leave these characters alone. Every other character, new ones too, is used for storage; the main characters are only emptied.')
+        text.setWordWrap(True);layout.addWidget(text)
+        bar=QHBoxLayout();layout.addLayout(bar);self.choice=QComboBox();bar.addWidget(self.choice,1)
+        self.add_button=QPushButton('Add');self.add_button.clicked.connect(self.add);bar.addWidget(self.add_button)
+        self.list=QListWidget();self.list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection);layout.addWidget(self.list,1)
+        buttons=QHBoxLayout();layout.addLayout(buttons)
+        self.remove_button=QPushButton('Remove');self.remove_button.setToolTip('Use the selected characters for organizing again');self.remove_button.clicked.connect(self.remove);buttons.addWidget(self.remove_button);buttons.addStretch()
+        save=QPushButton('Save');save.setProperty('primary',True);save.clicked.connect(self.accept);buttons.addWidget(save)
+        cancel=QPushButton('Cancel');cancel.clicked.connect(self.reject);buttons.addWidget(cancel);self.refresh()
+
+    def refresh(self):
+        self.choice.clear();self.list.clear()
+        for where in self.everyone:
+            name=self.pane.host.account_label(where[0])+' — '+where[1]
+            if where not in self.ignored:self.choice.addItem(name,list(where));continue
+            item=QListWidgetItem(name+('  (also off the Stored list)' if where in self.pane.away else ''));item.setData(Qt.ItemDataRole.UserRole,list(where));self.list.addItem(item)
+        self.add_button.setEnabled(self.choice.count()>0);self.remove_button.setEnabled(self.list.count()>0)
+
+    def add(self):
+        if self.choice.currentData():self.ignored.add(tuple(self.choice.currentData()));self.refresh()
+
+    def remove(self):
+        self.ignored-={tuple(item.data(Qt.ItemDataRole.UserRole)) for item in self.list.selectedItems()};self.refresh()
+
+    def options(self):
+        """The plan's settings with this list in them; whoever left it goes back to the usual rule."""
+        options=json.loads(json.dumps(self.pane.plan_options));listed=[u for u in options.get('use',[]) if u[2] and tuple(u[:2]) not in self.ignored]
+        options['use']=listed+[[*where,False] for where in self.everyone if where in self.ignored];return options
+
+    def away(self):return [list(where) for where in sorted(self.pane.away) if where in self.ignored or where not in self.everyone]
+
+
 class OrganizeDialog(QDialog):
     """Preview of who should hold what. Edits only change the plan (kept by the hub); nothing moves in the game."""
     WHERE=Qt.ItemDataRole.UserRole
     THEME=Qt.ItemDataRole.UserRole+1
 
     def __init__(self,pane):
-        super().__init__(pane);self.pane=pane;self.setWindowTitle('Organize — preview');self.resize(1080,740)
+        super().__init__(pane);self.pane=pane;self.setWindowTitle('Defrag Organize — preview');self.resize(1080,740)
         self.options=json.loads(json.dumps(pane.plan_options));self.wheres=[];self.inventory=without_characters(pane.inventory,pane.away)
         layout=QVBoxLayout(self)
         self.message='';self.run_text='';self.progress=QLabel('');self.progress.setWordWrap(True);self.progress.setStyleSheet('color:#4fd1b5;');layout.addWidget(self.progress)
@@ -3053,14 +3152,12 @@ class OrganizeDialog(QDialog):
         self.auto=QCheckBox('Store by itself when a chest has fewer free slots than');self.auto.setChecked(bool(pane.spaces));spaces.addWidget(self.auto)
         self.limit=QSpinBox();self.limit.setRange(1,100);self.limit.setValue(pane.spaces or 15);spaces.addWidget(self.limit)
         self.auto.toggled.connect(self.change_spaces);self.limit.editingFinished.connect(self.change_spaces)
-        self.spaces_button=QPushButton('Use Open Spaces');self.spaces_button.setToolTip('Put stacks from the shared chests into free slots of the storage characters, without rearranging anything else')
-        self.spaces_button.clicked.connect(self.use_spaces);spaces.addWidget(self.spaces_button)
         buttons=QHBoxLayout();layout.addLayout(buttons)
         reset=QPushButton('Reset my changes');reset.clicked.connect(self.reset);buttons.addWidget(reset);buttons.addStretch()
         self.delete_button=QPushButton('Delete Marked…');self.delete_button.clicked.connect(self.delete_marked);buttons.addWidget(self.delete_button)
         self.stop_button=QPushButton('Stop');self.stop_button.clicked.connect(lambda:self.command('stop'));buttons.addWidget(self.stop_button)
         self.continue_button=QPushButton('Continue');self.continue_button.clicked.connect(lambda:self.command('continue'));buttons.addWidget(self.continue_button)
-        self.start_button=QPushButton('Start…');self.start_button.setToolTip('Let the bots carry this layout out (asks first)');self.start_button.clicked.connect(self.start);buttons.addWidget(self.start_button)
+        self.start_button=QPushButton('Start…');self.start_button.setToolTip('Take inventory of every character, then let the bots carry the layout out (asks first)');self.start_button.clicked.connect(self.start);buttons.addWidget(self.start_button)
         close=QPushButton('Close');close.clicked.connect(self.accept);buttons.addWidget(close)
         self.timer=QTimer(self);self.timer.timeout.connect(self.show_progress);self.timer.start(1000);self.show_progress()
         self.tree.itemChanged.connect(self.use_changed);self.tree.itemSelectionChanged.connect(self.show_target)
@@ -3169,20 +3266,16 @@ class OrganizeDialog(QDialog):
         if limit==self.pane.spaces:return
         self.pane.spaces=limit;self.pane.host.inventory_request('inventory_spaces',[limit],lambda result,error='':None);self.refresh()
 
-    def use_spaces(self):
-        if not self.found['slots']:self.message='Nothing in the shared chests fits into the open spaces.';self.show_progress();return
-        if QtDialogs.askyesno('Use open spaces',f"Store {self.found['slots']} stack(s) from the shared chests in free slots of the storage characters?\n\nBots that farm drop their run for it and go on afterwards."):self.command('spaces')
-
     def start(self):
         moves=self.plan['moves'];trades=sum(m['trade'] for m in moves)
-        if not moves:self.message='Everything is already where it belongs.';self.show_progress();return
-        if QtDialogs.askyesno('Organize characters',f"Let the bots carry this layout out? {len(moves)-trades:,} moves inside accounts and {trades:,} between them.\n\n"
-            'Bots that farm drop their run for each step and go on afterwards. You can stop at any time; items then stay where they are.'):self.command('start')
+        if QtDialogs.askyesno('Defrag Organize',f"Take inventory of every character, then rearrange all of them? As last seen that is {len(moves)-trades:,} moves inside accounts and {trades:,} between them; "
+            'what the inventory finds decides.\n\nEvery account is used, one after the other for the inventory. Accounts you are playing yourself get disconnected. Bots that farm drop their run for each step and go on afterwards. You can stop at any time; items then stay where they are.'):self.command('start')
 
     def use_changed(self,item,column):
         if column or item.data(0,self.THEME) or item.data(0,self.WHERE)<0:return
         where=self.wheres[item.data(0,self.WHERE)];on=item.checkState(0)==Qt.CheckState.Checked
-        self.options['use']=[u for u in self.options.get('use',[]) if tuple(u[:2])!=where]+[[*where,on]]
+        # An unticked main character is just emptied again; other characters get on the ignored list.
+        self.options['use']=[u for u in self.options.get('use',[]) if tuple(u[:2])!=where]+([[*where,on]] if on or self.pane.host.farming_characters().get(where[0])!=where[1] else [])
         QTimer.singleShot(0,self.changed)  # not while the tree is still telling us about the tick
 
     def change_target(self):
@@ -3226,10 +3319,15 @@ class InventoryPane(QWidget):
         left=QWidget();split.addWidget(left);stored=QVBoxLayout(left);stored.setContentsMargins(0,0,8,0)
         head=QHBoxLayout();stored.addLayout(head)
         title=QLabel('Stored');title.setStyleSheet('font-size:18px;font-weight:600;');head.addWidget(title);head.addStretch()
-        self.organize_button=QPushButton('Organize');self.organize_button.setToolTip('Preview which character should hold what; moves nothing')
+        self.organize_button=QPushButton('Organize');self.organize_button.setToolTip('Quick: put loose items from the shared chests and main characters on characters that already collect them, then into open spaces (asks first)')
         self.organize_button.clicked.connect(self.organize);head.addWidget(self.organize_button)
+        self.defrag_button=QPushButton('Defrag Organize');self.defrag_button.setToolTip('Thorough: take inventory and sort every character on every account, one kind of item each. Shows a preview first')
+        self.defrag_button.clicked.connect(self.defrag);head.addWidget(self.defrag_button)
+        self.ignore_button=QPushButton('Ignored Characters');self.ignore_button.setToolTip('Characters that Organize and Defrag Organize leave alone')
+        self.ignore_button.clicked.connect(self.edit_ignored);head.addWidget(self.ignore_button)
         self.scan_button=QPushButton('Scan');self.scan_button.setToolTip('Log in every character of the chosen account(s) and read its bags')
         self.scan_button.clicked.connect(self.scan);head.addWidget(self.scan_button)
+        self.organizing=QLabel('');self.organizing.setWordWrap(True);self.organizing.setStyleSheet('color:#4fd1b5;');self.organizing.hide();stored.addWidget(self.organizing)
         filters=QHBoxLayout();stored.addLayout(filters)
         self.search=QLineEdit();self.search.setPlaceholderText('Search: Demon, Cupcake, shield tactics 9…');self.search.setClearButtonEnabled(True);filters.addWidget(self.search,1)
         self.scope=QComboBox()
@@ -3314,6 +3412,9 @@ class InventoryPane(QWidget):
         if result.get('traders')!=self.traders or self.trader.count()==0:self.traders=list(result.get('traders') or []);self.show_traders()
         self.desk=result.get('desk') or '';self.spaces=result.get('spaces') or 0;self.mains=result.get('mains') or {};self.layout=result.get('layout') or {}
         if isinstance(result.get('plan'),dict):self.plan_options=result['plan']
+        running=self.layout.get('state')=='running';self.organize_button.setText('Stop Organizing' if running else 'Organize')
+        text='Organizing: '+str(self.layout.get('text') or '') if running else 'Organizing stopped: '+str(self.layout.get('text') or '') if self.layout.get('state')=='stopped' else ''
+        self.organizing.setText(text);self.organizing.setVisible(bool(text))
         hidden={tuple(key) for key in result.get('hidden') or []}
         if hidden!=self.hidden:self.hidden=hidden;changed=True
         away={tuple(where) for where in result.get('away') or []}
@@ -3580,8 +3681,30 @@ class InventoryPane(QWidget):
         if dialog.exec()==QDialog.DialogCode.Accepted:self.host.inventory_request('inventory_characters',[dialog.away()],self.answered)
 
     def organize(self):
+        """The quick one: loose items to the characters that collect them, the rest into open spaces."""
+        if self.layout.get('state')=='running':self.host.inventory_request('inventory_layout',['stop'],self.answered);return
+        if not any(d['places'] for d in self.inventory.values()):self.hint.setText('Scan the characters first.');return
+        host=self.host;found=open_space_goal(without_characters(self.inventory,self.away),host.farming_characters(),self.plan_options,self.hidden,host.crafting_accounts(),self.spaces or 15,True)
+        if not found['moves']:self.hint.setText('Nothing loose fits anywhere: the storage characters are full, or everything is stored.');return
+        kinds=found['goal']['kinds'];targets={}
+        for key,_,target,quantity,count in found['moves']:
+            names=targets.setdefault(target,{});old=names.get(kinds[key]['name'],0);names[kinds[key]['name']]=old+quantity
+        lines=[host.account_label(a)+' — '+who+': '+', '.join(f'{n:,} {name}' for name,n in list(names.items())[:4])+(f' and {len(names)-4} more' if len(names)>4 else '') for (a,who),names in sorted(targets.items())]
+        more=[f'… and {len(lines)-14} more characters'] if len(lines)>14 else []
+        if QtDialogs.askyesno('Organize',f"Store {found['slots']} loose stack(s)?\n\n"+'\n'.join(lines[:14]+more)+'\n\nBots that farm drop their run for it and go on afterwards.'
+            +('\n\nThis replaces the stopped run, which can then no longer be continued.' if self.layout.get('state')=='stopped' else '')):
+            host.inventory_request('inventory_layout',['spaces'],self.answered)
+
+    def defrag(self):
         if not any(d['places'] for d in self.inventory.values()):self.hint.setText('Scan the characters first.');return
         OrganizeDialog(self).exec()
+
+    def edit_ignored(self):
+        dialog=IgnoredCharactersDialog(self)
+        if dialog.exec()!=QDialog.DialogCode.Accepted:return
+        away=dialog.away();self.save_plan(dialog.options())
+        if len(away)!=len(self.away):self.host.inventory_request('inventory_characters',[away],self.answered)
+        else:self.hint.setText(str(dialog.list.count())+' character(s) are left alone when organizing.')
 
     def save_plan(self,options):
         self.plan_options=json.loads(json.dumps(options))
@@ -4298,14 +4421,19 @@ class Desktop(QMainWindow):
         rows=text.splitlines()[-max(20,min(2000,int(lines))):]
         return {'character':character,'text':'\n'.join(rows),'running':self.account_busy(key)}
 
-    def sync_craft_totals(self,name,s):
-        """Running ConsCrafter rows show the account's crafted totals in Status (checked every 10 seconds)."""
-        if s.get('phase')!='done' or s.get('pending') or s.get('stopping'):return
-        if time.monotonic()<s.get('next_craft_totals',0):return
-        s['next_craft_totals']=time.monotonic()+10
-        if self.account_record(name).get('farm')!='ConsCrafter':return
+    def sync_activity(self,name,s):
+        """Bot Status and Command of a running bot follow what its window and log say (checked every 3 seconds), also when the
+        bot was paused or resumed in its own window. ConsCrafter rows show the crafted totals behind it."""
+        if s.get('phase')!='done' or s.get('stopping') or time.monotonic()<s.get('next_activity',0):return
+        s['next_activity']=time.monotonic()+3
+        captions={self.native.text(c) for c in s.get('controls') or () if self.native.kind(c)=='Button'}
+        state,command=next(((state,text) for caption,state,text in BUTTON_STATES if caption in captions),('',''))
+        if command and not s.get('pending') and s.get('shown_state')!=state:s['shown_state']=state;self.report(name,'command',command)
+        if any(job['account']==name and job['state']!='queued' for job in self.inventory_jobs.unfinished()):return  # the job reports itself
         character=s.get('character') or self.session_character(name)
-        text=craft_totals_text(self.craft_totals_path(name,character))
+        text=bot_activity(self.exe.parent/'Log'/(character+'.log'),state)
+        if self.account_record(name).get('farm')=='ConsCrafter':
+            text='  |  '.join(part for part in (text,craft_totals_text(self.craft_totals_path(name,character))) if part)
         if text:self.report(name,'status',text)
 
     def craft_totals_path(self,name,character=None):
@@ -4512,13 +4640,18 @@ class Desktop(QMainWindow):
             run.resume();run.data['single']=single;run.save();return {'message':'Going on with organizing.'}
         if action=='spaces':
             inventory,found=self.open_spaces(True)
-            if not found['slots']:return {'message':'Nothing in the shared chests fits into the open spaces.'}
-            run.begin(found['goal'],inventory);return {'message':'Storing '+str(found['slots'])+' stack(s) in open spaces.'}
+            if not found['slots']:return {'message':'Nothing loose fits anywhere.'}
+            run.begin(found['goal'],inventory);return {'message':'Storing '+str(found['slots'])+' loose stack(s).'}
+        run.survey(single);return {'message':'Defrag has started with an inventory of every character.'}
+
+    def start_layout(self,single):
+        """Works the layout out from what the bots last saw and starts it. Returns why not, or ''."""
+        run=self.layout_run
         inventory=self.inventory_now();plan=plan_layout(inventory,self.farming_characters(),self.settings.get('inventory_plan',{}),{tuple(k) for k in self.hidden_items()},self.crafting_accounts())
         guessed=sorted({self.account_label(w[0]) for w,c in plan['characters'].items() if c['used'] and not c['measured']})
-        if guessed:return {'message':'Scan '+', '.join(guessed)+' first: the bag sizes there are only estimated.'}
-        if not plan['moves']:return {'message':'Everything is already where it belongs.'}
-        run.start(plan,inventory);run.data['single']=single;run.save();return {'message':'Organizing has started.'}
+        if guessed:return 'Scan '+', '.join(guessed)+' first: the bag sizes there are only estimated.'
+        if not plan['moves']:return 'Everything is already where it belongs.'
+        run.start(plan,inventory);run.data['single']=single;run.save();return ''
 
     def inventory_transfer(self,source,target,items):
         """One trade between the main characters of two accounts, out of one shared chest and into the other."""
@@ -4954,9 +5087,9 @@ class Desktop(QMainWindow):
                         if pause_button:
                             if value in ('Pausing after current run','Waiting for current run to finish','Force pause requested','Force pause now sent','Force pause in progress'):
                                 pause_button.setText('Force pause now')
-                            elif value in ('Paused','Running','Resumed','Command timed out'):
+                            else:
                                 pause_button.setText('Pause')
-                        if value=='Paused':self.paused_accounts.add(name)
+                        if value in ('Paused','In Trade Mode','Opening lockboxes'):self.paused_accounts.add(name)  # not farming: a job must not start that
                         elif value in ('Running','Resumed','Command timed out'):self.paused_accounts.discard(name)
                         self.update_buycons_button(name)
         except queue.Empty:pass
@@ -5414,7 +5547,7 @@ class RemoteDesktop(QMainWindow):
         row=self.rows[key]
         for column in ('status','command','storage','res_scrolls','cons'):
             item=self.table.item(row,COLUMNS.index(column))
-            if item and item.text()!=str(data.get(column,'')):item.setText(str(data.get(column,'')))
+            if item and item.text()!=str(data.get(column,'')):item.setText(str(data.get(column,'')));item.setToolTip(item.text() if column in ('status','command') else '')
         account=widgets['account']
         if not account.hasFocus() and account.text()!=data.get('label'):account.setText(data.get('label') or key)
         for column in ('character','farm','automatic','manual'):
