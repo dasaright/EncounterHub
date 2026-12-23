@@ -567,6 +567,12 @@ class QtDesktop(unittest.TestCase):
         sent();jobs.jobs.clear();self.assertIn('trade Character One in about 1 minute. I accept everything',ask('take this stuff').replace('\nTaco Alt\t',' '));sent()
         self.assertEqual([(j['kind'],j['account'],j['partner'],j['items']) for j in jobs.jobs],[('collect',key,'Taco',[])])
         jobs.jobs.clear()
+        jobs.jobs.clear();words=ask('trade me 1 cupcake, 7 pie, 2 shields').replace('\nTaco Alt\t',' ');self.assertIn('"shields" is not a consumable I have. No full stacks of Slice of Pumpkin Pie available. Nothing is traded yet',words);sent();self.assertFalse(jobs.jobs)
+        self.assertIn('Only 1 full stack',ask('trade me 1 cupcake and 1 bday'));sent();self.assertFalse(jobs.jobs)  # the same item twice counts together
+        mule=log/'inv_Character One__Mule Two.tsv';old=mule.read_bytes();cake=next(l for l in (log/'inv_Character One__Character One.tsv').read_text().splitlines() if '\t250\t' in l and 'Cupcake' in l)
+        mule.write_bytes(old+(cake.replace('Birthday Cupcake','Golden Egg').replace('\t'+cake.split('\t')[2]+'\t','\t99999\t')+'\r\n').encode())
+        self.assertIn('trade Character One, then Mule Two in about 1 minute',ask('Trade me 1 cupcake, 1 egg').replace('\nTaco Alt\t',' '));sent()
+        self.assertEqual([(j['kind'],[(i['who'],i['quantity'],i['name']) for i in j['items']]) for j in jobs.jobs],[('trade',[(key,250,'Birthday Cupcake'),('Mule Two',250,'Golden Egg')])]);jobs.jobs.clear();mule.write_bytes(old)
         w.save_traders(['Taco']);self.assertEqual(w.trade_desk(),key);w.save_traders([],'');self.assertEqual((config/'tradedesk.txt').read_bytes(),b'')
         from qt_app import RegisteredTradersDialog
         dialog=RegisteredTradersDialog(None,['Taco'],[],[('a','Account 1'),('b','Account 2')],'b');self.assertEqual(dialog.desk.currentData(),'b')

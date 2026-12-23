@@ -22,7 +22,7 @@ from supervisor import ensure, RemoteProcess, command_line
 from supply_manager import SupplyDialog, normalize_config, PROFILES, MARKET_FILE, read_market_prices, apply_market_prices
 from supply_manager import (INVENTORY_STORAGE, INVENTORY_STORAGE_NAME, inventory_file_key, build_inventory, inventory_groups,
     available_quantity, deletable_quantity, without_characters, hidden_key, plan_layout, valid_plan_options, layout_goal, LayoutState, next_layout_jobs, inventory_job_text, parse_job_status, matching_first, search_tokens,
-    parse_request, named_items, request_stock, pick_stacks, trading_characters, STACK, TAKE_ALL, chest_slots, estimated_slots, open_space_goal, counts_stacks, with_stacks)
+    parse_requests, named_items, request_stock, pick_items, trading_characters, STACK, TAKE_ALL, chest_slots, estimated_slots, open_space_goal, counts_stacks, with_stacks)
 
 
 
@@ -2898,9 +2898,9 @@ class TradeDesk:
     def answer(self,trader,text):
         """What to whisper back, and the items to trade per account."""
         if TAKE_ALL.fullmatch(text.strip()):return self.take_all(trader)
-        desktop=self.desktop;request=parse_request(text)
-        if not request or request[0]<1:return 'Tell me how many stacks of what, for example: Trade me 7 pie. Or: Take this stuff',{}
-        stacks,query=request;reserved={}
+        desktop=self.desktop;requests=parse_requests(text)
+        if not requests or any(stacks<1 for stacks,_ in requests):return 'Tell me how many stacks of what, for example: Trade me 7 pie, 2 egg. Or: Take this stuff',{}
+        reserved={}
         for job in desktop.inventory_jobs.unfinished():
             if job['kind']!='trade':continue
             for i in job['items']:
@@ -2908,16 +2908,20 @@ class TradeDesk:
         everything=desktop.inventory_now()
         inventory={key:data for key,data in everything.items() if key in desktop.rows and trader not in data['roster'] and trader not in desktop.account_characters.get(key,[])}
         stock=request_stock(inventory,{tuple(k) for k in desktop.hidden_items()},reserved)
-        names=named_items(query,set(stock))
-        if len(names)>1:
-            here=[name for name in names if name in stock]
-            if len(here)>1:return 'Which one: '+', '.join(here[:5])+'?',{}
-            names=here
-        if not names:return '"'+query[:40]+'" is not a consumable I have',{}
-        name=names[0];places=stock.get(name,{});have=sum(sum(kinds.values()) for kinds in places.values())
-        if have<stacks:return ('Only '+str(have) if have else 'No')+' full stack'+('' if have==1 else 's')+' of '+name+' available',{}
+        counts={};problems=[];short=[]
+        for stacks,query in requests:
+            names=named_items(query,set(stock));here=[name for name in names if name in stock]
+            if len(here)>1:problems.append('Which "'+query[:30]+'": '+', '.join(here[:5])+'?')
+            elif not names:problems.append('"'+query[:40]+'" is not a consumable I have')
+            else:name=(here or names)[0];counts[name]=counts.get(name,0)+stacks
+        wanted={name:(stock.get(name,{}),stacks) for name,stacks in counts.items()}
+        for name,(places,stacks) in wanted.items():
+            have=sum(sum(kinds.values()) for kinds in places.values())
+            if have<stacks:short.append(('only '+str(have) if have else 'no')+' full stack'+('' if have==1 else 's')+' of '+name)
+        if short:short=', '.join(short)+' available';problems.append(short[0].upper()+short[1:])
+        if problems:return '. '.join(problems)+('. Nothing is traded yet, please ask again' if len(requests)>1 else ''),{}  # all or nothing: the trader decides
         bases={key:desktop.inventory_jobs.character(key) for key in inventory};jobs={}
-        for account,who,(model,extra,code,full),count in pick_stacks(places,stacks,bases):
+        for account,who,(model,extra,code,full),count in pick_items(wanted,bases):
             jobs.setdefault(account,[]).append({'who':who,'model':model,'extra':extra,'quantity':count*STACK,'code':code,'name':full})
         characters=[who for account,items in jobs.items() for who in trading_characters(items,bases[account])]
         minutes=1+3*len(desktop.inventory_jobs.unfinished())  # stopping, switching and travelling took 62 seconds live

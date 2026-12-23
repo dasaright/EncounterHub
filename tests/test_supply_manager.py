@@ -243,6 +243,20 @@ class Inventory(unittest.TestCase):
                     rows=[r for r in place['rows'] if matches(r,i)];total=sum(r[5] for r in rows)
                     for r in rows:r[5]=min(250,total);total-=r[5]
                     place['rows']=[r for r in place['rows'] if r[5]]
+    def test_several_items_in_one_request(self):
+        parse=supply_manager.parse_requests;want=[(2,'cupcake'),(2,'egg'),(1,'warsup'),(1,'transmo')]
+        for text in ('trade me 2 cupcake, 2 egg, 1 warsup (war supply), 1 transmo (transmorgifier tonics)','Trade me 2 cupcake,2 egg,1 warsup,1 transmo','trade 2 cupcake 2 egg 1 warsup 1 transmo',
+                     'TRADE ME 2 cupcake, 2 egg, warsup and 1 transmo.'):self.assertEqual([(n,q.lower()) for n,q in parse(text)],want,text)
+        for text,result in (('trade me 7 pie',[(7,'pie')]),('trade me 12 full stacks war supplies.',[(12,'war supplies')]),('trade me a stack of gitb & 3x corn',[(1,'gitb'),(3,'corn')]),('trade me',[]),('trade me ,',[]),('hello',[])):
+            self.assertEqual(parse(text),result,text)
+        names=['Birthday Cupcake','Golden Egg','Eggnog','War Supplies','Transmogrifier Tonic','Yuletide Tonic']
+        self.assertEqual([supply_manager.named_items(q,names) for _,q in want],[['Birthday Cupcake'],['Golden Egg'],['War Supplies'],['Transmogrifier Tonic']])
+        k=(1,0,'','X');bases={'a':'A','b':'B'};pick=lambda wanted:[(a,w,q) for a,w,_,q in supply_manager.pick_items(wanted,bases)]
+        # The egg is only on b's mule: the pie comes from there too instead of stopping another bot.
+        self.assertEqual(pick({'pie':({('a','A'):{k:5},('b','Mule'):{k:3}},2),'egg':({('b','Mule'):{k:2}},2)}),[('b','Mule',2),('b','Mule',2)])
+        self.assertEqual(pick({'pie':({('a','M1'):{k:2}},2),'egg':({('a','M2'):{k:1},('b','M3'):{k:4}},3)}),[('a','M1',2),('b','M3',3)])  # several accounts when needed
+        self.assertEqual(pick({'pie':({('a','M1'):{k:2},('b','M3'):{k:2}},4)}),[('a','M1',2),('b','M3',2)])
+
     def test_take_this_stuff_is_understood(self):
         for text in ('take this stuff','Take This Stuff','TAKE THESE','take that!','take my stuff','take everything'):self.assertTrue(supply_manager.TAKE_ALL.fullmatch(text),text)
         for text in ('take','takes this','trade me 1 pie','please take this'):self.assertIsNone(supply_manager.TAKE_ALL.fullmatch(text),text)
