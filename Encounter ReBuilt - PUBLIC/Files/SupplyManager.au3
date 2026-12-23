@@ -496,9 +496,9 @@ EndFunc
 Func Supply_RecipeFee($item)
     Return $item=$GC_S_SUPPLY_JADEITE ? 1000 : $GC_I_SUPPLY_CRAFT_FEE
 EndFunc
-; Jadeite Summoning Stones also cost one skill point each.
+; Every consumable costs one skill point; without one the crafter silently makes nothing.
 Func Supply_RecipeSkillPoints($item)
-    Return $item=$GC_S_SUPPLY_JADEITE ? 1 : 0
+    Return 1
 EndFunc
 ; Skill points the character may spend on crafting (all but the ConsCrafter "SkillPointReserve").
 Func Supply_SpendableSkillPoints()
@@ -761,6 +761,16 @@ Func Supply_WaitArrival($model, $expected, $timeoutMs)
     WEnd
     Return Supply_Count($model)>=$expected
 EndFunc
+; Bag slots the materials for $units take that are not in the bags yet.
+Func Supply_WithdrawSlots(ByRef $need, $units)
+    Local $slots=0
+    For $i=0 To $GC_I_SUPPLY_MATS-1
+        If $need[$i]=0 Then ContinueLoop
+        Local $short=$need[$i]*$units-Supply_BagCount(Supply_MatModel($i))
+        If $short>0 Then $slots+=Ceiling($short/$GC_I_SUPPLY_STACK)
+    Next
+    Return $slots
+EndFunc
 Func Supply_CraftBulk($item, $count)
     Local $model=0,$npc="",$need[5],$batch=1
     If $count<=0 Or Not Supply_Recipe($item,$model,$npc,$need,$batch) Then Return 0
@@ -790,10 +800,14 @@ Func Supply_CraftBulk($item, $count)
         AddOns_Out("[SUPPLY] Crafter unavailable for "&$item&": "&$npc)
         Return 0
     EndIf
-    Local $made=0,$startStock=Supply_Stock($item)
+    Local $made=0,$startStock=Supply_Stock($item),$fails=0
     While $made<$count
         Local $want=$count-$made
         If $want>$batch Then $want=$batch
+        ; Materials from storage must leave a bag slot for what is crafted: a smaller batch when the bags are nearly full.
+        While $want>1 And Supply_WithdrawSlots($need,$want)>AddOns_GetEmptyInventorySlotCount()-1
+            $want=Floor($want*0.75)
+        WEnd
         ; Bring this batch's materials from storage into the bags.
         Local $moved=False
         For $i=0 To $GC_I_SUPPLY_MATS-1
@@ -837,10 +851,20 @@ Func Supply_CraftBulk($item, $count)
             Sleep(10)
         Until Supply_Stock($item)>=$before+$k Or TimerDiff($wait)>3000
         Local $got=Supply_Stock($item)-$before
+        If $got<=0 And $fails<2 Then
+            ; Something was still moving in the bags, or the window had closed: once more with a smaller batch.
+            $fails+=1
+            AddOns_Out("[SUPPLY] "&$k&" "&$item&" did not come ("&AddOns_GetEmptyInventorySlotCount()&" bag slots free, "&Item_GetInventoryInfo("GoldCharacter")&"g carried); trying again")
+            $batch=$k>1 ? Floor($k/2) : 1
+            Sleep(2000)
+            If Not Supply_Talk($npc) Then ExitLoop
+            ContinueLoop
+        EndIf
         If $got<=0 Then
             AddOns_Out("[SUPPLY] Craft of "&$item&" did not produce anything; stopping after "&$made&" craft(s)")
             ExitLoop
         EndIf
+        $fails=0
         $made+=$got
     WEnd
     If $made>0 Then AddOns_Out("[SUPPLY] Crafted "&$made&" "&$item&" (stock "&$startStock&" -> "&Supply_Stock($item)&")")
@@ -1413,7 +1437,8 @@ Func Craft_Run()
 	If $l_s_Reason = "" And Not Craft_PriceEcto($l_b_SellEctos) Then $l_s_Reason = "could not get an ecto price from Argus (are there ectos in the bags or storage?)"
 	If $l_s_Reason <> "" Then $l_b_Ready = False
 
-	Local $l_s_Done = ""
+	Local $l_s_Done = "", $l_ai_FromStock[6] = [0, 0, 0, 0, 0, 0]
+	If $l_b_Ready Then Craft_UseOwned($l_as_Items, $l_i_N, $l_ai_FromStock)
 	If $l_b_Ready Then
 		For $i = 0 To $l_i_N - 1
 			If Craft_Stopping() Then
@@ -1422,7 +1447,7 @@ Func Craft_Run()
 			EndIf
 			$g_s_Craft_Current = $l_as_Items[$i]
 			$g_f_Craft_ArmsPerStack = $l_af_Arms[$i]
-			$g_i_Craft_ItemMade = 0
+			$g_i_Craft_ItemMade = $l_ai_FromStock[$i]
 			$g_f_Craft_LoggedProfit = -99999
 			For $m = 0 To $GC_I_SUPPLY_MATS - 1
 				$g_a_Craft_LotPrice[$m] = 0
@@ -1455,9 +1480,34 @@ Func Craft_Run()
 	Return $l_s_Why
 EndFunc
 
+; What the bags and storage already hold is crafted before anything is bought, top item first. Otherwise full bags would
+; stop the first item that needs a purchase, and nothing would ever get used up.
+Func Craft_UseOwned(ByRef $a_as_Items, $a_i_N, ByRef $a_ai_Made)
+	For $i = 0 To $a_i_N - 1
+		If Craft_Stopping() Then Return
+		Local $l_i_Model = 0, $l_s_Npc = "", $l_ai_Need[5], $l_i_Batch = 1
+		If Not Supply_Recipe($a_as_Items[$i], $l_i_Model, $l_s_Npc, $l_ai_Need, $l_i_Batch) Then ContinueLoop
+		Local $l_i_Units = Craft_UnitsOwned($l_ai_Need)
+		If $g_i_Craft_Limit > 0 And $l_i_Units > $g_i_Craft_Limit Then $l_i_Units = $g_i_Craft_Limit
+		Local $l_i_Points = Supply_SpendableSkillPoints()
+		If $l_i_Points <= 0 Then Return
+		If $l_i_Units > $l_i_Points Then $l_i_Units = $l_i_Points
+		If $l_i_Units < 5 Then ContinueLoop ; not worth the walk; the item's own turn uses it
+		$g_s_Craft_Current = $a_as_Items[$i]
+		AddOns_Out("[CRAFT] The stored materials make " & $l_i_Units & " " & $a_as_Items[$i] & "; crafting those before buying")
+		Local $l_i_Made = Supply_CraftBulk($a_as_Items[$i], $l_i_Units)
+		$a_ai_Made[$i] = $l_i_Made
+		$g_i_Craft_Made += $l_i_Made
+		If $l_i_Made > 0 Then Craft_AddTotal($a_as_Items[$i], $l_i_Made)
+		Craft_StoreLeftovers($a_as_Items[$i])
+		SupplyStats_Update()
+		If Not Craft_AtEmbarkUS() And Not Craft_ToEmbark() Then Return
+	Next
+EndFunc
+
 ; Reasons that end the whole run rather than moving on to the next consumable.
 Func Craft_IsFatal($a_s_Reason)
-	Return $a_s_Reason = "stop requested" Or $a_s_Reason = "lost the game connection" Or StringInStr($a_s_Reason, "could not reach") > 0 Or _
+	Return $a_s_Reason = "stop requested" Or StringInStr($a_s_Reason, "no skill points") > 0 Or $a_s_Reason = "lost the game connection" Or StringInStr($a_s_Reason, "could not reach") > 0 Or _
 		StringInStr($a_s_Reason, "could not get back") > 0 Or StringInStr($a_s_Reason, "cannot carry") > 0 Or StringInStr($a_s_Reason, "ecto selling is off") > 0
 EndFunc
 

@@ -293,6 +293,22 @@ class Inventory(unittest.TestCase):
         state=sm.LayoutState(inventory,found['goal']);self.assertEqual([j['kind'] for j in sm.next_layout_jobs(state)],['trade']);self.assertEqual((sm.next_layout_jobs(state),state.missing()),([],0))
         inventory['B']['places'][sm.INVENTORY_STORAGE]['rows']=chest[:76];self.assertEqual(sm.open_space_goal(inventory,mains,{'use':[['B','Bank',False]]},low=15)['slots'],0)  # not roomy
 
+    def test_loose_items_go_to_the_character_that_collects_them(self):
+        sm=supply_manager;pie,corn,egg=28436,28432,22752
+        row=lambda bag,slot,model,n,name:(bag,slot,model,9,2624,n,0,0x20080001,0,0,'',name,'')
+        place=lambda rows,slots=45:{'rows':rows,'slots':slots,'time':'2026-12-23 10:00:00','level':20,'gold':0}
+        inventory={'A':{'places':{'Main':place([row(1,1,pie,7,'Pie')]),'New':place([]),sm.INVENTORY_STORAGE:place([row(8,1,corn,30,'Candy Corn'),row(8,2,egg,9,'Golden Egg')],100)},'roster':[]},
+                   'B':{'places':{'Boss':place([]),'Pies':place([row(1,i+1,pie,250,'Pie') for i in range(20)]),'Corns':place([row(1,i+1,corn,250,'Candy Corn') for i in range(20)]),sm.INVENTORY_STORAGE:place([],100)},'roster':[]}}
+        mains={'A':'Main','B':'Boss'};go=lambda options=None,every=True:[(f['goal']['kinds'][k]['name'],a[1],b[1],q) for f in [sm.open_space_goal(inventory,mains,options,every=every)] for k,a,b,q,_ in f['moves']]
+        self.assertEqual(sorted(go()),[('Candy Corn','@storage','Corns',30),('Golden Egg','@storage','New',9),('Pie','Main','Pies',7)])  # a new character takes what has no home
+        self.assertEqual(go(every=False),[])  # by itself: only when a chest is low
+        self.assertEqual(sorted(go({'use':[['B','Pies',False],['A','New',False]]})),[('Candy Corn','@storage','Corns',30)])
+        self.assertEqual({m[0] for m in go({'use':[['A','Main',False]]})},{'Candy Corn','Golden Egg'})  # an ignored main character keeps its own
+        goal=sm.open_space_goal(inventory,mains,every=True)['goal'];state=sm.LayoutState(inventory,goal)
+        for _ in range(9):
+            if not sm.next_layout_jobs(state):break
+        self.assertEqual(state.missing(),0);self.assertEqual(state.places['A','Main']['free'],45)
+
     def test_requests_are_understood_with_shorthand_names(self):
         parse=supply_manager.parse_request
         for text,want in (('Trade me 7 pie',(7,'pie')),('trade me 7 pie',(7,'pie')),('TRADE ME 7 PIE',(7,'PIE')),('trade me 3x  corn!',(3,'corn')),('Trade me 2 stacks of lunars',(2,'lunars')),('trade me a stack of gitb',(1,'gitb')),

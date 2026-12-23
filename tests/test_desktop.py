@@ -509,7 +509,7 @@ class QtDesktop(unittest.TestCase):
         from qt_app import OrganizeDialog,QtDialogs
         w=self.window;self.write_snapshots(w);run=w.layout_run;pane=self.show_inventory(w);dialog=OrganizeDialog(pane);self.addCleanup(dialog.close)
         self.assertIn('Open spaces',dialog.spaces.text());self.assertFalse(dialog.auto.isChecked());self.assertEqual(w.spaces_limit(),0)
-        dialog.limit.setValue(20);dialog.auto.setChecked(True);self.assertEqual(w.spaces_limit(),20);self.assertEqual(w.inventory_snapshot({})['spaces'],20)
+        self.assertIn('Defrag',dialog.windowTitle());dialog.limit.setValue(20);dialog.auto.setChecked(True);self.assertEqual(w.spaces_limit(),20);self.assertEqual(w.inventory_snapshot({})['spaces'],20)
         self.assertFalse(w.inventory_spaces(-1));self.assertFalse(w.inventory_spaces('5'))
         goal={'kinds':{},'places':{'Character One':{}},'mains':{},'hidden':[],'crafters':[]};found={'goal':goal,'slots':5,'open':{}}
         with patch.object(w,'open_spaces',lambda every=False:({},found)):
@@ -518,10 +518,28 @@ class QtDesktop(unittest.TestCase):
                 run.data={'state':'stopped','goal':goal};run.next_look=0;run.look_for_open_spaces();self.assertEqual(run.data['state'],'stopped')
                 run.data={};run.next_look=0;run.look_for_open_spaces();self.assertTrue(run.running() and run.data['auto'])
                 run.data={};run.next_look=0;run.look_for_open_spaces();self.assertFalse(run.running())  # not again right away
-            dialog.found=found
-            with patch.object(QtDialogs,'askyesno',lambda *a,**k:True):dialog.use_spaces()
-            self.assertTrue(run.running());self.assertFalse(run.data['auto'])
+        # The Organize button: loose items on the main character go to whoever collects them; pressed again it stops.
+        for path in (w.exe.parent/'Log').glob('inv_*.tsv'):path.write_bytes(path.read_bytes().replace(b'10:00:00\t5\r\n',b'10:00:00\t5\t45\t0\r\n'))
+        run.data={};pane.poll();asked=[]
+        with patch.object(QtDialogs,'askyesno',lambda title,text,**k:asked.append(text)):pane.organize_button.click()
+        self.assertIn('Mule Two: ',asked[0]);self.assertFalse(run.running())
+        with patch.object(QtDialogs,'askyesno',lambda *a,**k:True):pane.organize_button.click()
+        self.assertTrue(run.running());self.assertFalse(run.data['auto']);pane.poll();self.assertEqual(pane.organize_button.text(),'Stop Organizing');self.assertFalse(pane.organizing.isHidden())
+        pane.organize_button.click();self.assertFalse(run.running());pane.poll();self.assertEqual(pane.organize_button.text(),'Organize')
         run.data={};dialog.auto.setChecked(False);self.assertEqual(w.spaces_limit(),0)
+
+    def test_ignored_characters_are_left_alone(self):
+        from PySide6.QtWidgets import QDialog
+        from qt_app import IgnoredCharactersDialog,OrganizeDialog
+        w=self.window;self.write_snapshots(w);pane=self.show_inventory(w);mule=['Character One','Mule Two'];w.inventory_characters([mule]);pane.poll()
+        dialog=IgnoredCharactersDialog(pane);self.addCleanup(dialog.close);self.assertEqual(dialog.list.count(),1);self.assertIn('off the Stored list',dialog.list.item(0).text())
+        dialog.list.item(0).setSelected(True);dialog.remove_button.click();self.assertEqual((dialog.list.count(),dialog.away(),dialog.options()['use']),(0,[],[]))
+        w.inventory_characters([]);pane.poll()
+        def add(dialog):
+            dialog.choice.setCurrentIndex(dialog.choice.findText('Mule Two',__import__('PySide6.QtCore',fromlist=['Qt']).Qt.MatchFlag.MatchContains));dialog.add_button.click();return QDialog.DialogCode.Accepted
+        with patch.object(IgnoredCharactersDialog,'exec',add):pane.ignore_button.click()
+        self.assertEqual(w.settings['inventory_plan']['use'],[[*mule,False]]);self.assertIn('1 character(s)',pane.hint.text())
+        preview=OrganizeDialog(pane);self.addCleanup(preview.close);self.assertFalse(preview.plan['characters'][tuple(mule)]['used']);self.assertFalse(w.open_spaces(True)[1]['moves'])
 
     def test_characters_can_be_left_out_of_list_and_plan(self):
         from PySide6.QtCore import Qt
@@ -686,10 +704,15 @@ class QtDesktop(unittest.TestCase):
         self.assertIn('Going on',w.inventory_layout('continue')['message']);self.assertTrue(run.running());run.stop();self.assertFalse(run.running())
         self.assertFalse(w.inventory_layout('x'));self.assertFalse(w.inventory_transfer(keys[0],keys[0],[item]))
     def test_layout_needs_measured_bags_and_queues_moves(self):
-        w=self.window;self.write_snapshots(w);self.assertIn('Scan',w.inventory_layout('start')['message']);self.assertFalse(w.inventory_jobs.jobs)
+        w=self.window;self.write_snapshots(w);run=w.layout_run;self.assertIn('inventory of every',w.inventory_layout('start')['message'])
+        self.assertEqual({j['kind'] for j in w.inventory_jobs.jobs},{'scan'});run.tick();self.assertTrue(run.data['scan'])  # waits for them
+        def scanned():
+            for job in w.inventory_jobs.unfinished():job['state']='done'
+            run.tick()
+        scanned();self.assertEqual(run.data['state'],'stopped');self.assertIn('Scan',run.data['text']);w.inventory_layout('continue');run.tick();self.assertEqual(len(w.inventory_jobs.unfinished()),1)
         for path in (w.exe.parent/'Log').glob('inv_*.tsv'):path.write_bytes(path.read_bytes().replace(b'10:00:00\t5\r\n',b'10:00:00\t5\t45\t0\r\n'))
-        self.assertIn('started',w.inventory_layout('start')['message']);w.layout_run.tick()
-        self.assertEqual({j['kind'] for j in w.inventory_jobs.jobs},{'move'});self.assertEqual(w.inventory_snapshot({})['layout']['state'],'running')
+        scanned();self.assertNotIn('scan',run.data);w.layout_run.tick()
+        self.assertEqual({j['kind'] for j in w.inventory_jobs.unfinished()},{'move'});self.assertEqual(w.inventory_snapshot({})['layout']['state'],'running')
         ids=w.layout_run.round_jobs();w.inventory_layout('stop');self.assertEqual({j['state'] for j in w.inventory_jobs.jobs if j['id'] in ids},{'cancelled'})
         w.inventory_layout('continue');w.layout_run.tick()
         for job in w.inventory_jobs.unfinished():job['state']='partial'
@@ -821,6 +844,36 @@ class QtDesktop(unittest.TestCase):
         result=w.bot_log(key,50)
         self.assertEqual(result['character'],'Second Character');self.assertIn('[CRAFT] Starting run #1',result['text'])
 
+    def test_bot_status_follows_the_log(self):
+        from qt_app import bot_activity
+        path=Path(self.temp.name)/'bot.log'
+        def says(text,state='running',minutes=0):
+            path.write_text('\n'.join('[16:4%d] %s'%(i%10,line) for i,line in enumerate(text)),'utf-8');return bot_activity(path,state,path.stat().st_mtime+minutes*60)
+        farm=['[INIT] Launching account','[INIT] E-Mail: someone','[INFO] Starting run #14','[INFO] Preparing to spike foes','[INFO] Foes to spike: 54']
+        self.assertEqual(says(farm),'Run #14 · Preparing to spike foes');self.assertEqual(says(farm,'paused'),'Paused');self.assertEqual(says(farm,'trade'),'Trade Mode')
+        self.assertEqual(says(farm,'pausing'),'Run #14 · Preparing to spike foes · pauses after this run');self.assertIn('nothing new for 20 min',says(farm,minutes=20))
+        self.assertEqual(says(farm[:3]),'Starting run #14');self.assertEqual(says(farm+['[ERR] Failed to reach Herald']),'Run #14 · Problem: Failed to reach Herald')
+        craft=['[CRAFT] Starting run #1','[CRAFT] The stored materials make 390 Res Scrolls; crafting those before buying']
+        self.assertEqual(says(craft),'Run #1 · Crafting 390 Res Scrolls from stored materials')
+        craft+=['[CRAFT] == Grail of Might (3 of 5), a stack sells for 2.5a = 65.0 ectos',"[SUPPLY] Talking to Shad: agent 45 'Shad' at 1,2, 80 away"]
+        self.assertEqual(says(craft),'Run #1 · Buying materials for Grail of Might (3 of 5)')
+        self.assertEqual(says(craft+["[SUPPLY] Talking to Eyja: agent 31 'Eyja' at 1,2, 80 away"]),'Run #1 · Crafting Grail of Might (3 of 5)')
+        craft+=['[CRAFT] Finished: no skill points left (0, keeping 0). Crafted 0 Res Scrolls, spent 0g on materials.','[CRAFT] Check every 6 hours: next run at 22:20 (waiting for trader restock)']
+        self.assertEqual(says(craft,minutes=200),'Waiting until 22:20 (no skill points left)');self.assertEqual(bot_activity(path.with_name('none.log')),'')
+
+    def test_bot_window_decides_the_command_column(self):
+        import queue
+        w=self.window;key='Character One';captions=['Pause','Open Lockboxes','Trade Mode'];real=w.native;w.monitor_events=queue.Queue()
+        w.native=type('N',(),{'text':lambda s,c,*a:captions[c],'kind':lambda s,c:'Button'})();self.addCleanup(setattr,w,'native',real)
+        session={'phase':'done','pending':None,'stopping':False,'character':key,'controls':[0,1,2]};pause=w.row_widgets[key]['pause']
+        def sync():session['next_activity']=0;w.sync_activity(key,session);w.tick();return w.tree.set(key,'command')
+        w.tree.set(key,'command','Resume sent');w.paused_accounts.add(key);pause.setText('Force pause now')
+        self.assertEqual(sync(),'Running');self.assertNotIn(key,w.paused_accounts);self.assertEqual(pause.text(),'Pause')  # resumed: jobs go back to farming
+        captions[0]='Force pause now';self.assertEqual(sync(),'Pausing after current run');self.assertEqual(pause.text(),'Force pause now')
+        captions[0]='Resume';self.assertEqual(sync(),'Paused');self.assertIn(key,w.paused_accounts);self.assertEqual(pause.text(),'Pause')  # also when the bot paused itself
+        captions[2]='Stop Trade Mode';self.assertEqual(sync(),'In Trade Mode')
+        session['pending']='Resume';captions[:]=['Pause','Open Lockboxes','Trade Mode'];self.assertEqual(sync(),'In Trade Mode')  # the command itself reports
+
     def test_remote_delete_queues_a_listed_stored_item(self):
         w=self.window;logs=w.exe.parent/'Log';logs.mkdir(exist_ok=True)
         (logs/'deletable_Cinco De T A C O.ini').write_text('[0a1b2c3d]\nName=Quicksilver\nCharacter=Cinco De T A C O\nModel=2243\nQty=1\n')
@@ -840,9 +893,9 @@ class QtDesktop(unittest.TestCase):
         (logs/'crafted_Character One.ini').write_text('[Totals]\nRes Scrolls=1188\nArmor of Salvation=235\n')
         self.assertEqual(craft_totals_text(logs/'crafted_Character One.ini'),'Res Scrolls: 1,188  Essence: 0  Armor: 235  Grail: 0')
         w.monitor_events=queue.Queue();session={'phase':'done','pending':None,'stopping':False,'character':key}
-        w.sync_craft_totals(key,session);self.assertTrue(w.monitor_events.empty())  # Ministerial rows keep their status
-        w.account_record(key)['farm']='ConsCrafter';session['next_craft_totals']=0
-        w.sync_craft_totals(key,session)
+        w.sync_activity(key,session);self.assertTrue(w.monitor_events.empty())  # no log yet: the row keeps its status
+        w.account_record(key)['farm']='ConsCrafter';session['next_activity']=0
+        w.sync_activity(key,session)
         self.assertEqual(w.monitor_events.get_nowait(),(key,'status','Res Scrolls: 1,188  Essence: 0  Armor: 235  Grail: 0'))
         info=w.remote_bot_info(key,set())
         self.assertEqual(info['farm'],'ConsCrafter')
