@@ -311,7 +311,7 @@ Global Enum $GC_I_STATISTICS_TRACKER_NONE, _
 Func SetupEncounter()
 	Local $l_i_Ping = Other_GetPing()
 
-	Friend_SetOfflineStatus()
+	Inv_SetFarmStatus()
 	Sleep(500 + $l_i_Ping)
 
 	Local $l_i_MapID = Map_GetMapID()
@@ -3769,6 +3769,7 @@ Func Main()
     While Not $g_b_BotInitialized
         Sleep(1000)
     WEnd
+	AdlibRegister("Inv_DeskTick", 1000)
 
 	; Encounter Hub's inventory scan or trade comes before farming; a job may also end with the bot staying idle.
 	If Not Inv_RunJobAtStart() Then

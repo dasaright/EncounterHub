@@ -1267,7 +1267,7 @@ EndFunc
 #Region Farm entry points
 ; Called by Encounter Hub when starting, restarting, or resuming this farm.
 Func Craft_Setup()
-	Friend_SetOfflineStatus()
+	Inv_SetFarmStatus()
 	If Not Craft_AtEmbarkUS() Then
 		AddOns_Out("[CRAFT] Travelling to Embark Beach (American English district)")
 		If Not Craft_ToEmbark() Then Return SetError(1, 0, False)
