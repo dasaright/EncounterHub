@@ -13,7 +13,7 @@ import time
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
-VERSION = '2.11.1'
+VERSION = '2.12.0'
 
 
 def command_action(command, buttons):
@@ -720,11 +720,13 @@ class Hub:
                 self.report(name,key,'0');self.report(name,'_'+key+'_enabled',False)
             self.report(name,'status','Exited')
             if s['pending']:self.report(name,'command','Bot exited; command cancelled');s['pending']=None
+            elif s.get('shown_state'):self.report(name,'command','')
+            s['shown_state']=None
             return
         self.sync_storage(name,s)
         self.sync_supply_counts(name,s)
-        craft_totals=getattr(self,'sync_craft_totals',None)
-        if craft_totals:craft_totals(name,s)
+        sync_activity=getattr(self,'sync_activity',None)
+        if sync_activity:sync_activity(name,s)
         # A running bot with no command needs only a cheap process liveness check.
         if s['phase']=='done':self.sync_options(name,s)
         if s['phase']=='done' and not s['pending']:return
@@ -778,7 +780,7 @@ class Hub:
                 if selected and self.native.click(buttons.get('Start')):
                     s.update(phase='wait',deadline=time.monotonic()+600);self.report(name,'status','Start requested; waiting for game')
             return
-        command=s['pending']
+        command=s['pending'];s['shown_state']=None  # what the command column says next is checked against the bot again
         if not command:
             self.report(name,'command','Paused' if 'Resume' in buttons else 'Running' if 'Pause' in buttons else '')
             return
