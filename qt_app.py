@@ -1971,7 +1971,7 @@ CONSCRAFTER_DEFAULTS={'order':['Res Scrolls','Essence of Celerity','Armor of Sal
 
 
 CRAFT_SHORT={'Res Scrolls':'Res Scrolls','Essence of Celerity':'Essence','Armor of Salvation':'Armor','Grail of Might':'Grail',
-    'Jadeite Summoning Stone':'Jadeite'}
+    'Jadeite Summoning Stone':'Turtle Stone'}
 
 
 def craft_section(path,section):
@@ -1985,7 +1985,7 @@ def craft_section(path,section):
     for item,short in CRAFT_SHORT.items():
         try:values[short]=int(ini[section].get(item,'0') or 0)
         except ValueError:values[short]=0
-    if not values.get('Jadeite'):values.pop('Jadeite',None)  # only shown once an account has made or holds some
+    if not values.get('Turtle Stone'):values.pop('Turtle Stone',None)  # only shown once an account has made or holds some
     return values
 
 
@@ -2646,9 +2646,10 @@ class InventoryQueue:
     bot's status file, and leaves the account as it was (farming, paused or closed). Survives a hub restart."""
     START_SECONDS=900
     QUIET_SECONDS=600
+    GONE_SECONDS=10  # a relaunch looks like a closed bot for a moment, between the old process and the new one
 
     def __init__(self,desktop):
-        self.desktop=desktop;self.path=desktop.data/'inventory_jobs.json';self.next_tick=0.0
+        self.gone={};self.desktop=desktop;self.path=desktop.data/'inventory_jobs.json';self.next_tick=0.0
         try:jobs=json.loads(self.path.read_text('utf-8'))
         except (OSError,ValueError):jobs=[]
         self.jobs=[job for job in jobs if isinstance(job,dict) and job.get('id') and job.get('account')] if isinstance(jobs,list) else []
@@ -2736,7 +2737,12 @@ class InventoryQueue:
         session=self.desktop.sessions.get(job['account'])
         if session is None:return True
         if session.get('auto_restart') or session.get('auto_restart_at') is not None:return False
-        return session['stopping'] or session['process'].poll() is not None
+        process=session.get('process');return bool(session.get('stopping')) or process is None or process.poll() is not None
+
+    def closed(self,job):
+        """The bot is gone and stays gone. The other thread restarts bots, so a single look can fall into the gap."""
+        if not self.session_gone(job):self.gone.pop(job['id'],None);return False
+        return time.monotonic()-self.gone.setdefault(job['id'],time.monotonic())>=self.GONE_SECONDS
 
     def watch(self,job):
         if job.get('release_at') and time.time()>job['release_at'] and not job.get('cancelling'):self.cancel(job['id'])  # the other side is gone
@@ -2748,15 +2754,16 @@ class InventoryQueue:
             job['errors']=status['errors'][-8:]
             job['reported']=True
             if status.get('state') in INVENTORY_FINAL:self.finish(job,status['state'],status.get('text',''));return
-            if self.session_gone(job):self.finish(job,'failed','The bot closed before it was done. Last step: '+status.get('text',''));return
+            if self.closed(job):self.finish(job,'failed','The bot closed before it was done. Last step: '+status.get('text',''));return
             if age>self.QUIET_SECONDS:self.finish(job,'failed','The bot stopped reporting. Last step: '+status.get('text',''));return
             if not job.get('cancelling'):self.show(job,status.get('text',''),'running')
             return
-        if self.session_gone(job):self.finish(job,'failed','The bot closed before it could begin')
+        if self.closed(job):self.finish(job,'failed','The bot closed before it could begin')
         elif time.time()-job.get('started',0)>self.START_SECONDS:self.finish(job,'failed','The game did not get ready within 15 minutes')
 
     PAIR_SECONDS=60
     def finish(self,job,state,text):
+        self.gone.pop(job['id'],None)
         for other in self.jobs:
             if other is job or not job.get('pair') or other.get('pair')!=job['pair'] or other['state'] in INVENTORY_FINAL or other.get('release_at'):continue
             if other['state']=='queued':self.show(other,'The other bot did not get ready','cancelled')
@@ -4088,6 +4095,7 @@ class Desktop(QMainWindow):
             path=self.craft_totals_path(name)
             info['farm']='ConsCrafter';info['crafted']=craft_totals(path);info['avg_cost']=craft_average_costs(path)
             info['stock']=craft_section(path.with_name('stock_'+path.name[len('crafted_'):]),'Stock')
+            if info['stock']:info['stock'].setdefault('Turtle Stone',0)  # !status always lists them, also when there are none
         return info
 
     def remote_bot_state(self,name,running):
