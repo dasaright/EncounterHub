@@ -9,6 +9,7 @@ import queue
 import subprocess
 import sys
 import re
+import textwrap
 import threading
 import time
 from PySide6.QtCore import Qt, QTimer, QSignalBlocker, QByteArray, QBuffer, QIODevice
@@ -20,7 +21,8 @@ import app_main as engine
 from supervisor import ensure, RemoteProcess, command_line
 from supply_manager import SupplyDialog, normalize_config, PROFILES, MARKET_FILE, read_market_prices, apply_market_prices
 from supply_manager import (INVENTORY_STORAGE, INVENTORY_STORAGE_NAME, inventory_file_key, build_inventory, inventory_groups,
-    available_quantity, deletable_quantity, without_characters, hidden_key, plan_layout, valid_plan_options, layout_goal, LayoutState, next_layout_jobs, inventory_job_text, parse_job_status, matching_first, search_tokens)
+    available_quantity, deletable_quantity, without_characters, hidden_key, plan_layout, valid_plan_options, layout_goal, LayoutState, next_layout_jobs, inventory_job_text, parse_job_status, matching_first, search_tokens,
+    parse_request, named_items, request_stock, pick_stacks, trading_characters, STACK, TAKE_ALL, chest_slots, estimated_slots, open_space_goal, counts_stacks, with_stacks)
 
 
 
@@ -2667,7 +2669,9 @@ class InventoryQueue:
     def add(self,kind,account,**details):
         job=dict(id=os.urandom(6).hex(),kind=kind,account=account,state='queued',text='Waiting for its turn',errors=[],
                  created=time.strftime('%Y-%m-%d %H:%M'),**details)
-        self.jobs.append(job);self.save();return job['id']
+        # A trade somebody asked for by whisper goes before everything that has not begun yet, except earlier requests.
+        place=next((i for i,other in enumerate(self.jobs) if other['state']=='queued' and not other.get('request')),len(self.jobs)) if details.get('request') else len(self.jobs)
+        self.jobs.insert(place,job);self.save();return job['id']
 
     def unfinished(self,account=None,kind=None):
         return [job for job in self.jobs if job['state'] not in INVENTORY_FINAL and account in (None,job['account']) and kind in (None,job['kind'])]
@@ -2802,9 +2806,11 @@ class LayoutRun:
 
     def start(self,plan,inventory):
         desktop=self.desktop;mains=desktop.farming_characters()
-        goal=layout_goal(inventory,plan,mains,{tuple(k) for k in desktop.hidden_items()},desktop.crafting_accounts())
+        self.begin(layout_goal(inventory,plan,mains,{tuple(k) for k in desktop.hidden_items()},desktop.crafting_accounts()),inventory)
+
+    def begin(self,goal,inventory,auto=False):
         left=LayoutState(inventory,goal).missing()
-        self.data=dict(goal=goal,state='running',text='Starting',round=0,jobs=[],left=left,total=left,before=None);self.save()
+        self.data=dict(goal=goal,state='running',text='Starting',round=0,jobs=[],left=left,total=left,before=None,auto=auto);self.save()
 
     def resume(self):self.data.update(before=None,jobs=[]);self.set('running','Going on')
 
@@ -2812,7 +2818,21 @@ class LayoutRun:
         self.set('stopped',text);jobs=self.desktop.inventory_jobs
         for identifier in self.round_jobs():jobs.cancel(identifier)
 
+    AUTO_SECONDS=1800;AUTO_SLOTS=3  # between two automatic runs; fewer slots are not worth stopping a bot
+    next_look=0.0;last_auto=None
+    def look_for_open_spaces(self):
+        """A shared chest is running low: put stacks into free character slots, if only running bots are needed for it."""
+        now=time.monotonic();desktop=self.desktop
+        if now<self.next_look or not desktop.spaces_limit():return
+        self.next_look=now+60
+        if self.last_auto is not None and now-self.last_auto<self.AUTO_SECONDS or desktop.inventory_jobs.unfinished():return
+        if self.data.get('state')=='stopped' and not self.data.get('auto'):return  # the user may want to continue that one
+        inventory,found=desktop.open_spaces()
+        if found['slots']<self.AUTO_SLOTS or not all(desktop.account_busy(key) for key in found['goal']['places']):return
+        self.last_auto=now;self.begin(found['goal'],inventory,True)
+
     def tick(self):
+        if not self.running():self.look_for_open_spaces()
         if not self.running():return
         jobs=self.desktop.inventory_jobs
         if jobs.unfinished():return
@@ -2839,9 +2859,87 @@ class LayoutRun:
                 jobs.add('trade',source,partner=mains[target],district=list(self.DISTRICT),items=items,pair=pair)]
 
 
+class TradeDesk:
+    """Trade requests by whisper. The bot of the chosen account passes on what registered traders whisper to it ("Trade me 7
+    pie"); this answers through the same bot and then has the accounts that hold the stacks trade them."""
+    DISTRICT=(-2,0,1);PLACE='Great Temple of Balthazar Int'
+    REPLY_SECONDS=12  # how long the trade waits for the answer to be sent: that bot may be the one it stops
+    OLD_SECONDS=120
+    WHISPER=88  # characters of one whisper, with room for the name
+
+    def __init__(self,desktop):self.desktop=desktop;self.next_tick=0.0;self.waiting=[]
+
+    def tick(self):
+        now=time.monotonic()
+        if now<self.next_tick:return
+        self.next_tick=now+1
+        for entry in list(self.waiting):
+            if entry['reply'].exists() and now<entry['until']:continue
+            self.waiting.remove(entry)
+            for account,items in entry['jobs'].items():
+                self.desktop.inventory_jobs.add('trade' if items else 'collect',account,partner=entry['trader'],district=list(self.DISTRICT),items=items,request=True)
+        if self.waiting:return  # one answer at a time
+        key=self.desktop.trade_desk()
+        for path in sorted((self.desktop.exe.parent/'Log').glob('tradereq_*.tsv'),key=lambda p:p.name):
+            try:text=path.read_text('utf-8','replace');age=time.time()-path.stat().st_mtime;path.unlink()
+            except OSError:continue
+            cells=text.strip('\r\n').split('\t')
+            bot=path.name[len('tradereq_'):].rsplit('__',1)[0]
+            if len(cells)!=3 or not key or age>self.OLD_SECONDS or not CHARACTER_NAME.fullmatch(cells[0]) or cells[1] not in self.desktop.registered_traders() or \
+                bot not in [inventory_file_key(name) for name in self.desktop.account_characters.get(key,[])]:continue
+            answer,jobs=self.answer(cells[1],cells[2]);reply=self.desktop.exe.parent/'Config'/('tradereply_'+bot+'.tsv')
+            try:
+                reply.parent.mkdir(exist_ok=True);temp=reply.with_suffix('.tmp')
+                temp.write_bytes(''.join(cells[0]+'\t'+line+'\r\n' for line in textwrap.wrap(answer,self.WHISPER)).encode('utf-8'));os.replace(temp,reply)
+            except OSError as exc:self.desktop.notice.setText('Could not answer the trade request: '+str(exc))
+            self.desktop.notice.setText('Trade request from '+cells[0]+': '+cells[2]+' → '+answer)
+            self.waiting.append({'trader':cells[1],'jobs':jobs,'reply':reply,'until':now+self.REPLY_SECONDS});return
+
+    def answer(self,trader,text):
+        """What to whisper back, and the items to trade per account."""
+        if TAKE_ALL.fullmatch(text.strip()):return self.take_all(trader)
+        desktop=self.desktop;request=parse_request(text)
+        if not request or request[0]<1:return 'Tell me how many stacks of what, for example: Trade me 7 pie. Or: Take this stuff',{}
+        stacks,query=request;reserved={}
+        for job in desktop.inventory_jobs.unfinished():
+            if job['kind']!='trade':continue
+            for i in job['items']:
+                where=(job['account'],i['who'],i['model'],i['extra'],i['code']);reserved[where]=reserved.get(where,0)+i['quantity']
+        everything=desktop.inventory_now()
+        inventory={key:data for key,data in everything.items() if key in desktop.rows and trader not in data['roster'] and trader not in desktop.account_characters.get(key,[])}
+        stock=request_stock(inventory,{tuple(k) for k in desktop.hidden_items()},reserved)
+        names=named_items(query,set(stock))
+        if len(names)>1:
+            here=[name for name in names if name in stock]
+            if len(here)>1:return 'Which one: '+', '.join(here[:5])+'?',{}
+            names=here
+        if not names:return '"'+query[:40]+'" is not a consumable I have',{}
+        name=names[0];places=stock.get(name,{});have=sum(sum(kinds.values()) for kinds in places.values())
+        if have<stacks:return ('Only '+str(have) if have else 'No')+' full stack'+('' if have==1 else 's')+' of '+name+' available',{}
+        bases={key:desktop.inventory_jobs.character(key) for key in inventory};jobs={}
+        for account,who,(model,extra,code,full),count in pick_stacks(places,stacks,bases):
+            jobs.setdefault(account,[]).append({'who':who,'model':model,'extra':extra,'quantity':count*STACK,'code':code,'name':full})
+        characters=[who for account,items in jobs.items() for who in trading_characters(items,bases[account])]
+        minutes=1+3*len(desktop.inventory_jobs.unfinished())  # stopping, switching and travelling took 62 seconds live
+        return 'Meet '+self.PLACE+' and trade '+', then '.join(characters)+' in about '+str(minutes)+' minute'+('' if minutes==1 else 's'),jobs
+
+
+    def take_all(self,trader):
+        """The account with the most room in its shared chest takes whatever the trader gives."""
+        desktop=self.desktop;jobs=desktop.inventory_jobs;choices=[]
+        for key,data in desktop.inventory_now().items():
+            base=jobs.character(key);chest=data['places'].get(INVENTORY_STORAGE);bags=data['places'].get(base)
+            if key not in desktop.rows or trader in data['roster'] or trader in desktop.account_characters.get(key,[]) or not chest or not bags:continue
+            room=chest_slots(chest)-sum(8<=row[0]<=21 for row in chest['rows']);free=(bags.get('slots') or estimated_slots(bags['rows']))-sum(1<=row[0]<=4 for row in bags['rows'])
+            if room>=7 and free>=7:choices.append((key in desktop.crafting_accounts(),bool(jobs.unfinished(key)),-room,key,base))  # a crafting bot would use up materials
+        if not choices:return 'I have no room: the shared chests are full',{}
+        *_,key,base=min(choices);minutes=1+3*len(jobs.unfinished())
+        return 'Meet '+self.PLACE+' and trade '+base+' in about '+str(minutes)+' minute'+('' if minutes==1 else 's')+'. I accept everything and leave 90 seconds after your last trade',{key:[]}
+
+
 class RegisteredTradersDialog(QDialog):
     """Characters whose accounts may receive items."""
-    def __init__(self,parent,traders,known):
+    def __init__(self,parent,traders,known,accounts=(),desk=''):
         super().__init__(parent);self.setWindowTitle('Registered Traders');self.resize(440,420)
         layout=QVBoxLayout(self)
         text=QLabel('Characters that are safe to trade to. One name covers every character on that account: the bots add it to their friend list, '
@@ -2855,6 +2953,12 @@ class RegisteredTradersDialog(QDialog):
         add.setAutoDefault(False)
         self.list=QListWidget();self.list.addItems(traders);layout.addWidget(self.list,1)
         self.problem=QLabel('');self.problem.setWordWrap(True);layout.addWidget(self.problem)
+        requests=QHBoxLayout();layout.addLayout(requests);requests.addWidget(QLabel('Trade requests by whisper to'))
+        self.desk=QComboBox();self.desk.addItem('Nobody (off)','')
+        for key,label in accounts:self.desk.addItem(label,key)
+        self.desk.setCurrentIndex(max(0,self.desk.findData(desk)));requests.addWidget(self.desk,1)
+        text=QLabel('These traders can whisper that account "Trade me 7 pie" for 7 full stacks. It shows as Away while its bot runs, so whispers reach it.')
+        text.setWordWrap(True);text.setStyleSheet('color:#8b9aab;');layout.addWidget(text)
         bottom=QHBoxLayout();layout.addLayout(bottom)
         remove=QPushButton('Remove');remove.setAutoDefault(False);remove.clicked.connect(self.remove);bottom.addWidget(remove);bottom.addStretch()
         buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Save|QDialogButtonBox.StandardButton.Cancel)
@@ -2928,12 +3032,18 @@ class OrganizeDialog(QDialog):
         self.tabs=QTabWidget();layout.addWidget(self.tabs,1)
         self.tree=QTreeWidget();self.tree.setColumnCount(5);self.tree.setHeaderLabels(('Character','Filled with','Slots now','Slots after','Notes'));self.tabs.addTab(self.tree,'Layout')
         self.moves=QTreeWidget();self.moves.setColumnCount(5);self.moves.setHeaderLabels(('Item','Qty','From','To','How'));self.moves.setRootIsDecorated(False);self.tabs.addTab(self.moves,'Moves')
-        for tree,widths in ((self.tree,(300,300,90,100)),(self.moves,(280,80,250,250))):
+        for tree,widths in ((self.tree,(300,300,90,100)),(self.moves,(280,150,250,250))):
             tree.setAlternatingRowColors(True);tree.setUniformRowHeights(True);tree.setStyleSheet(CHECK_STYLE)
             for column,width in enumerate(widths):tree.setColumnWidth(column,width)
         note=QLabel('Untick a character to leave it alone. Main characters are emptied and never filled. Free equipment pack slots take weapons; what is in the packs already stays. Kits, armor, quest items, conset items, Res Scrolls, commendations, '
                     'untradable and hidden items stay where they are, and so do the materials of an account that crafts.')
         note.setWordWrap(True);note.setStyleSheet('color:#8b9aab;');layout.addWidget(note)
+        spaces=QHBoxLayout();layout.addLayout(spaces);self.spaces=QLabel('');self.spaces.setWordWrap(True);spaces.addWidget(self.spaces,1)
+        self.auto=QCheckBox('Store by itself when a chest has fewer free slots than');self.auto.setChecked(bool(pane.spaces));spaces.addWidget(self.auto)
+        self.limit=QSpinBox();self.limit.setRange(1,100);self.limit.setValue(pane.spaces or 15);spaces.addWidget(self.limit)
+        self.auto.toggled.connect(self.change_spaces);self.limit.editingFinished.connect(self.change_spaces)
+        self.spaces_button=QPushButton('Use Open Spaces');self.spaces_button.setToolTip('Put stacks from the shared chests into free slots of the storage characters, without rearranging anything else')
+        self.spaces_button.clicked.connect(self.use_spaces);spaces.addWidget(self.spaces_button)
         buttons=QHBoxLayout();layout.addLayout(buttons)
         reset=QPushButton('Reset my changes');reset.clicked.connect(self.reset);buttons.addWidget(reset);buttons.addStretch()
         self.delete_button=QPushButton('Delete Marked…');self.delete_button.clicked.connect(self.delete_marked);buttons.addWidget(self.delete_button)
@@ -2950,6 +3060,8 @@ class OrganizeDialog(QDialog):
     def refresh(self):
         host=self.pane.host
         self.plan=plan=plan_layout(self.inventory,host.farming_characters(),self.options,self.pane.hidden,host.crafting_accounts())
+        self.found=open_space_goal(self.inventory,host.farming_characters(),self.options,self.pane.hidden,host.crafting_accounts(),self.limit.value(),True)
+        self.spaces.setText('<b>Open spaces</b> (chest / characters): '+', '.join(f'{host.account_label(a)} {chest} / {bags}' for a,(chest,bags) in self.found['open'].items())+f". {self.found['slots']} chest stack(s) fit.")
         characters,chests,themes,kinds=plan['characters'],plan['chests'],plan['themes'],plan['kinds'];order={key:i for i,key in enumerate(host.account_characters)}
         self.wheres=sorted(list(characters)+list(chests),key=lambda w:(order.get(w[0],99),w in chests,w[1].lower()));opened={self.tree.topLevelItem(i).text(0) for i in range(self.tree.topLevelItemCount()) if self.tree.topLevelItem(i).isExpanded()}
         with QSignalBlocker(self.tree):
@@ -2968,7 +3080,7 @@ class OrganizeDialog(QDialog):
                 row.setForeground(4,QColor('#8b9aab'));font=row.font(0);font.setBold(True);row.setFont(0,font)
                 if not chest:row.setCheckState(0,Qt.CheckState.Checked if c['used'] else Qt.CheckState.Unchecked)
                 for theme,(slots,quantity) in groups:
-                    child=QTreeWidgetItem([themes[theme]['label'],f'{quantity:,}','',str(slots),'your choice' if list(where) in self.options.get('pins',{}).get(theme,[]) else ''])
+                    child=QTreeWidgetItem([themes[theme]['label'],with_stacks(quantity,theme in kinds and kinds[theme]['stacks']),'',str(slots),'your choice' if list(where) in self.options.get('pins',{}).get(theme,[]) else ''])
                     child.setData(0,self.WHERE,index);child.setData(0,self.THEME,theme);row.addChild(child)
                     names={}
                     for key,amount in c['items'].items():
@@ -2982,13 +3094,13 @@ class OrganizeDialog(QDialog):
             if doomed:
                 row=QTreeWidgetItem(['To be deleted',', '.join(themes[t]['label'] for t in doomed),str(len(plan['deletions'])),'0','not deleted yet']);row.setForeground(0,QColor('#f2a65a'));row.setData(0,self.WHERE,-1)
                 for theme,entries in doomed.items():
-                    child=QTreeWidgetItem([themes[theme]['label'],f"{sum(e['quantity'] for e in entries):,}",str(len(entries)),'',str(len({e['where'] for e in entries}))+' places']);child.setData(0,self.THEME,theme);child.setData(0,self.WHERE,-1);row.addChild(child)
+                    child=QTreeWidgetItem([themes[theme]['label'],with_stacks(sum(e['quantity'] for e in entries),theme in kinds and kinds[theme]['stacks']),str(len(entries)),'',str(len({e['where'] for e in entries}))+' places']);child.setData(0,self.THEME,theme);child.setData(0,self.WHERE,-1);row.addChild(child)
                 self.tree.insertTopLevelItem(0,row);row.setExpanded(True)
             self.tree.verticalScrollBar().setValue(position)
         self.delete_button.setVisible(bool(plan['deletions']));self.moves.clear()
         for move in sorted(plan['moves'],key=lambda m:(m['trade'],kinds[m['kind']]['name'])):
             how='Trade between bots' if move['trade'] else 'Same account' if INVENTORY_STORAGE in (move['from'][1],move['to'][1]) else 'Same account, through the chest'
-            self.moves.addTopLevelItem(QTreeWidgetItem([kinds[move['kind']]['name'],f"{move['quantity']:,}",self.name(move['from']),self.name(move['to']),how]))
+            self.moves.addTopLevelItem(QTreeWidgetItem([kinds[move['kind']]['name'],with_stacks(move['quantity'],kinds[move['kind']]['stacks']),self.name(move['from']),self.name(move['to']),how]))
         trades=sum(m['trade'] for m in plan['moves']);used=[c for c in characters.values() if c['used']]
         self.summary.setText(f"<b>This is only a preview: nothing moves.</b> {sum(c['single'] for c in used)} of {len(used)} characters end up with one kind of item, "
             f"{sum(c['after']>=c['slots'] for c in used)} are full.<br>Shared chests go from {sum(c['before'] for c in chests.values())} to {sum(c['after'] for c in chests.values())} used slots, "
@@ -3041,6 +3153,15 @@ class OrganizeDialog(QDialog):
             text=(result or {}).get('message') if isinstance(result,dict) else '';self.message=text or error or 'The hub did not accept that.';self.show_progress();self.pane.poll()
         self.pane.host.inventory_request('inventory_layout',[action],done)
 
+    def change_spaces(self,*_):
+        limit=self.limit.value() if self.auto.isChecked() else 0
+        if limit==self.pane.spaces:return
+        self.pane.spaces=limit;self.pane.host.inventory_request('inventory_spaces',[limit],lambda result,error='':None);self.refresh()
+
+    def use_spaces(self):
+        if not self.found['slots']:self.message='Nothing in the shared chests fits into the open spaces.';self.show_progress();return
+        if QtDialogs.askyesno('Use open spaces',f"Store {self.found['slots']} stack(s) from the shared chests in free slots of the storage characters?\n\nBots that farm drop their run for it and go on afterwards."):self.command('spaces')
+
     def start(self):
         moves=self.plan['moves'];trades=sum(m['trade'] for m in moves)
         if not moves:self.message='Everything is already where it belongs.';self.show_progress();return
@@ -3085,7 +3206,7 @@ class InventoryPane(QWidget):
     CATEGORY=Qt.ItemDataRole.UserRole+1
 
     def __init__(self,host):
-        super().__init__();self.host=host;self.files={};self.stamps={};self.inventory={};self.jobs=[];self.traders=[]
+        super().__init__();self.host=host;self.files={};self.stamps={};self.inventory={};self.jobs=[];self.traders=[];self.desk='';self.spaces=0
         self.waiting=False;self.loaded=False;self.accounts_shown=None;self.entries=[];self.line_keys=[];self.lines={};self.jobs_shown=None;self.expanded=set()
         self.entry_keys=[];self.checked={};self.toggled=False;self.hidden=set();self.counts={};self.visible_keys=set();self.plan_options={};self.away=set();self.mains={};self.layout={}
         layout=QVBoxLayout(self);layout.setContentsMargins(16,16,16,16);layout.setSpacing(12)
@@ -3124,7 +3245,7 @@ class InventoryPane(QWidget):
         self.stored.itemChanged.connect(self.box_changed);self.stored.itemClicked.connect(self.row_clicked)
         self.stored.itemExpanded.connect(lambda item:self.expanded.add(self.row_key(item)))
         self.stored.itemCollapsed.connect(lambda item:self.expanded.discard(self.row_key(item)))
-        for column,width in enumerate((230,68,125,90)):self.stored.setColumnWidth(column,width)
+        for column,width in enumerate((230,130,125,90)):self.stored.setColumnWidth(column,width)
         stored.addWidget(self.stored,1)
         self.count=QLabel('');self.count.setWordWrap(True);stored.addWidget(self.count)
         self.scanned=QLabel('');self.scanned.setWordWrap(True);self.scanned.setStyleSheet('color:#8b9aab;');stored.addWidget(self.scanned)
@@ -3180,7 +3301,7 @@ class InventoryPane(QWidget):
         for name,(stamp,text) in (result.get('files') or {}).items():changed=True;self.files[name]=text;self.stamps[name]=stamp
         self.jobs=result.get('jobs') or [];self.show_jobs()
         if result.get('traders')!=self.traders or self.trader.count()==0:self.traders=list(result.get('traders') or []);self.show_traders()
-        self.mains=result.get('mains') or {};self.layout=result.get('layout') or {}
+        self.desk=result.get('desk') or '';self.spaces=result.get('spaces') or 0;self.mains=result.get('mains') or {};self.layout=result.get('layout') or {}
         if isinstance(result.get('plan'),dict):self.plan_options=result['plan']
         hidden={tuple(key) for key in result.get('hidden') or []}
         if hidden!=self.hidden:self.hidden=hidden;changed=True
@@ -3221,7 +3342,7 @@ class InventoryPane(QWidget):
         self.jobs_shown=self.jobs;self.activity.clear()
         words={'queued':'','starting':'','running':'','done':'Done','partial':'Partly done','failed':'Failed','cancelled':'Cancelled'}
         for job in reversed(self.jobs):
-            task='Scan all characters' if job['kind']=='scan' else 'Delete '+str(job.get('items') or 0)+' item(s)' if job['kind']=='delete' else 'Organize: '+str(job.get('items') or 0)+' step(s)' if job['kind']=='move' else 'Receive '+str(job.get('items') or 0)+' item(s) from '+str(job.get('partner')) if job['kind']=='receive' else 'Trade '+str(job.get('items') or 0)+' item(s) to '+str(job.get('partner'))
+            task='Scan all characters' if job['kind']=='scan' else 'Delete '+str(job.get('items') or 0)+' item(s)' if job['kind']=='delete' else 'Organize: '+str(job.get('items') or 0)+' step(s)' if job['kind']=='move' else 'Receive '+str(job.get('items') or 0)+' item(s) from '+str(job.get('partner')) if job['kind']=='receive' else 'Take everything from '+str(job.get('partner')) if job['kind']=='collect' else 'Trade '+str(job.get('items') or 0)+' item(s) to '+str(job.get('partner'))
             word=words.get(job['state'],'');text=': '.join(part for part in (word,job.get('text') or '') if part)
             if job.get('errors'):text+='  ·  '+'; '.join(job['errors'])
             item=QTreeWidgetItem([job.get('created') or '',self.host.account_label(job['account']),task,text]);item.setData(0,self.PLACES,job['id'])
@@ -3232,10 +3353,10 @@ class InventoryPane(QWidget):
     # ----- Stored ---------------------------------------------------------------------------------------------------
     def place_name(self,who):return INVENTORY_STORAGE_NAME if who==INVENTORY_STORAGE else who
 
-    def folder_row(self,key,name,members,where):
+    def folder_row(self,key,name,members,where,stacks=False):
         """A row that only opens: the total of its members, which are added, dragged and searched one by one."""
         owners={group['account'] for _,group in members}
-        folder=QTreeWidgetItem([name,f"{sum(group['quantity'] for _,group in members):,}",where,
+        folder=QTreeWidgetItem([name,with_stacks(sum(group['quantity'] for _,group in members),stacks),where,
             self.host.account_label(next(iter(owners))) if len(owners)==1 else str(len(owners))+' accounts',''])
         folder.setData(0,self.CATEGORY,key);folder.setFlags(folder.flags()&~Qt.ItemFlag.ItemIsDragEnabled)
         folder.setTextAlignment(1,Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter)
@@ -3250,7 +3371,7 @@ class InventoryPane(QWidget):
             if len(same)==1:result.append(same[0][0]);continue
             places={(group['account'],who) for _,group in same for who,_ in group['places']}
             where=self.place_name(next(iter(places))[1]) if len(places)==1 else str(len(places))+' places'
-            folder=self.folder_row(category+'/'+name,name,same,where)
+            folder=self.folder_row(category+'/'+name,name,same,where,counts_stacks(same[0][1]['item']))
             colors={group['item']['rarity'] for _,group in same}
             if len(colors)==1 and colors<=set(RARITY_COLORS):folder.setForeground(0,QColor(RARITY_COLORS[next(iter(colors))]))
             folder.setText(4,str(len(same))+' versions; open for details');folder.setForeground(4,QColor('#8b9aab'))
@@ -3381,7 +3502,7 @@ class InventoryPane(QWidget):
             hidden=hidden_key(group['account'],item) in self.hidden;entries=self.group_entries(group,counts)
             details=(['Hidden'] if hidden else [])+([item['blocked']] if item['blocked'] else [])+(['Unidentified'] if item['unidentified'] else [])+matching_first(item['details'],tokens)
             where=self.place_name(group['places'][0][0]) if len(group['places'])==1 else str(len(group['places']))+' places'
-            row=QTreeWidgetItem([item['name'],f"{group['quantity']:,}",where,label,'  ·  '.join(details)])
+            row=QTreeWidgetItem([item['name'],with_stacks(group['quantity'],counts_stacks(item)),where,label,'  ·  '.join(details)])
             self.add_entry(row,[entry for _,entry in entries],[key for key,_ in entries])
             row.setTextAlignment(1,Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter)
             row.setToolTip(4,'\n'.join(details));row.setToolTip(0,'\n'.join([item['name'],' '.join(p for p in (item['rarity'],item['type']) if p)]+details))
@@ -3391,7 +3512,7 @@ class InventoryPane(QWidget):
             if item['blocked']:row.setFlags(row.flags()&~Qt.ItemFlag.ItemIsDragEnabled);row.setForeground(4,QColor('#8b9aab'))
             if len(group['places'])>1:
                 for key,entry in entries:
-                    child=QTreeWidgetItem(['',f'{entry[2]:,}',self.place_name(entry[1]),'','']);self.add_entry(child,[entry],[key])
+                    child=QTreeWidgetItem(['',with_stacks(entry[2],counts_stacks(item)),self.place_name(entry[1]),'','']);self.add_entry(child,[entry],[key])
                     child.setTextAlignment(1,Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter)
                     if item['blocked']:child.setFlags(child.flags()&~Qt.ItemFlag.ItemIsDragEnabled)
                     row.addChild(child)
@@ -3514,9 +3635,10 @@ class InventoryPane(QWidget):
 
     def edit_traders(self):
         known={name for names in self.host.account_characters.values() for name in names}|{name for data in self.inventory.values() for name in data['roster']}
-        dialog=RegisteredTradersDialog(self,self.traders,known)
+        accounts=[(key,self.host.account_label(key)+' — '+(self.mains.get(key) or key)) for key in self.host.account_characters]
+        dialog=RegisteredTradersDialog(self,self.traders,known,accounts,self.desk)
         if dialog.exec()!=QDialog.DialogCode.Accepted:return
-        self.host.inventory_request('inventory_traders',[dialog.values()],self.answered)
+        self.host.inventory_request('inventory_traders',[dialog.values(),dialog.desk.currentData()],self.answered)
 
     def start_trade(self):
         partner=self.trader.currentData()
@@ -3614,9 +3736,7 @@ class Desktop(QMainWindow):
         footer.addStretch()
         self.notice=QLabel(status);self.notice.setWordWrap(True);outer.addWidget(self.notice)
         self.build_character_tab()
-        self.inventory_jobs=InventoryQueue(self);self.layout_run=LayoutRun(self)
-        try:self.write_traders()
-        except OSError:pass
+        self.inventory_jobs=InventoryQueue(self);self.layout_run=LayoutRun(self);self.desk=TradeDesk(self)
         self.inventory_pane=InventoryPane(self);self.tabs.addTab(self.inventory_pane,'Inventory')
         self.load_names()
         if self.broker:self.reconnect()
@@ -4215,7 +4335,7 @@ class Desktop(QMainWindow):
                 'remove_account':saved(self.apply_remove_account,str),
                 'bot_log':lambda key,lines=300:self.bot_log(key,lines) if is_row(key) and isinstance(lines,int) else False,
                 'inventory':self.inventory_snapshot,'inventory_scan':self.inventory_scan,'inventory_trade':self.inventory_trade,
-                'inventory_delete':self.inventory_delete,'inventory_hide':self.inventory_hide,'inventory_plan':self.inventory_plan,'inventory_layout':self.inventory_layout,'inventory_transfer':self.inventory_transfer,'inventory_characters':self.inventory_characters,'inventory_cancel':self.inventory_cancel,'inventory_traders':self.save_traders,
+                'inventory_delete':self.inventory_delete,'inventory_hide':self.inventory_hide,'inventory_plan':self.inventory_plan,'inventory_layout':self.inventory_layout,'inventory_spaces':self.inventory_spaces,'inventory_transfer':self.inventory_transfer,'inventory_characters':self.inventory_characters,'inventory_cancel':self.inventory_cancel,'inventory_traders':self.save_traders,
                 'check_update':lambda:self.check_update() is None,
                 'update_now':lambda:self.update_now() is None}
 
@@ -4250,14 +4370,20 @@ class Desktop(QMainWindow):
             except OSError:continue
             files[name]=[found[name],text];size+=len(text)
         return {'files':files,'gone':[name for name in known if name not in found],'more':more,'jobs':self.inventory_jobs.summary(),
-                'traders':self.registered_traders(),'hidden':self.hidden_items(),'plan':self.settings.get('inventory_plan',{}),
+                'traders':self.registered_traders(),'desk':self.trade_desk(),'spaces':self.spaces_limit(),'hidden':self.hidden_items(),'plan':self.settings.get('inventory_plan',{}),
                 'away':self.settings.get('inventory_away',[]),'mains':self.farming_characters(),'layout':self.layout_run.summary()}
 
     def registered_traders(self):
         return [name for name in self.settings.get('traders',[]) if isinstance(name,str) and CHARACTER_NAME.fullmatch(name)]
 
-    def save_traders(self,names):
+    def trade_desk(self):
+        """The account that takes trade requests by whisper, or ''."""
+        key=self.settings.get('trade_desk','');return key if key in self.account_characters else ''
+
+    def save_traders(self,names,desk=None):
         if not isinstance(names,list) or not all(isinstance(n,str) and CHARACTER_NAME.fullmatch(n) for n in names):return False
+        if desk is not None and desk!='' and desk not in self.account_characters:return False
+        if desk is not None:self.settings['trade_desk']=desk
         self.settings['traders']=list(dict.fromkeys(names));self.save()
         try:self.write_traders()
         except OSError as exc:return {'message':'Saved, but the bots could not be told: '+str(exc)}
@@ -4265,12 +4391,13 @@ class Desktop(QMainWindow):
 
     def write_traders(self):
         """Config\\traders.txt: the bots read it again every few seconds, also in the middle of a trading session."""
-        path=self.exe.parent/'Config'/'traders.txt';text=''.join(name+'\r\n' for name in self.registered_traders())
-        try:
-            if path.read_bytes()==text.encode('utf-8'):return
-        except OSError:
-            if not text:return
-        path.parent.mkdir(exist_ok=True);temp=path.with_suffix('.tmp');temp.write_bytes(text.encode('utf-8'));os.replace(temp,path)
+        for name,lines in (('traders.txt',self.registered_traders()),('tradedesk.txt',self.account_characters.get(self.trade_desk(),[]))):
+            path=self.exe.parent/'Config'/name;text=''.join(line+'\r\n' for line in lines)
+            try:
+                if path.read_bytes()==text.encode('utf-8'):continue
+            except OSError:
+                if not text:continue
+            path.parent.mkdir(exist_ok=True);temp=path.with_suffix('.tmp');temp.write_bytes(text.encode('utf-8'));os.replace(temp,path)
 
     def inventory_scan(self,keys):
         if not isinstance(keys,list):return False
@@ -4345,6 +4472,19 @@ class Desktop(QMainWindow):
             except OSError:pass
         return without_characters(build_inventory(files,self.account_characters),{tuple(w) for w in self.settings.get('inventory_away',[])})
 
+    def spaces_limit(self):
+        """A shared chest with fewer free slots than this is emptied into open character slots by itself; 0 = never."""
+        limit=self.settings.get('inventory_spaces',0);return limit if type(limit) is int and 0<=limit<=100 else 0
+
+    def inventory_spaces(self,limit):
+        if type(limit) is not int or not 0<=limit<=100:return False
+        self.settings['inventory_spaces']=limit;self.save()
+        return {'message':'Chests with fewer than '+str(limit)+' free slots are emptied into open spaces by themselves.' if limit else 'Chests are not emptied by themselves.'}
+
+    def open_spaces(self,every=False):
+        inventory=self.inventory_now()
+        return inventory,open_space_goal(inventory,self.farming_characters(),self.settings.get('inventory_plan',{}),{tuple(k) for k in self.hidden_items()},self.crafting_accounts(),self.spaces_limit() or 15,every)
+
     def inventory_layout(self,action,single=False):
         """Start, stop or continue carrying out the Organize plan; single stops again after one round."""
         run=self.layout_run
@@ -4352,12 +4492,16 @@ class Desktop(QMainWindow):
         if action=='stop':
             if not run.running():return {'message':'Nothing is being organized.'}
             run.stop();return {'message':run.data['text']}
-        if action not in ('start','continue'):return False
+        if action not in ('start','continue','spaces'):return False
         if run.running():return {'message':'The characters are already being organized.'}
         if self.inventory_jobs.unfinished():return {'message':'Wait until the current inventory task is finished.'}
         if action=='continue':
             if run.data.get('state')!='stopped':return {'message':'There is nothing to continue.'}
             run.resume();run.data['single']=single;run.save();return {'message':'Going on with organizing.'}
+        if action=='spaces':
+            inventory,found=self.open_spaces(True)
+            if not found['slots']:return {'message':'Nothing in the shared chests fits into the open spaces.'}
+            run.begin(found['goal'],inventory);return {'message':'Storing '+str(found['slots'])+' stack(s) in open spaces.'}
         inventory=self.inventory_now();plan=plan_layout(inventory,self.farming_characters(),self.settings.get('inventory_plan',{}),{tuple(k) for k in self.hidden_items()},self.crafting_accounts())
         guessed=sorted({self.account_label(w[0]) for w,c in plan['characters'].items() if c['used'] and not c['measured']})
         if guessed:return {'message':'Scan '+', '.join(guessed)+' first: the bag sizes there are only estimated.'}
@@ -4426,6 +4570,8 @@ class Desktop(QMainWindow):
         order=[key for key in self.settings.get('account_order',[]) if isinstance(key,str)]
         groups.sort(key=lambda group:order.index(group[0]) if group[0] in order else len(order))
         self.account_characters={key:list(names) for key,names in groups}
+        try:self.write_traders()
+        except OSError:pass
         self.table.setRowCount(0);self.rows.clear();self.row_widgets.clear()
         changed=False
         for index,(key,names) in enumerate(groups):
@@ -4780,7 +4926,7 @@ class Desktop(QMainWindow):
 
     def tick(self):
         if self.closing:return
-        self.refresh_market_prices();self.inventory_jobs.tick();self.layout_run.tick()
+        self.refresh_market_prices();self.desk.tick();self.inventory_jobs.tick();self.layout_run.tick()
         try:
             while True:
                 name,column,value=self.monitor_events.get_nowait()

@@ -153,7 +153,7 @@ EndFunc
 ; Party, builds and hard mode, then the resign spot. Called at start, after a restart and on resume.
 Func Fiber_Setup()
 	Local $l_i_Ping = Other_GetPing()
-	Friend_SetOfflineStatus()
+	Inv_SetFarmStatus()
 	Sleep(500 + $l_i_Ping)
 
 	If Map_GetMapID() <> $GC_I_FIBER_OUTPOST Then

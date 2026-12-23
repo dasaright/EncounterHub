@@ -5209,6 +5209,7 @@ Global Const $GC_I_INV_PASSIVE_MS = 60000 ; shortest time between two passive re
 Global Const $GC_I_INV_PASSIVE_NAMES = 25 ; item names decoded per passive refresh (each one waits for a game frame)
 Global Const $GC_I_INV_REWRITE_MS = 600000 ; an unchanged snapshot still gets a new time this often
 Global Const $GC_I_INV_TRADE_WAIT_MS = 600000 ; how long to wait for the trader before giving up on a character
+Global Const $GC_I_INV_COLLECT_IDLE_MS = 90000 ; "take this stuff" ends this long after the last trade
 Global Const $GC_I_INV_TRADE_SLOTS = 7
 Global Const $GC_I_INV_UIMSG_LOGOUT = 0x1000009D ; wparam { 0, 0 } = back to character select
 
@@ -5471,6 +5472,7 @@ Func Inv_TakeJob()
 	Next
 	If $g_s_InvJobID = "" Then Return False
 	If $g_s_InvJobKind = "delete" Or $g_s_InvJobKind = "move" Then Return UBound($g_av2_InvJobItems) > 0
+	If $g_s_InvJobKind = "collect" Then Return $g_s_InvJobPartner <> ""
 	If $g_s_InvJobKind = "receive" Then Return $g_s_InvJobPartner <> "" And UBound($g_av2_InvJobItems) > 0
 	If $g_s_InvJobKind <> "scan" And ($g_s_InvJobKind <> "trade" Or $g_s_InvJobPartner = "" Or UBound($g_av2_InvJobItems) = 0) Then Return False
 	Return True
@@ -5515,7 +5517,7 @@ Func Inv_RunJobAtStart()
 		$l_s_State = Inv_RunScan($l_s_Base)
 	ElseIf $g_s_InvJobKind = "move" Then
 		$l_s_State = Inv_RunMove()
-	ElseIf $g_s_InvJobKind = "receive" Then
+	ElseIf $g_s_InvJobKind = "receive" Or $g_s_InvJobKind = "collect" Then
 		$l_s_State = Inv_RunReceive($l_s_Base)
 	ElseIf $g_s_InvJobKind = "delete" Then
 		$l_s_State = Inv_RunDelete($l_s_Base)
@@ -5889,9 +5891,12 @@ Func Inv_BuildBatch($a_s_Who, $a_b_Chest)
 		Local $l_i_Left = $g_av2_InvJobItems[$j][$GC_I_INVJOB_QTY] - $g_av2_InvJobItems[$j][$GC_I_INVJOB_DONE]
 		If $l_i_Left <= 0 Then ContinueLoop
 		Local $l_b_Layout = ($g_av2_InvJobItems[$j][$GC_I_INVJOB_OP] <> "") ; these leave material storage and untradable copies alone
+		; Whole stacks are wanted: take the full ones first, so that they do not get split over more slots.
+		For $l_i_Pass = (Mod($l_i_Left, 250) = 0 ? 0 : 1) To 1
 		Local $l_av2_Items = $l_b_FromChest ? Item_GetStorageArray(Not $l_b_Layout) : Item_GetInventoryArray(True, True, True, True, True)
 		For $i = 0 To UBound($l_av2_Items) - 1
 			If $l_i_Left <= 0 Or UBound($l_av2_Batch) >= $GC_I_INV_TRADE_SLOTS Then ExitLoop
+			If $l_i_Pass = 0 And $l_av2_Items[$i][$GC_I_INVENTORY_QUANTITY] < 250 Then ContinueLoop
 			If $l_av2_Items[$i][$GC_I_INVENTORY_MODELID] <> $g_av2_InvJobItems[$j][$GC_I_INVJOB_MODEL] Then ContinueLoop
 			Local $l_p_Item = $l_av2_Items[$i][$GC_I_INVENTORY_PTR]
 			If Inv_BatchHas($l_av2_Batch, $l_av2_Items[$i][$GC_I_INVENTORY_ITEMID]) Or Not Inv_Matches($l_p_Item, $j) Then ContinueLoop
@@ -5921,6 +5926,7 @@ Func Inv_BuildBatch($a_s_Who, $a_b_Chest)
 				$l_i_Left -= $l_i_Take
 				$l_i_Stack -= $l_i_Take
 			WEnd
+		Next
 		Next
 	Next
 	Return $l_av2_Batch
@@ -6114,6 +6120,128 @@ Func Inv_TradeCharacter($a_s_Who, $a_b_Chest)
 	Inv_Snapshot()
 	Return $l_b_Continue
 EndFunc   ;==>Inv_TradeCharacter
+
+#Region InventoryDesk
+; Trade requests by whisper: a registered trader whispers the account the hub chose for it "Trade me 7 pie"
+; or "take this stuff".
+;   Config\tradedesk.txt               characters of that account, one per line (written by the hub)
+;   Log\tradereq_<base>__<n>.tsv       one request for the hub: sender, trader, text
+;   Config\tradereply_<base>.tsv       whispers the hub wants sent: character, text; deleted here once they are sent
+; The chat hook only runs on that account. It shows as Away instead of Offline, or nobody could whisper to it.
+Global $g_b_InvDeskReady = False ; the game is loaded and its addresses are known
+Global $g_b_InvDesk = False
+Global $g_as2_InvWhispers[0][2]
+Global $g_as2_InvReplies[0][2]
+
+Func Inv_IsDesk()
+	Static $s_h_Read = 0
+	If $s_h_Read <> 0 And TimerDiff($s_h_Read) < 5000 Then Return $g_b_InvDesk
+	$s_h_Read = TimerInit()
+	$g_b_InvDesk = False
+	Local $l_as_Names = StringSplit(StringStripCR(FileRead(@ScriptDir & "\Config\tradedesk.txt")), @LF, 2)
+	For $i = 0 To UBound($l_as_Names) - 1
+		If $l_as_Names[$i] <> "" And $l_as_Names[$i] = Supply_CharacterName() Then $g_b_InvDesk = True
+	Next
+	Return $g_b_InvDesk
+EndFunc   ;==>Inv_IsDesk
+
+; Every farm hides its account; the one that takes requests has to be reachable.
+Func Inv_SetFarmStatus()
+	Return Friend_SetPlayerStatus(Inv_IsDesk() ? $GC_I_FRIEND_STATUS_AWAY : $GC_I_FRIEND_STATUS_OFFLINE)
+EndFunc   ;==>Inv_SetFarmStatus
+
+; Hooks the chat log once per game client. False when this game build looks different.
+Func Inv_DeskListen()
+	Static $s_i_Client = 0
+	If $s_i_Client = $g_i_GWProcessId Then Return
+	$s_i_Client = $g_i_GWProcessId
+	Local $l_p_Start = Memory_GetValue("ChatLogStart")
+	Local $l_s_Found = $l_p_Start > 0 ? Hex(Memory_Read($l_p_Start, "byte[5]")) : ""
+	If $l_s_Found <> "8B450885C0" Then
+		AddOns_Out("[WARN] Whispers cannot be read on this game build (" & $l_s_Found & "); trade requests are off")
+		Return
+	EndIf
+	ChatLog_SetEventCallback("Inv_OnChat")
+	AddOns_Out("[INFO] Listening for trade requests by whisper")
+EndFunc   ;==>Inv_DeskListen
+
+; Called in the middle of anything the bot does: only remember the whisper.
+Func Inv_OnChat($a_s_Channel, $a_s_Sender, $a_s_Message, $a_s_Tag)
+	#forceref $a_s_Tag
+	If $a_s_Channel <> "Received Whisper" Or UBound($g_as2_InvWhispers) >= 20 Then Return
+	Local $l_i_Row = UBound($g_as2_InvWhispers)
+	ReDim $g_as2_InvWhispers[$l_i_Row + 1][2]
+	$g_as2_InvWhispers[$l_i_Row][0] = StringStripWS(StringRegExpReplace($a_s_Sender, "[^\x20-\x7E]", ""), 3)
+	$g_as2_InvWhispers[$l_i_Row][1] = StringStripWS(StringRegExpReplace($a_s_Message, "[^\x20-\x7E]", ""), 3)
+EndFunc   ;==>Inv_OnChat
+
+; The registered trader whose account plays $a_s_Character now, or "".
+Func Inv_TraderOf($a_s_Character)
+	Local $l_as_Traders = Inv_Traders()
+	For $i = 0 To UBound($l_as_Traders) - 1
+		If $l_as_Traders[$i] = $a_s_Character Or Inv_TraderPlaying($l_as_Traders[$i]) = $a_s_Character Then Return $l_as_Traders[$i]
+	Next
+	Return ""
+EndFunc   ;==>Inv_TraderOf
+
+; Runs every second next to whatever the bot is doing (AdlibRegister), also in the middle of a farm run.
+Func Inv_DeskTick()
+	Static $s_b_Sending = False, $s_i_Request = 0, $s_h_Status = 0
+	If Not $g_b_InvDeskReady Or Not Inv_IsDesk() Or Not AddOns_GWRunning() Then Return
+	If Map_GetMapID() = 0 Or $g_p_FriendList = 0 Then Return ; loading
+	Inv_DeskListen()
+	If $s_h_Status = 0 Or TimerDiff($s_h_Status) > 10000 Then
+		$s_h_Status = TimerInit()
+		Friend_SetPlayerStatus($GC_I_FRIEND_STATUS_AWAY)
+	EndIf
+
+	While UBound($g_as2_InvWhispers) > 0
+		Local $l_s_Sender = $g_as2_InvWhispers[0][0], $l_s_Text = $g_as2_InvWhispers[0][1]
+		For $i = 1 To UBound($g_as2_InvWhispers) - 1
+			$g_as2_InvWhispers[$i - 1][0] = $g_as2_InvWhispers[$i][0]
+			$g_as2_InvWhispers[$i - 1][1] = $g_as2_InvWhispers[$i][1]
+		Next
+		ReDim $g_as2_InvWhispers[UBound($g_as2_InvWhispers) - 1][2]
+		If Not StringRegExp($l_s_Text, "(?i)^(trade|take (this|these|that|my|all|everything))\b") Then ContinueLoop
+		Local $l_s_Trader = Inv_TraderOf($l_s_Sender)
+		If $l_s_Trader = "" Then
+			AddOns_Out("[INFO] Ignored a trade request from " & $l_s_Sender & ": not a registered trader")
+			ContinueLoop
+		EndIf
+		AddOns_Out("[INFO] Trade request from " & $l_s_Sender & ": " & $l_s_Text)
+		$s_i_Request += 1
+		Inv_WriteFile(@ScriptDir & "\Log\tradereq_" & Supply_CharacterFileKey() & "__" & $s_i_Request & ".tsv", $l_s_Sender & @TAB & $l_s_Trader & @TAB & $l_s_Text)
+	WEnd
+
+	Local $l_s_Path = @ScriptDir & "\Config\tradereply_" & Supply_CharacterFileKey() & ".tsv"
+	If UBound($g_as2_InvReplies) = 0 Then
+		If Not FileExists($l_s_Path) Then Return
+		If $s_b_Sending Then ; a second after the last whisper: the hub may stop this bot now
+			If FileDelete($l_s_Path) Then $s_b_Sending = False
+			Return
+		EndIf
+		Local $l_as_Lines = FileReadToArray($l_s_Path)
+		If @error Then Return
+		For $i = 0 To UBound($l_as_Lines) - 1
+			Local $l_as_F = StringSplit($l_as_Lines[$i], @TAB, 2)
+			If UBound($l_as_F) < 2 Then ContinueLoop
+			Local $l_i_Row = UBound($g_as2_InvReplies)
+			ReDim $g_as2_InvReplies[$l_i_Row + 1][2]
+			$g_as2_InvReplies[$l_i_Row][0] = $l_as_F[0]
+			$g_as2_InvReplies[$l_i_Row][1] = $l_as_F[1]
+		Next
+		$s_b_Sending = True
+		If UBound($g_as2_InvReplies) = 0 Then Return
+	EndIf
+	Chat_SendChat($g_as2_InvReplies[0][0] & "," & $g_as2_InvReplies[0][1], '"')
+	AddOns_Out("[INFO] Whispered to " & $g_as2_InvReplies[0][0] & ": " & $g_as2_InvReplies[0][1])
+	For $i = 1 To UBound($g_as2_InvReplies) - 1
+		$g_as2_InvReplies[$i - 1][0] = $g_as2_InvReplies[$i][0]
+		$g_as2_InvReplies[$i - 1][1] = $g_as2_InvReplies[$i][1]
+	Next
+	ReDim $g_as2_InvReplies[UBound($g_as2_InvReplies) - 1][2]
+EndFunc   ;==>Inv_DeskTick
+#EndRegion InventoryDesk
 
 Func Inv_JobOrder($a_s_Base, ByRef $a_b_Chest)
 	; Every character that carries something; the logged-in one first. The chest's items go with the first of them.
@@ -6377,14 +6505,17 @@ Func Inv_ReceiveSession()
 		If $l_i_Number <> 0 Then $l_i_Sender = AddOns_ConvertPlayerNumber($l_i_Number, "AgentID")
 	Until $l_s_Name <> "" Or $l_i_Sender <> 0 Or Not Inv_TradeOpen() Or TimerDiff($l_h_Timer) > 3000
 	If Not Inv_TradeOpen() Then Return 0
-	Local $l_i_Agent = Inv_FindPlayer($g_s_InvJobPartner)
-	If $l_i_Agent = 0 Or Not ($l_s_Name == $g_s_InvJobPartner Or ($l_s_Name = "" And $l_i_Sender = $l_i_Agent)) Then
+	; "collect" takes from any character of the registered trader's account, "receive" only from the other bot.
+	Local $l_b_Collect = ($g_s_InvJobKind = "collect"), $l_i_Agent = $l_b_Collect ? Inv_FindPartner() : Inv_FindPlayer($g_s_InvJobPartner)
+	$g_s_InvPartnerNow = ""
+	If $l_i_Agent = 0 Or Not (($l_b_Collect ? Inv_TradeWithPartner() : $l_s_Name == $g_s_InvJobPartner) Or ($l_s_Name = "" And $l_i_Sender = $l_i_Agent)) Then
 		AddOns_Out("[INFO] Inventory: refused a trade request (name '" & $l_s_Name & "', sender " & $l_i_Sender & ", expected " & $l_i_Agent & ")")
 		Trade_CancelTrade() ; a stranger's request
 		Sleep(1000)
 		Return 0
 	EndIf
-	Local $l_ai_Before = Inv_LayoutCounts()
+	Local $l_av2_Bags = Inv_BagStacks()
+	Local $l_ai_Before = $l_b_Collect ? Inv_BagTotal() : Inv_LayoutCounts()
 	Trade_InitiateTrade($l_i_Agent) ; opens the window on this side
 	Local $l_i_Offered = 0, $l_h_Op = 0, $l_i_Result = 0
 	$l_h_Timer = TimerInit()
@@ -6394,8 +6525,8 @@ Func Inv_ReceiveSession()
 		$l_i_Result = StoC_GetTradeInfo("Result")
 		If $l_i_Result <> 0 Or Not Inv_TradeOpen() Or Not AddOns_GWRunning() Then ExitLoop
 		$l_s_Name = StringStripWS(Trade_GetTradeInfo("PartnerName"), 3)
-		If ($l_s_Name <> "" And Not ($l_s_Name == $g_s_InvJobPartner)) Or Trade_GetTradeInfo("PlayerItemCount") <> 0 _
-			Or Trade_GetTradeInfo("PlayerGold") <> 0 Or TimerDiff($l_h_Timer) > 120000 Or Inv_Cancelled() Then
+		If ($l_s_Name <> "" And Not ($l_b_Collect ? Inv_TradeWithPartner() : $l_s_Name == $g_s_InvJobPartner)) Or Trade_GetTradeInfo("PlayerItemCount") <> 0 _
+			Or Trade_GetTradeInfo("PlayerGold") <> 0 Or TimerDiff($l_h_Timer) > ($l_b_Collect ? 300000 : 120000) Or Inv_Cancelled() Then
 			Trade_CancelTrade()
 			ExitLoop
 		EndIf
@@ -6419,12 +6550,16 @@ Func Inv_ReceiveSession()
 	$l_h_Timer = TimerInit()
 	Do
 		Sleep(250)
-		Local $l_ai_Now = Inv_LayoutCounts()
+		Local $l_ai_Now = $l_b_Collect ? Inv_BagTotal() : Inv_LayoutCounts()
 		$l_i_Arrived = 0
 		For $j = 0 To UBound($l_ai_Now) - 1
 			$l_i_Arrived += $l_ai_Now[$j] - $l_ai_Before[$j]
 		Next
 	Until ($l_i_Arrived > 0 And $l_i_Arrived >= $l_i_Offered) Or TimerDiff($l_h_Timer) > ($l_i_Result = $GC_I_STOC_TRADE_ACK_EXECUTED ? 10000 : 2500) Or Not AddOns_GWRunning()
+	If $l_b_Collect Then
+		If $l_i_Arrived > 0 Then Inv_StoreNew($l_av2_Bags)
+		Return $l_i_Arrived > 0 ? $l_i_Arrived : $l_i_Result = $GC_I_STOC_TRADE_ACK_EXECUTED ? -1 : 0 ; -1: only gold
+	EndIf
 	If $l_i_Arrived <= 0 Then
 		AddOns_Out("[INFO] Inventory: the trade ended without items (result " & $l_i_Result & ", name '" & $l_s_Name & "', offered " & $l_i_Offered & ")")
 		Return 0
@@ -6440,6 +6575,63 @@ Func Inv_ReceiveSession()
 	Next
 	Return $l_i_Arrived
 EndFunc   ;==>Inv_ReceiveSession
+
+; What lies in the bags now: item id and quantity.
+Func Inv_BagStacks()
+	Local $l_av2_Items = Item_GetInventoryArray(True, True, True, True, True)
+	Local $l_av2_Out[UBound($l_av2_Items)][2]
+	For $i = 0 To UBound($l_av2_Items) - 1
+		$l_av2_Out[$i][0] = $l_av2_Items[$i][$GC_I_INVENTORY_ITEMID]
+		$l_av2_Out[$i][1] = $l_av2_Items[$i][$GC_I_INVENTORY_QUANTITY]
+	Next
+	Return $l_av2_Out
+EndFunc   ;==>Inv_BagStacks
+
+Func Inv_BagTotal()
+	Local $l_av2_Stacks = Inv_BagStacks(), $l_ai_Total[1] = [0]
+	For $i = 0 To UBound($l_av2_Stacks) - 1
+		$l_ai_Total[0] += $l_av2_Stacks[$i][1] > 0 ? $l_av2_Stacks[$i][1] : 1
+	Next
+	Return $l_ai_Total
+EndFunc   ;==>Inv_BagTotal
+
+; Everything that was not in the bags before goes into the shared chest: the farm would sell or use it.
+Func Inv_StoreNew(ByRef $a_av2_Before)
+	Local $l_av2_Items = Item_GetInventoryArray(True, True, True, True, True), $l_i_First = UBound($g_av2_InvJobItems), $l_i_Budget = -1
+	For $i = 0 To UBound($l_av2_Items) - 1
+		Local $l_i_New = $l_av2_Items[$i][$GC_I_INVENTORY_QUANTITY] > 0 ? $l_av2_Items[$i][$GC_I_INVENTORY_QUANTITY] : 1
+		For $k = 0 To UBound($a_av2_Before) - 1
+			If $a_av2_Before[$k][0] = $l_av2_Items[$i][$GC_I_INVENTORY_ITEMID] Then $l_i_New -= ($a_av2_Before[$k][1] > 0 ? $a_av2_Before[$k][1] : 1)
+		Next
+		If $l_i_New <= 0 Then ContinueLoop
+		Local $l_p_Item = $l_av2_Items[$i][$GC_I_INVENTORY_PTR], $l_i_Row = -1
+		For $j = $l_i_First To UBound($g_av2_InvJobItems) - 1
+			If Inv_Matches($l_p_Item, $j) Then $l_i_Row = $j
+		Next
+		If $l_i_Row < 0 Then
+			$l_i_Row = UBound($g_av2_InvJobItems)
+			ReDim $g_av2_InvJobItems[$l_i_Row + 1][$GC_I_INVJOB_COLS]
+			Local $l_as_Cells = StringSplit(Inv_ItemLine($l_p_Item, $l_av2_Items[$i][$GC_I_INVENTORY_BAG], $l_av2_Items[$i][$GC_I_INVENTORY_SLOT], False, $l_i_Budget), @TAB, 2)
+			$g_av2_InvJobItems[$l_i_Row][$GC_I_INVJOB_WHO] = Inv_CurrentName()
+			$g_av2_InvJobItems[$l_i_Row][$GC_I_INVJOB_MODEL] = Item_GetItemInfoByPtr($l_p_Item, "ModelID")
+			$g_av2_InvJobItems[$l_i_Row][$GC_I_INVJOB_EXTRA] = Item_GetItemInfoByPtr($l_p_Item, "ExtraID")
+			$g_av2_InvJobItems[$l_i_Row][$GC_I_INVJOB_MOD] = StringTrimLeft(String(Item_GetModStruct($l_p_Item)), 2)
+			$g_av2_InvJobItems[$l_i_Row][$GC_I_INVJOB_NAME] = UBound($l_as_Cells) > 11 ? StringStripWS($l_as_Cells[11], 3) : "An item"
+			$g_av2_InvJobItems[$l_i_Row][$GC_I_INVJOB_QTY] = 0
+			$g_av2_InvJobItems[$l_i_Row][$GC_I_INVJOB_DONE] = 0
+			$g_av2_InvJobItems[$l_i_Row][$GC_I_INVJOB_CUSTOM] = False
+			$g_av2_InvJobItems[$l_i_Row][$GC_I_INVJOB_OWNER] = ""
+			$g_av2_InvJobItems[$l_i_Row][$GC_I_INVJOB_OP] = ""
+		EndIf
+		$g_av2_InvJobItems[$l_i_Row][$GC_I_INVJOB_QTY] += $l_i_New
+	Next
+	For $j = $l_i_First To UBound($g_av2_InvJobItems) - 1
+		$g_av2_InvJobItems[$j][$GC_I_INVJOB_DONE] = Inv_Transfer($j, True, $g_av2_InvJobItems[$j][$GC_I_INVJOB_QTY])
+		If @error = 0 And $g_av2_InvJobItems[$j][$GC_I_INVJOB_DONE] >= $g_av2_InvJobItems[$j][$GC_I_INVJOB_QTY] Then ContinueLoop
+		$g_b_InvJobHold = True ; the bot stays idle: the farm would sell it
+		Inv_Error($g_av2_InvJobItems[$j][$GC_I_INVJOB_NAME] & " did not go into the chest; " & Inv_CurrentName() & " carries it and the bot stays paused")
+	Next
+EndFunc   ;==>Inv_StoreNew
 
 Func Inv_LayoutOpen()
 	Local $l_i_Open = 0
@@ -6461,8 +6653,12 @@ Func Inv_RunReceive($a_s_Base)
 		Return "failed"
 	EndIf
 	Local $l_h_Idle = TimerInit(), $l_i_Items = 0
+	Local $l_b_Collect = ($g_s_InvJobKind = "collect"), $l_b_Traded = False, $l_b_Met = False
+	If $l_b_Collect Then Inv_SyncTraders(True)
 	Trade_InitTradePartner() ; forget earlier requests
-	While Inv_LayoutOpen() > 0 And TimerDiff($l_h_Idle) < $GC_I_INV_TRADE_WAIT_MS
+	; Collecting ends by itself a while after the last trade.
+	While ($l_b_Collect Or Inv_LayoutOpen() > 0) And Not ($l_b_Collect And $g_b_InvJobHold) _
+		And TimerDiff($l_h_Idle) < (($l_b_Traded And $l_b_Collect) ? $GC_I_INV_COLLECT_IDLE_MS : $GC_I_INV_TRADE_WAIT_MS)
 		If Inv_Cancelled() Or Not AddOns_GWRunning() Then ExitLoop
 		If AddOns_GetEmptyInventorySlotCount() < $GC_I_INV_TRADE_SLOTS Then
 			Inv_Error($a_s_Base & " needs 7 free bag slots to receive items")
@@ -6473,13 +6669,19 @@ Func Inv_RunReceive($a_s_Base)
 			ExitLoop
 		EndIf
 		Inv_Status($a_s_Base & " is waiting for " & $g_s_InvJobPartner & " in Great Temple of Balthazar, " & Inv_DistrictLabel())
+		If $l_b_Collect And Not $l_b_Met And Inv_FindPartner() <> 0 Then
+			$l_b_Met = True
+			Agent_GoPlayer(Inv_FindPartner()) ; walk over, so that the trader does not have to look for this character
+		EndIf
 		Local $l_h_Watch = TimerInit()
-		While Not Inv_TradeOpen() And TimerDiff($l_h_Watch) < 10000 And Not Inv_Cancelled() And AddOns_GWRunning()
+		While Not Inv_TradeOpen() And ($l_b_Met Or Not $l_b_Collect Or TimerDiff($l_h_Watch) < 1500) And TimerDiff($l_h_Watch) < 10000 And Not Inv_Cancelled() And AddOns_GWRunning()
 			Sleep(200)
 		WEnd
 		If Inv_TradeOpen() Then
 			Local $l_i_Arrived = Inv_ReceiveSession()
-			If $l_i_Arrived > 0 Then
+			If $l_i_Arrived <> 0 Then
+				If $l_i_Arrived < 0 Then $l_i_Arrived = 0
+				$l_b_Traded = True
 				$l_i_Items += $l_i_Arrived
 				$l_h_Idle = TimerInit()
 				Inv_Status($a_s_Base & " received " & $l_i_Arrived & " item(s) from " & $g_s_InvJobPartner)
@@ -6492,7 +6694,8 @@ Func Inv_RunReceive($a_s_Base)
 		Inv_Snapshot()
 	EndIf
 	Inv_Status("Received " & $l_i_Items & " item(s) from " & $g_s_InvJobPartner)
-	If Inv_LayoutOpen() = 0 Then Return "done"
+	If $l_b_Collect And $l_b_Traded And Not $g_b_InvJobHold Then Return "done"
+	If Not $l_b_Collect And Inv_LayoutOpen() = 0 Then Return "done"
 	If $l_i_Items > 0 Then Return "partial"
 	Return Inv_Cancelled() ? "cancelled" : "failed"
 EndFunc   ;==>Inv_RunReceive

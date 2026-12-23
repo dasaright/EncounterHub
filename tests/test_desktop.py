@@ -398,8 +398,8 @@ class QtDesktop(unittest.TestCase):
         self.assertEqual(len(self.rows(pane.stored)),3)
         pane.search.setText('cupcakes');pane.refresh_stored()
         self.assertEqual(self.rows(pane.stored),[['Consumables','293','1 kind']]);self.assertTrue(pane.stored.topLevelItem(0).isExpanded())
-        row=pane.stored.topLevelItem(0).child(0);self.assertTrue(row.isExpanded());self.assertEqual([row.text(c) for c in range(3)],['Birthday Cupcake','293','3 places'])
-        self.assertEqual([(row.child(i).text(2),row.child(i).text(1)) for i in range(3)],[('Character One','250'),('Mule Two','3'),('Storage','40')])
+        row=pane.stored.topLevelItem(0).child(0);self.assertTrue(row.isExpanded());self.assertEqual([row.text(c) for c in range(3)],['Birthday Cupcake','293 (1 stack)','3 places'])
+        self.assertEqual([(row.child(i).text(2),row.child(i).text(1)) for i in range(3)],[('Character One','250 (1 stack)'),('Mule Two','3'),('Storage','40')])
         pane.search.setText('Demon');pane.scope.setCurrentIndex(2)
         self.assertEqual([r[0] for r in self.rows(pane.stored)],['Echovald Shield','Worn Shield'])
         self.assertIn('Armor +10 (vs. Demons)',pane.stored.topLevelItem(0).text(4))
@@ -505,6 +505,24 @@ class QtDesktop(unittest.TestCase):
         self.assertEqual([(j['kind'],sum(i['quantity'] for i in j['items'])) for j in w.inventory_jobs.jobs],[('delete',298)])
         dialog.reset();self.assertEqual(w.settings['inventory_plan'],{})
 
+    def test_open_spaces_are_used_by_hand_or_by_themselves(self):
+        from qt_app import OrganizeDialog,QtDialogs
+        w=self.window;self.write_snapshots(w);run=w.layout_run;pane=self.show_inventory(w);dialog=OrganizeDialog(pane);self.addCleanup(dialog.close)
+        self.assertIn('Open spaces',dialog.spaces.text());self.assertFalse(dialog.auto.isChecked());self.assertEqual(w.spaces_limit(),0)
+        dialog.limit.setValue(20);dialog.auto.setChecked(True);self.assertEqual(w.spaces_limit(),20);self.assertEqual(w.inventory_snapshot({})['spaces'],20)
+        self.assertFalse(w.inventory_spaces(-1));self.assertFalse(w.inventory_spaces('5'))
+        goal={'kinds':{},'places':{'Character One':{}},'mains':{},'hidden':[],'crafters':[]};found={'goal':goal,'slots':5,'open':{}}
+        with patch.object(w,'open_spaces',lambda every=False:({},found)):
+            run.next_look=0;run.look_for_open_spaces();self.assertFalse(run.running())  # the bot is off: it is not started for this
+            with patch.object(w,'account_busy',lambda key:True):
+                run.data={'state':'stopped','goal':goal};run.next_look=0;run.look_for_open_spaces();self.assertEqual(run.data['state'],'stopped')
+                run.data={};run.next_look=0;run.look_for_open_spaces();self.assertTrue(run.running() and run.data['auto'])
+                run.data={};run.next_look=0;run.look_for_open_spaces();self.assertFalse(run.running())  # not again right away
+            dialog.found=found
+            with patch.object(QtDialogs,'askyesno',lambda *a,**k:True):dialog.use_spaces()
+            self.assertTrue(run.running());self.assertFalse(run.data['auto'])
+        run.data={};dialog.auto.setChecked(False);self.assertEqual(w.spaces_limit(),0)
+
     def test_characters_can_be_left_out_of_list_and_plan(self):
         from PySide6.QtCore import Qt
         from PySide6.QtWidgets import QDialog
@@ -514,10 +532,10 @@ class QtDesktop(unittest.TestCase):
             for i,where in enumerate(dialog.wheres):dialog.list.item(i).setCheckState(Qt.CheckState.Unchecked if where[1]=='Mule Two' else Qt.CheckState.Checked)
             return QDialog.DialogCode.Accepted
         with patch.object(ListedCharactersDialog,'exec',untick):pane.characters_button.click()
-        self.assertEqual(w.settings['inventory_away'],[['Character One','Mule Two']]);self.assertEqual(self.stored_row(pane,'Birthday Cupcake').text(1),'290')
+        self.assertEqual(w.settings['inventory_away'],[['Character One','Mule Two']]);self.assertEqual(self.stored_row(pane,'Birthday Cupcake').text(1),'290 (1 stack)')
         self.assertIn('1 character(s) left out',pane.count.text());self.assertEqual(len(pane.checked),2)
         dialog=OrganizeDialog(pane);self.addCleanup(dialog.close);self.assertNotIn('Mule Two',[x[1] for x in dialog.wheres])
-        pane.show_hidden.setChecked(True);self.assertEqual(self.stored_row(pane,'Birthday Cupcake').text(1),'293')
+        pane.show_hidden.setChecked(True);self.assertEqual(self.stored_row(pane,'Birthday Cupcake').text(1),'293 (1 stack)')
         for bad in ('x',[['a']],[['a','@storage']]):self.assertFalse(w.inventory_characters(bad))
 
     def test_registered_traders_reach_the_bots(self):
@@ -525,6 +543,33 @@ class QtDesktop(unittest.TestCase):
         self.assertIn('friend list',w.save_traders(['Taco','Friend Bank'])['message']);self.assertEqual(path.read_bytes(),b'Taco\r\nFriend Bank\r\n')
         path.unlink();w.inventory_scan(['Character One']);w.launch=lambda names:None;w.inventory_jobs.next_tick=0;w.inventory_jobs.tick();self.assertTrue(path.exists())
         w.save_traders([]);self.assertEqual(path.read_bytes(),b'')
+
+    def test_trade_requests_by_whisper(self):
+        w=self.window;self.write_snapshots(w);desk=w.desk;jobs=w.inventory_jobs;key='Character One';log=w.exe.parent/'Log';config=w.exe.parent/'Config'
+        reply=config/'tradereply_Character One.tsv'
+        def ask(text,sender='Taco Alt',trader='Taco',bot=key,age=0):
+            path=log/('tradereq_'+bot+'__1.tsv');path.write_text(sender+'\t'+trader+'\t'+text)
+            if age:os.utime(path,(time.time()-age,)*2)
+            desk.next_tick=0;desk.tick();self.assertFalse(path.exists());return reply.read_text() if reply.exists() else ''
+        def sent():reply.unlink();desk.next_tick=0;desk.tick()
+        w.save_traders(['Taco']);self.assertEqual(ask('Trade me 1 cupcake'),'')  # nobody takes requests yet
+        self.assertFalse(w.save_traders(['Taco'],'Nobody'));w.save_traders(['Taco'],key)
+        self.assertEqual((config/'tradedesk.txt').read_text().split('\n')[0],key);self.assertEqual(w.inventory_snapshot({})['desk'],key)
+        self.assertEqual(ask('Trade me 1 cupcake',trader='Stranger'),'');self.assertEqual(ask('Trade me 1 cupcake',bot='Else'),'');self.assertEqual(ask('Trade me 1 cupcake',age=500),'')
+        self.assertIn('Taco Alt\tOnly 1 full stack of Birthday Cupcake available',ask('trade me 7 cupcakes'));sent();self.assertFalse(jobs.jobs)
+        self.assertIn('No full stacks of Slice of Pumpkin Pie available',ask('Trade me 7 pie'));sent()
+        self.assertIn('is not a consumable',ask('Trade me 7 shields'));sent();self.assertIn('for example',ask('trade me'));sent();self.assertFalse(jobs.jobs)
+        jobs.add('scan',key);self.assertIn('Meet Great Temple of Balthazar Int and trade Character One in about 4 minutes',ask('Trade me 1 bday').replace('\nTaco Alt\t',' '))
+        self.assertEqual([j['kind'] for j in jobs.jobs],['scan']);desk.next_tick=0;desk.tick();self.assertEqual(len(jobs.jobs),1)  # the answer is not sent yet
+        sent();self.assertEqual([j['kind'] for j in jobs.jobs],['trade','scan']);job=jobs.jobs[0]
+        self.assertEqual((job['partner'],job['district'],[(i['who'],i['quantity']) for i in job['items']]),('Taco',[-2,0,1],[(key,250)]))
+        self.assertIn('No full stacks',ask('Trade me 1 cupcake'))  # promised already
+        sent();jobs.jobs.clear();self.assertIn('trade Character One in about 1 minute. I accept everything',ask('take this stuff').replace('\nTaco Alt\t',' '));sent()
+        self.assertEqual([(j['kind'],j['account'],j['partner'],j['items']) for j in jobs.jobs],[('collect',key,'Taco',[])])
+        jobs.jobs.clear()
+        w.save_traders(['Taco']);self.assertEqual(w.trade_desk(),key);w.save_traders([],'');self.assertEqual((config/'tradedesk.txt').read_bytes(),b'')
+        from qt_app import RegisteredTradersDialog
+        dialog=RegisteredTradersDialog(None,['Taco'],[],[('a','Account 1'),('b','Account 2')],'b');self.assertEqual(dialog.desk.currentData(),'b')
 
     def test_inventory_same_names_fold_into_one_row_that_opens_to_the_mods(self):
         w=self.window;self.write_snapshots(w);path=w.exe.parent/'Log'/'inv_Character One___storage.tsv'
