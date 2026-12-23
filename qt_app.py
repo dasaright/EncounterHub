@@ -22,7 +22,7 @@ from supervisor import ensure, RemoteProcess, command_line
 from supply_manager import SupplyDialog, normalize_config, PROFILES, MARKET_FILE, read_market_prices, apply_market_prices
 from supply_manager import (INVENTORY_STORAGE, INVENTORY_STORAGE_NAME, inventory_file_key, build_inventory, inventory_groups,
     available_quantity, deletable_quantity, without_characters, hidden_key, plan_layout, valid_plan_options, layout_goal, LayoutState, next_layout_jobs, inventory_job_text, parse_job_status, matching_first, search_tokens,
-    parse_requests, named_items, request_stock, pick_items, trading_characters, STACK, TAKE_ALL, chest_slots, estimated_slots, open_space_goal, counts_stacks, with_stacks)
+    parse_requests, named_items, request_stock, pick_items, trading_characters, STACK, TAKE_ALL, taker_name, chest_slots, estimated_slots, open_space_goal, counts_stacks, with_stacks)
 
 
 
@@ -2698,6 +2698,15 @@ class InventoryQueue:
         try:jobs=json.loads(self.path.read_text('utf-8'))
         except (OSError,ValueError):jobs=[]
         self.jobs=[job for job in jobs if isinstance(job,dict) and job.get('id') and job.get('account')] if isinstance(jobs,list) else []
+        self.interrupted=[job for job in self.jobs if job.get('state')=='starting']
+
+    def begin_again(self):
+        """Jobs whose bot was being relaunched when the hub closed: nobody relaunches it any more, so they start over."""
+        for job in self.interrupted:
+            try:status=parse_job_status(self.file(job,'.status','Log').read_text('utf-8','replace')) if job.get('base') else {}
+            except OSError:status={}
+            if status.get('id')!=job['id']:job.update(state='queued',text='Waiting for its turn',back_to=job.get('after'))
+        self.interrupted=[]
 
     def save(self):
         unfinished=[job for job in self.jobs if job['state'] not in INVENTORY_FINAL]
@@ -2733,14 +2742,23 @@ class InventoryQueue:
         now=time.monotonic()
         if now<self.next_tick:return
         self.next_tick=now+1
+        if self.interrupted:self.begin_again()
         active=[job for job in self.jobs if job['state'] in ('starting','running')]
         for job in active:
             if job['state'] not in INVENTORY_FINAL:self.watch(job)  # its partner may just have ended it
+        # "Take this" by whisper: that character sets off at once, next to whatever other accounts are doing.
+        busy={job['account'] for job in active if job['state'] not in INVENTORY_FINAL}
+        for job in [job for job in self.jobs if job['state']=='queued' and self.at_once(job)]:
+            if job['account'] not in busy:busy.add(job['account']);self.start(job)
         # Both sides of a trade between two bots run at the same time; everything else runs alone.
-        first=active[0] if active else next((job for job in self.jobs if job['state']=='queued'),None)
+        first=next((job for job in active if not self.at_once(job)),None) or next((job for job in self.jobs if job['state']=='queued' and not self.at_once(job)),None)
         if first is None:return
-        for job in [job for job in self.jobs if job['state']=='queued' and (job is first or job.get('pair') and job.get('pair')==first.get('pair'))]:
-            if job['state']=='queued':self.start(job)
+        for job in self.group(first):
+            if job['state']=='queued' and not {other['account'] for other in self.group(first) if other['state']=='queued'}&busy:self.start(job)
+
+    def at_once(self,job):return job['kind']=='collect' and bool(job.get('request'))
+
+    def group(self,first):return [job for job in self.jobs if job is first or job.get('pair') and job.get('pair')==first.get('pair')]
 
     def show(self,job,text,state=None):
         changed=text!=job['text'] or (state and state!=job['state'])
@@ -2766,7 +2784,7 @@ class InventoryQueue:
         if base not in desktop.account_characters.get(key,[]):self.finish(job,'failed','No character of this account can start its bot');return
         try:desktop.write_traders()
         except OSError:pass  # the job file names its own trader
-        job.update(base=base,started=time.time(),after='pause' if running and key in desktop.paused_accounts else 'farm' if running else 'stop')
+        job.update(base=base,started=time.time(),after=job.pop('back_to',None) or ('pause' if running and key in desktop.paused_accounts else 'farm' if running else 'stop'))
         self.discard(self.file(job,'.cancel'));self.discard(self.file(job,'.status','Log'))
         path=self.file(job);temp=path.with_suffix('.tmp')
         try:
@@ -2799,6 +2817,10 @@ class InventoryQueue:
             job['errors']=status['errors'][-8:]
             job['reported']=True
             if status.get('state') in INVENTORY_FINAL:self.finish(job,status['state'],status.get('text',''));return
+            # Stopped and launched again by hand: the new bot knows nothing of a job the old one had begun.
+            pid=getattr((self.desktop.sessions.get(job['account']) or {}).get('process'),'pid',None)
+            if pid and pid!=job.setdefault('pid',pid):
+                job['after']='farm';self.finish(job,'failed','The bot was started again before it was done. Last step: '+status.get('text',''));return
             if self.closed(job):self.finish(job,'failed','The bot closed before it was done. Last step: '+status.get('text',''));return
             if age>self.QUIET_SECONDS:self.finish(job,'failed','The bot stopped reporting. Last step: '+status.get('text',''));return
             if not job.get('cancelling'):self.show(job,status.get('text',''),'running')
@@ -2958,11 +2980,13 @@ class TradeDesk:
                 temp.write_bytes(''.join(cells[0]+'\t'+line+'\r\n' for line in textwrap.wrap(answer,self.WHISPER)).encode('utf-8'));os.replace(temp,reply)
             except OSError as exc:self.desktop.notice.setText('Could not answer the trade request: '+str(exc))
             self.desktop.notice.setText('Trade request from '+cells[0]+': '+cells[2]+' → '+answer)
+            for account in [account for account,items in jobs.items() if not items and account!=key]:  # another bot whispers the answer: no need to wait for it
+                del jobs[account];self.desktop.inventory_jobs.add('collect',account,partner=cells[1],district=list(self.DISTRICT),items=[],request=True)
             self.waiting.append({'trader':cells[1],'jobs':jobs,'reply':reply,'until':now+self.REPLY_SECONDS});return
 
     def answer(self,trader,text):
         """What to whisper back, and the items to trade per account."""
-        if TAKE_ALL.fullmatch(text.strip()):return self.take_all(trader)
+        if TAKE_ALL.fullmatch(text.strip()):return self.take_all(trader,taker_name(text))
         desktop=self.desktop;requests=parse_requests(text)
         if not requests or any(stacks<1 for stacks,_ in requests):return 'Tell me how many stacks of what, for example: Trade me 7 pie, 2 egg. Or: Take this stuff',{}
         reserved={}
@@ -2993,16 +3017,29 @@ class TradeDesk:
         return 'Meet '+self.PLACE+' and trade '+', then '.join(characters)+' in about '+str(minutes)+' minute'+('' if minutes==1 else 's'),jobs
 
 
-    def take_all(self,trader):
-        """The account with the most room in its shared chest takes whatever the trader gives."""
-        desktop=self.desktop;jobs=desktop.inventory_jobs;choices=[]
+    def named_accounts(self,name):
+        """Accounts whose main character (or label) the name fits: "fifty" -> Fifty Cent T A C O."""
+        found=[];jobs=self.desktop.inventory_jobs;mains=self.desktop.farming_characters()
+        for key in self.desktop.account_characters:
+            label=self.desktop.account_label(key).lower();names=[who.lower() for who in {mains.get(key) or '',jobs.character(key) or ''} if who]
+            if name in (label,label.removeprefix('account ')) or any(who.startswith(name) or len(name)>2 and name in who.split() for who in names):found.append(key)
+        return found
+
+    def take_all(self,trader,name=''):
+        """The named account, or else the one with the most room in its shared chest, takes whatever the trader gives."""
+        desktop=self.desktop;jobs=desktop.inventory_jobs;choices=[];named=self.named_accounts(name) if name else None
+        if name and len(named)!=1:
+            mains=[who for key,who in desktop.farming_characters().items() if who and trader not in desktop.account_characters.get(key,[])]
+            return ('Which one is "' if named else 'I do not know "')+name[:20]+('"? ' if named else '". ')+'You can say: Take this '+', '.join(next((word for word in who.split() if len(word)>2),who) for who in mains),{}
+        if named and trader in desktop.account_characters.get(named[0],[]):return 'That is the account you are on',{}
         for key,data in desktop.inventory_now().items():
+            if named and key not in named:continue
             base=jobs.character(key);chest=data['places'].get(INVENTORY_STORAGE);bags=data['places'].get(base)
             if key not in desktop.rows or trader in data['roster'] or trader in desktop.account_characters.get(key,[]) or not chest or not bags:continue
             room=chest_slots(chest)-sum(8<=row[0]<=21 for row in chest['rows']);free=(bags.get('slots') or estimated_slots(bags['rows']))-sum(1<=row[0]<=4 for row in bags['rows'])
             if room>=7 and free>=7:choices.append((key in desktop.crafting_accounts(),bool(jobs.unfinished(key)),-room,key,base))  # a crafting bot would use up materials
-        if not choices:return 'I have no room: the shared chests are full',{}
-        *_,key,base=min(choices);minutes=1+3*len(jobs.unfinished())
+        if not choices:return (desktop.farming_characters().get(named[0]) or 'That account')+' has no room: 7 free slots are needed in the chest and in the bags' if named else 'I have no room: the shared chests are full',{}
+        *_,key,base=min(choices);minutes=1+3*len(jobs.unfinished(key))
         return 'Meet '+self.PLACE+' and trade '+base+' in about '+str(minutes)+' minute'+('' if minutes==1 else 's')+'. I accept everything and leave 90 seconds after your last trade',{key:[]}
 
 
