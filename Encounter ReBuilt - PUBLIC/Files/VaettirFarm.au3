@@ -85,7 +85,7 @@ EndFunc
 ; Start, restart and resume: be in Longeye's Ledge (or already in Jaga), solo, hard mode, build loaded.
 Func Vaettir_Setup()
 	Local $l_i_Ping = Other_GetPing()
-	Friend_SetOfflineStatus()
+	Inv_SetFarmStatus()
 	Sleep(500 + $l_i_Ping)
 	Local $l_i_Map = Map_GetMapID()
 	If $l_i_Map = $GC_I_VAETTIR_JAGA Then Return True ; continue the farm where it is

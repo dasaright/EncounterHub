@@ -1008,6 +1008,7 @@ EndFunc
 ; $a_s_Enter: character to enter with instead of $a_s_Character (same account; Encounter Hub's inventory jobs).
 Func GUI_StartBot($a_s_Character, $a_b_Restart = False, $a_s_Enter = "")
     If $a_s_Enter = "" Then $a_s_Enter = $a_s_Character
+	$g_b_InvDeskReady = False
     If Not $a_b_Restart Then AddOns_InitLog(@ScriptDir & "\Log\" & $a_s_Character & ".log")
 
     Local $l_i_PID = Launch_LaunchAccountFromINI($GC_S_CHARACTERS_INI_PATH, $a_s_Character, $a_b_Restart)
@@ -1056,6 +1057,7 @@ Func GUI_StartBot($a_s_Character, $a_b_Restart = False, $a_s_Enter = "")
     EndIf
 
 	AddOns_Out("[INFO] Character loaded into game")
+	$g_b_InvDeskReady = True
 
 	Return True
 EndFunc

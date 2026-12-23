@@ -841,7 +841,7 @@ def inventory_job_text(job):
     """The job file the bot reads at its next start (AddOns.au3, Inv_TakeJob)."""
     clean = lambda value: re.sub(r"[\x00-\x1f]+", " ", str(value))
     lines = [("id", job["id"]), ("kind", job["kind"]), ("after", job["after"])]
-    if job["kind"] in ("trade", "receive"):
+    if job["kind"] in ("trade", "receive", "collect"):
         lines += [("partner", job["partner"]), ("district", *job["district"])]
     if any(i.get("op") for i in job.get("items", ())):  # a step of the layout: never customized items
         lines += [("item", i["who"], i["model"], i["extra"], i["quantity"], i["code"], i["name"], 0, "", i["op"]) for i in job["items"]]
@@ -882,6 +882,16 @@ STAYING_TYPES = ("Kit", "Quest Item", "Headpiece", "Chestpiece", "Gloves", "Legg
 
 def kind_key(item):
     return "{}-{}-{}".format(item["model"], item["extra"], item["code"])
+
+
+def counts_stacks(item):
+    """Consumables and ectos are counted in stacks as well."""
+    return item["category"] == "Consumables" or item["model"] == MODEL_ECTOPLASM
+
+
+def with_stacks(quantity, show=True):
+    stacks = quantity // STACK
+    return f"{quantity:,}" + (f" ({stacks:,} stack{'' if stacks == 1 else 's'})" if show and stacks else "")
 
 
 def item_theme(item):
@@ -947,7 +957,7 @@ def plan_layout(inventory, mains, options=None, hidden=(), crafters=()):
                     continue
                 key = kind_key(item)
                 theme, label, family = item_theme(item)
-                kinds.setdefault(key, {"name": item["name"], "theme": theme, "barred": {a for a in inventory if hidden_key(a, item) in hidden or a in crafters and row[3] == 11}, "stack": STACK if item["stackable"] else 1})
+                kinds.setdefault(key, {"name": item["name"], "theme": theme, "stacks": counts_stacks(item), "barred": {a for a in inventory if hidden_key(a, item) in hidden or a in crafters and row[3] == 11}, "stack": STACK if item["stackable"] else 1})
                 themes.setdefault(theme, {"label": label, "family": family})
                 if theme in doomed:
                     deletions.append({"kind": key, "where": where, "quantity": item["quantity"], "item": item})
@@ -1366,3 +1376,200 @@ def _trades(state, only_with_room):
             if lines:
                 jobs.append({"kind": "trade", "account": source, "to": target, "items": lines})
     return jobs
+
+
+def open_space_goal(inventory, mains, options=None, hidden=(), crafters=(), low=15, every=False):
+    """Stacks of nearly full shared chests -> free slots of the storage characters, without rearranging anything else.
+
+    A chest with fewer than low free slots (every: any chest) gives what fits to the characters of its own account; if it is
+    still low, characters of other accounts take some too, and at last the chests of other accounts that have plenty of room. Returns {"goal", "slots" freed, "open": {account: (free chest
+    slots, open character slots)}}; the goal is what LayoutRun carries out and holds only the places involved."""
+    use = {(a, w): on for a, w, on in (options or {}).get("use", [])}
+    hidden, crafters = set(hidden), set(crafters)
+    goal = {"kinds": {}, "places": {}, "mains": dict(mains), "hidden": [list(h) for h in hidden], "crafters": sorted(crafters)}
+    items = {}
+    for account, data in inventory.items():
+        if INVENTORY_STORAGE not in data["places"]:
+            continue
+        for who, place in data["places"].items():
+            if who != INVENTORY_STORAGE and (who == mains.get(account) or not use.get((account, who), True) or not place.get("slots")):
+                continue  # main characters stay out of it: what they pick up while farming is none of this
+            goal["places"].setdefault(account, {})[who] = {}
+            for row in place["rows"]:
+                item = describe_item(row)
+                items[kind_key(item)] = item
+                goal["kinds"].setdefault(kind_key(item), {"model": item["model"], "extra": item["extra"], "code": item["code"], "name": item["name"],
+                                                          "stack": STACK if item["stackable"] else 1, "weapon": item["weapon"]})
+    state = LayoutState(inventory, goal)
+    for (account, who), place in state.places.items():
+        goal["places"][account][who] = {key: sum(stacks) for key, stacks in place["stacks"].items() if stacks}
+    takers = [w for w in state.places if w[1] != INVENTORY_STORAGE]
+    opened = {account: (state.places[account, INVENTORY_STORAGE]["free"], sum(max(0, state.places[w]["free"]) for w in takers if w[0] == account)) for account in goal["places"]}
+    themes = {w: {item_theme(items[key])[0] for key, stacks in state.places[w]["stacks"].items() if stacks} for w in state.places}
+    involved, changed, freed = set(), set(), 0
+
+    def best(chest, targets, limit):
+        """The move that keeps equal and similar items together: (chest, key, target, quantity, stacks)."""
+        found = None
+        for key, stacks in state.places[chest]["stacks"].items():
+            for target in targets if stacks else ():
+                if hidden_key(target[0], items[key]) in hidden or target[0] in crafters and items[key]["type"] == "Material":
+                    continue  # it could never leave that account's bags again
+                room, count, quantity = state.room(target, key, max(25, low + 10) if target[1] == INVENTORY_STORAGE else 0), 0, 0
+                for stack in sorted(stacks):  # whole stacks only: a split one frees no slot
+                    if count >= limit or quantity + stack > room:
+                        break
+                    count, quantity = count + 1, quantity + stack
+                if not count:
+                    continue
+                rank = (state.has(target, key) > 0, item_theme(items[key])[0] in themes[target], count, quantity)
+                if found is None or rank > found[0]:
+                    found = (rank, key, target, quantity, count)
+        return found
+
+    for account in list(goal["places"]):
+        chest = (account, INVENTORY_STORAGE)
+        others = [w for w in takers if w[0] != account and state.places[w[0], INVENTORY_STORAGE]["free"] >= CHEST_RESERVE]
+        chests = sorted((w for w in state.places if w[1] == INVENTORY_STORAGE and w != chest), key=lambda w: -state.places[w]["free"])[:1]
+        for own, targets in ((True, sorted(w for w in takers if w[0] == account)), (False, sorted(others)), (False, chests)):
+            while (every and own) or state.places[chest]["free"] < low:
+                move = best(chest, targets, 999 if own else low - state.places[chest]["free"])
+                if not move:
+                    break
+                _, key, target, quantity, count = move
+                state.take(chest, key, quantity)
+                state.add(target, key, quantity)
+                for where, change in ((chest, -quantity), (target, quantity)):
+                    wanted = goal["places"][where[0]][where[1]]
+                    wanted[key] = wanted.get(key, 0) + change
+                themes[target].add(item_theme(items[key])[0])
+                involved |= {chest, target, (target[0], INVENTORY_STORAGE)}
+                changed.add(key)
+                freed += count
+    # Of a chest only the kinds that move matter: the bots go on using the rest.
+    goal["places"] = {a: {w: {k: n for k, n in wanted.items() if w != INVENTORY_STORAGE or k in changed} for w, wanted in places.items() if (a, w) in involved}
+                      for a, places in goal["places"].items() if any(w[0] == a for w in involved)}
+    return {"goal": goal, "slots": freed, "open": opened}
+
+
+# ----- Trade requests by whisper: "Trade me 7 pie" ----------------------------------------------------------------------
+# What players call these. Names, words, beginnings of words and initials (GitB) are understood without being listed.
+SHORTHAND = {
+    "apple": "Candy Apple", "corn": "Candy Corn", "pie": "Slice of Pumpkin Pie", "egg": "Golden Egg", "gegg": "Golden Egg",
+    "cupcake": "Birthday Cupcake", "bday": "Birthday Cupcake", "bday cake": "Birthday Cupcake", "bcake": "Birthday Cupcake",
+    "lunar": "Lunar Fortune", "gitb": "Ghost-in-the-Box", "ghost": "Ghost-in-the-Box", "kabob": "Drake Kabob", "kebab": "Drake Kabob",
+    "soup": "Bowl of Skalefin Soup", "salad": "Pahnai Salad", "cookie": "Pumpkin Cookie", "cider": "Hard Apple Cider",
+    "absinthe": "Vial of Absinthe", "abs": "Vial of Absinthe", "tot": "Trick-or-Treat Bag", "tot bag": "Trick-or-Treat Bag",
+    "totbag": "Trick-or-Treat Bag", "war supply": "War Supplies", "clover": "Four-Leaf Clover", "bunny": "Chocolate Bunny",
+    "res scroll": "Scroll of Resurrection", "rez scroll": "Scroll of Resurrection", "rez": "Scroll of Resurrection", "res": "Scroll of Resurrection",
+    "essence": "Essence of Celerity", "bu": "Essence of Celerity", "armor": "Armor of Salvation", "grail": "Grail of Might",
+}
+REQUEST = re.compile(r"trade\s+(?:me\s+)?(?!me\b)(?:(\d{1,4}|an?|one)\s*x?\s+)?(?:(?:full\s+)?stacks?\s+(?:of\s+)?)?(?:the\s+)?(\S.*?)\s*[.!?]*", re.I)
+
+
+def _plain(text):
+    text = re.sub(r"[^a-z0-9]+", " ", str(text).lower().replace("'", ""))
+    return tuple(w[:-1] if len(w) > 2 and w.endswith("s") and not w.endswith("ss") else w for w in text.split())
+
+
+TAKE_ALL = re.compile(r"take\s+(?:this|these|that|my|all|everything)\b.*", re.I | re.S)
+
+
+def parse_request(text):
+    """("Trade me 7 pie") -> (7, "pie"); without a number one stack is meant. None when it is not a request."""
+    match = REQUEST.fullmatch(" ".join(str(text).split()))
+    if not match:
+        return None
+    count = match[1] or "1"
+    return (int(count) if count.isdigit() else 1), match[2]
+
+
+def without_year(name):
+    """Lunar Fortunes of every year answer to the same name."""
+    return re.sub(r"\s*\[[^\]]*\]$", "", name)
+
+
+def named_items(query, names):
+    """Which of these item names the player can mean, the closest kind of match only."""
+    words = _plain(query)
+    if not words:
+        return []
+    short = {_plain(k): v for k, v in SHORTHAND.items()}.get(words)
+    if short:
+        return [short]
+    names = sorted(set(names) | set(SHORTHAND.values()))
+    split = {name: _plain(name) for name in names}
+    joined = "".join(re.sub(r"[^a-z0-9]+", "", str(query).lower()))
+    tests = (lambda have: have == words,
+             lambda have: len(have) > 1 and joined in ("".join(w[0] for w in have), "".join(w[0] for w in have) + "s"),
+             lambda have: all(w in have for w in words),
+             lambda have: all(len(w) > 2 and any(h.startswith(w) for h in have) for w in words))
+    for test in tests:
+        found = [name for name in names if test(split[name])]
+        if found:
+            return found
+    return []
+
+
+def request_stock(inventory, hidden=(), reserved=None):
+    """Full stacks of tradable consumables: {name: {(account, who): {kind: stacks}}}; a kind is (model, extra, code, full name).
+    reserved: {(account, who, model, extra, code): quantity} already promised to other trades."""
+    stock = {}
+    for account, data in inventory.items():
+        for who, place in data["places"].items():
+            stacks = {}
+            for row in place["rows"]:
+                item = describe_item(row)
+                if row[5] < STACK or item["blocked"] or not item["stackable"] or item["type"] not in ("Consumable", "Scroll") or \
+                        hidden_key(account, item) in hidden:
+                    continue
+                kind = (item["model"], item["extra"], item["code"], item["name"])
+                stacks[kind] = stacks.get(kind, 0) + 1
+            for kind, count in stacks.items():
+                count -= -(-(reserved or {}).get((account, who, *kind[:3]), 0) // STACK)
+                if count > 0:
+                    stock.setdefault(without_year(kind[3]), {}).setdefault((account, who), {})[kind] = count
+    return stock
+
+
+def pick_stacks(places, stacks, bases):
+    """Where to take this many stacks from, with as few accounts and character switches as possible: [(account, who, kind, stacks)]."""
+    at_hand = lambda where: where[1] in (INVENTORY_STORAGE, bases.get(where[0]))
+    held = {where: sum(kinds.values()) for where, kinds in places.items()}
+
+    def within(account, need):
+        mine = [w for w in held if w[0] == account]
+        enough = [w for w in mine if held[w] >= need]
+        if enough:  # one place will do: no switch if possible, else the smallest pile
+            return [min(enough, key=lambda w: (not at_hand(w), held[w], w))]
+        chosen, got = [], 0
+        for where in sorted(mine, key=lambda w: (not at_hand(w), -held[w], w)):
+            if got < need:
+                chosen.append(where)
+                got += held[where]
+        return chosen
+
+    total = {}
+    for (account, _), count in held.items():
+        total[account] = total.get(account, 0) + count
+    whole = [a for a in total if total[a] >= stacks]
+    if whole:
+        plan = lambda a: within(a, stacks)
+        accounts = [min(whole, key=lambda a: (sum(not at_hand(w) for w in plan(a)), len(plan(a)), a))]
+    else:
+        accounts = sorted(total, key=lambda a: (-total[a], a))
+    result, left = [], stacks
+    for account in accounts:
+        for where in within(account, min(left, total[account])) if left else ():
+            for kind, count in sorted(places[where].items(), key=lambda k: (-k[1], k[0])):
+                take = min(count, left)
+                if take:
+                    result.append((*where, kind, take))
+                    left -= take
+    return result
+
+
+def trading_characters(items, base):
+    """The order in which the bot plays one account's characters for a trade (AddOns.au3, Inv_JobOrder)."""
+    names = list(dict.fromkeys(i["who"] for i in items if i["who"] != INVENTORY_STORAGE))
+    return sorted(names, key=lambda name: name != base) or [base]
