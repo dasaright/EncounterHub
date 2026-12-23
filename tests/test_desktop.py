@@ -584,7 +584,10 @@ class QtDesktop(unittest.TestCase):
         self.assertIn('No full stacks',ask('Trade me 1 cupcake'))  # promised already
         sent();jobs.jobs.clear();self.assertIn('trade Character One in about 1 minute. I accept everything',ask('take this stuff').replace('\nTaco Alt\t',' '));sent()
         self.assertEqual([(j['kind'],j['account'],j['partner'],j['items']) for j in jobs.jobs],[('collect',key,'Taco',[])])
-        jobs.jobs.clear()
+        jobs.jobs.clear();self.assertIn('trade Character One in about',ask('Take this One').replace('\nTaco Alt\t',' '));sent();self.assertEqual([j['account'] for j in jobs.jobs],[key])
+        jobs.jobs.clear();self.assertIn('I do not know "fifty". You can say: Take this Character',ask('take this Fifty').replace('\nTaco Alt\t',' '));sent();self.assertFalse(jobs.jobs)
+        with patch.object(w,'inventory_now',lambda:{}):self.assertIn('Character One has no room',ask('take this character one').replace('\nTaco Alt\t',' '))
+        sent();self.assertFalse(jobs.jobs)
         jobs.jobs.clear();words=ask('trade me 1 cupcake, 7 pie, 2 shields').replace('\nTaco Alt\t',' ');self.assertIn('"shields" is not a consumable I have. No full stacks of Slice of Pumpkin Pie available. Nothing is traded yet',words);sent();self.assertFalse(jobs.jobs)
         self.assertIn('Only 1 full stack',ask('trade me 1 cupcake and 1 bday'));sent();self.assertFalse(jobs.jobs)  # the same item twice counts together
         mule=log/'inv_Character One__Mule Two.tsv';old=mule.read_bytes();cake=next(l for l in (log/'inv_Character One__Character One.tsv').read_text().splitlines() if '\t250\t' in l and 'Cupcake' in l)
@@ -665,6 +668,34 @@ class QtDesktop(unittest.TestCase):
         old=dict(session);session.clear();tick();self.assertEqual(job['state'],'starting');session.update(old)
         session['process'].alive=True;tick();self.assertFalse(jobs.gone);self.assertTrue(path.exists())
         session['process'].alive=False;tick();jobs.gone[job['id']]-=jobs.GONE_SECONDS;tick();self.assertEqual((job['state'],path.exists(),jobs.gone),('failed',False,{}))
+
+    def test_take_this_starts_next_to_other_jobs(self):
+        w=self.window;jobs=w.inventory_jobs;w.rows={**w.rows,**{k:w.rows['Character One'] for k in ('B','C')}};started=[];w.tree.set=lambda *a:''
+        jobs.watch=lambda job:None;jobs.start=lambda job:(started.append((job['account'],job['kind'])),job.update(state='running',base=job['account']))
+        def tick():jobs.next_tick=0;jobs.tick();done=started[:];started.clear();return done
+        jobs.add('move','B');jobs.add('receive','B',pair='p');jobs.add('trade','C',pair='p');self.assertEqual(tick(),[('B','move')])
+        jobs.add('collect','C',request=True,items=[]);self.assertEqual(tick(),[('C','collect')])  # at once
+        jobs.add('collect','B',request=True,items=[]);self.assertEqual(tick(),[])  # one job per account
+        for job in jobs.jobs:
+            if job['kind']=='move':job['state']='done'
+        self.assertEqual(tick(),[('B','collect')])
+        for job in jobs.jobs:
+            if job['account']=='B' and job['kind']=='collect':job['state']='done'
+        self.assertEqual(tick(),[])  # both sides of a trade wait until both are free
+        for job in jobs.jobs:
+            if job['kind']=='collect':job['state']='done'
+        self.assertEqual(sorted(tick()),[('B','receive'),('C','trade')])
+
+    def test_a_hub_restart_during_a_relaunch_starts_the_job_over(self):
+        from qt_app import InventoryQueue
+        jobs,job,tick,requests=self.inventory_job(True);w=self.window;self.assertEqual((job['state'],job['after']),('starting','farm'))
+        w.sessions.clear();again=InventoryQueue(w);again.tick();job=again.jobs[0];self.assertEqual((job['state'],job['after']),('starting','farm'));self.assertIn('Character One',w.sessions)
+        self.bot_says(job,'running','Reading');again=InventoryQueue(w);again.next_tick=0;again.tick();self.assertEqual((again.jobs[0]['state'],again.jobs[0]['text']),('running','Reading'))  # the bot has it: carry on
+
+    def test_inventory_job_ends_when_its_bot_is_launched_again_by_hand(self):
+        jobs,job,tick,requests=self.inventory_job(False);process=self.window.sessions['Character One']['process'];process.pid=11
+        self.bot_says(job,'running','Going to the temple');tick();tick();self.assertEqual(job['state'],'running')
+        process.pid=12;tick();self.assertEqual(job['state'],'failed');self.assertIn('started again',job['text']);self.assertEqual(requests,[])  # the new bot is the user's: it stays
 
     def test_inventory_job_closes_a_bot_it_opened_and_keeps_paused_ones_paused(self):
         jobs,job,tick,requests=self.inventory_job(False)

@@ -259,6 +259,7 @@ class Inventory(unittest.TestCase):
 
     def test_take_this_stuff_is_understood(self):
         for text in ('take this stuff','Take This Stuff','TAKE THESE','take that!','take my stuff','take everything'):self.assertTrue(supply_manager.TAKE_ALL.fullmatch(text),text)
+        for text,name in (('take this stuff',''),('Take this Fifty','fifty'),('TAKE THIS STUFF, SPICY!','spicy'),('take these on account 3','3'),('take everything please','')):self.assertEqual(supply_manager.taker_name(text),name,text)
         for text in ('take','takes this','trade me 1 pie','please take this'):self.assertIsNone(supply_manager.TAKE_ALL.fullmatch(text),text)
 
     def test_full_chests_are_emptied_into_open_spaces(self):

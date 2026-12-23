@@ -1509,6 +1509,15 @@ def _plain(text):
     return tuple(w[:-1] if len(w) > 2 and w.endswith("s") and not w.endswith("ss") else w for w in text.split())
 
 
+TAKE_FILLER = {"this", "these", "that", "those", "my", "all", "everything", "of", "stuff", "items", "item", "things", "please", "pls", "to", "on", "onto", "with", "for", "by",
+               "from", "me", "it", "the", "account", "acc", "character", "and", "thanks", "ty", "now", "here", "again", "loot"}
+
+
+def taker_name(text):
+    """Whom "take this stuff" is meant for: "Take this Fifty" -> "fifty", "take these on account 3" -> "3"; '' for anyone."""
+    return " ".join(word for word in re.findall(r"[^\W_]+", text.lower())[1:] if word not in TAKE_FILLER)
+
+
 TAKE_ALL = re.compile(r"take\s+(?:this|these|that|my|all|everything)\b.*", re.I | re.S)
 
 
