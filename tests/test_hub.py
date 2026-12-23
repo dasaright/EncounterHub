@@ -277,6 +277,69 @@ class StartRecovery(unittest.TestCase):
         self.assertEqual(status, 'Needs attention; no usable Start control found')
 
 
+class SlowLaunch(unittest.TestCase):
+    """A bot that opens slowly must still be started, and waiting to relaunch one must not break the hub."""
+    def session(self,process,**extra):
+        return dict(dict(process=process,phase='select',character='Pico',deadline=float('inf'),pending=None,window=None,controls=None,
+                         next_games=float('inf'),next_storage=float('inf'),next_supply_counts=float('inf'),stopping=False,
+                         stop_phase=None,options={},option_requests={},next_options=0),**extra)
+
+    def test_controls_added_after_the_window_opened_are_found(self):
+        from app_main import Hub
+        h=MagicMock();native=h.native
+        native.window.return_value=1;native.title.return_value='Encounter Re:Built'
+        native.kind.side_effect=lambda c:{10:'ComboBox',11:'Button'}[c]
+        native.text.side_effect=lambda c,message=0xD,index=None:('' if index else '5 - Pico') if c==10 else 'Start'
+        process=MagicMock();process.poll.return_value=None
+        s=self.session(process)
+        native.children.return_value=[]
+        Hub.step(h,'row',s)
+        self.assertEqual(s['phase'],'select')
+        native.children.return_value=[10,11]
+        Hub.step(h,'row',s)
+        self.assertEqual(s['phase'],'start')
+        Hub.step(h,'row',s)
+        self.assertEqual(s['phase'],'wait')
+        native.click.assert_called_once_with(11)
+
+    def test_controls_are_read_once_after_the_start(self):
+        from app_main import Hub
+        h=MagicMock();h.native.window.return_value=1;h.native.text.return_value='Pause';h.native.kind.return_value='Button'
+        h.native.children.return_value=[11]
+        process=MagicMock();process.poll.return_value=None
+        s=self.session(process,phase='done',pending='Pause',command_deadline=float('inf'),sent_at=float('inf'))
+        Hub.step(h,'row',s);Hub.step(h,'row',s)
+        self.assertEqual(h.native.children.call_count,1)
+
+    def test_released_process_answers_as_exited(self):
+        from supervisor import RemoteProcess
+        broker=MagicMock();process=RemoteProcess(broker,'gone',5)
+        process.release()
+        broker.call.side_effect=OSError("'gone'")  # what the supervisor says about an identifier it forgot
+        self.assertEqual((process.poll(),process.members(),process.games()),(0,[],[]))
+        process.terminate();process.shutdown()
+
+    def test_failed_release_keeps_asking_the_supervisor(self):
+        from supervisor import RemoteProcess
+        broker=MagicMock();broker.call.side_effect=OSError('Cannot release')
+        process=RemoteProcess(broker,'alive',5)
+        with self.assertRaises(OSError):process.release()
+        broker.call.side_effect=None;broker.call.return_value=None
+        self.assertIsNone(process.poll())
+
+    def test_stop_cancels_a_pending_relaunch(self):
+        import queue
+        from app_main import Hub
+        from supervisor import RemoteProcess
+        process=RemoteProcess(MagicMock(),'gone',5);process.release()
+        s=self.session(process,phase='stopped',auto_restart_at=0)
+        h=MagicMock();h.sessions={'row':s};h.requests=queue.Queue();h.requests.put(('stop','row',s,None))
+        h.monitor_stop.is_set.side_effect=[False,False,True];h.step=lambda name,session:Hub.step(h,name,session)
+        Hub.monitor(h)
+        h.auto_restart_session.assert_not_called()
+        self.assertFalse(s['stopping']);self.assertIsNone(s['auto_restart_at'])
+
+
 class UpdatedModulesWin(unittest.TestCase):
     def test_updated_files_take_precedence(self):
         root = Path(tempfile.mkdtemp())
