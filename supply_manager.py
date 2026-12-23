@@ -1460,7 +1460,7 @@ SHORTHAND = {
     "lunar": "Lunar Fortune", "gitb": "Ghost-in-the-Box", "ghost": "Ghost-in-the-Box", "kabob": "Drake Kabob", "kebab": "Drake Kabob",
     "soup": "Bowl of Skalefin Soup", "salad": "Pahnai Salad", "cookie": "Pumpkin Cookie", "cider": "Hard Apple Cider",
     "absinthe": "Vial of Absinthe", "abs": "Vial of Absinthe", "tot": "Trick-or-Treat Bag", "tot bag": "Trick-or-Treat Bag",
-    "totbag": "Trick-or-Treat Bag", "war supply": "War Supplies", "clover": "Four-Leaf Clover", "bunny": "Chocolate Bunny",
+    "totbag": "Trick-or-Treat Bag", "war supply": "War Supplies", "warsup": "War Supplies", "war sup": "War Supplies", "transmo": "Transmogrifier Tonic", "tmog": "Transmogrifier Tonic", "clover": "Four-Leaf Clover", "bunny": "Chocolate Bunny",
     "res scroll": "Scroll of Resurrection", "rez scroll": "Scroll of Resurrection", "rez": "Scroll of Resurrection", "res": "Scroll of Resurrection",
     "essence": "Essence of Celerity", "bu": "Essence of Celerity", "armor": "Armor of Salvation", "grail": "Grail of Might",
 }
@@ -1482,6 +1482,15 @@ def parse_request(text):
         return None
     count = match[1] or "1"
     return (int(count) if count.isdigit() else 1), match[2]
+
+
+def parse_requests(text):
+    """("Trade me 2 cupcake, 2 egg and 1 warsup") -> [(2, "cupcake"), (2, "egg"), (1, "warsup")]; [] when it is not a request.
+    Commas, "and" or just the next number begin a new item; what stands in brackets is only an explanation."""
+    body = re.fullmatch(r"trade\b\s*(?:me\b)?(.*)", re.sub(r"\([^)]*\)?", " ", " ".join(str(text).split())), re.I)
+    parts = re.split(r"[,;&+/]|\band\b|(?<=[a-z!.])\s+(?=\d+\s*x?\s*[a-z])", body[1], flags=re.I) if body else []
+    found = [parse_request("trade me " + part) for part in parts if part.strip(" .!?")]
+    return found if all(found) else []
 
 
 def without_year(name):
@@ -1532,9 +1541,11 @@ def request_stock(inventory, hidden=(), reserved=None):
     return stock
 
 
-def pick_stacks(places, stacks, bases):
-    """Where to take this many stacks from, with as few accounts and character switches as possible: [(account, who, kind, stacks)]."""
-    at_hand = lambda where: where[1] in (INVENTORY_STORAGE, bases.get(where[0]))
+def pick_stacks(places, stacks, bases, used=()):
+    """Where to take this many stacks from, with as few accounts and character switches as possible: [(account, who, kind, stacks)].
+    used holds the (account, who) that trade other items of the same request anyway."""
+    at_hand = lambda where: where in used or where[1] in (INVENTORY_STORAGE, bases.get(where[0]))
+    new = lambda account: bool(used) and all(account != u[0] for u in used)
     held = {where: sum(kinds.values()) for where, kinds in places.items()}
 
     def within(account, need):
@@ -1555,9 +1566,9 @@ def pick_stacks(places, stacks, bases):
     whole = [a for a in total if total[a] >= stacks]
     if whole:
         plan = lambda a: within(a, stacks)
-        accounts = [min(whole, key=lambda a: (sum(not at_hand(w) for w in plan(a)), len(plan(a)), a))]
+        accounts = [min(whole, key=lambda a: (new(a), sum(not at_hand(w) for w in plan(a)), len(plan(a)), a))]
     else:
-        accounts = sorted(total, key=lambda a: (-total[a], a))
+        accounts = sorted(total, key=lambda a: (new(a), -total[a], a))
     result, left = [], stacks
     for account in accounts:
         for where in within(account, min(left, total[account])) if left else ():
@@ -1567,6 +1578,15 @@ def pick_stacks(places, stacks, bases):
                     result.append((*where, kind, take))
                     left -= take
     return result
+
+
+def pick_items(wanted, bases):
+    """pick_stacks for several items at once, {name: (places, stacks)}, sharing accounts and characters where possible."""
+    result, used = {}, set()
+    for name in sorted(wanted, key=lambda n: (len({w[0] for w in wanted[n][0]}), len(wanted[n][0]), n)):  # least choice first
+        result[name] = pick_stacks(*wanted[name], bases, used)
+        used |= {(account, who) for account, who, _, _ in result[name]}
+    return [entry for name in wanted for entry in result[name]]
 
 
 def trading_characters(items, base):
