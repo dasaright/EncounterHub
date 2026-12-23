@@ -52,7 +52,7 @@ Func Kournans_Setup()
     EndIf
 
     Local $l_i_Ping = Other_GetPing()
-    Friend_SetOfflineStatus()
+    Inv_SetFarmStatus()
     Sleep(500 + $l_i_Ping)
     If Map_GetMapID() <> $GC_I_KOURNANS_OUTPOST Then
         AddOns_Out("[KOURNANS] Travelling to Sunspear Sanctuary")

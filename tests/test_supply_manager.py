@@ -243,6 +243,72 @@ class Inventory(unittest.TestCase):
                     rows=[r for r in place['rows'] if matches(r,i)];total=sum(r[5] for r in rows)
                     for r in rows:r[5]=min(250,total);total-=r[5]
                     place['rows']=[r for r in place['rows'] if r[5]]
+    def test_take_this_stuff_is_understood(self):
+        for text in ('take this stuff','Take This Stuff','TAKE THESE','take that!','take my stuff','take everything'):self.assertTrue(supply_manager.TAKE_ALL.fullmatch(text),text)
+        for text in ('take','takes this','trade me 1 pie','please take this'):self.assertIsNone(supply_manager.TAKE_ALL.fullmatch(text),text)
+
+    def test_full_chests_are_emptied_into_open_spaces(self):
+        sm=supply_manager
+        def row(bag,slot,model,quantity,name):return [bag,slot,model,9,2621,quantity,0,0x80000,0,0,'',name,'']
+        def place(rows,slots):return {'rows':rows,'slots':slots,'pack':0}
+        pie,corn=28436,28432
+        def stock(chest_rows,mule,other=()):
+            return {'A':{'places':{sm.INVENTORY_STORAGE:place(chest_rows,100),'Main':place([],45),'Mule':place(mule,45)}},
+                    'B':{'places':{sm.INVENTORY_STORAGE:place([],100),'Boss':place([],45),'Bank':place(list(other),45)}}}
+        chest=[row(8+i//25,i%25+1,pie if i<60 else corn,250,'Slice of Pumpkin Pie' if i<60 else 'Candy Corn') for i in range(95)]
+        mule=[row(1+i//20 if i<20 else 3,i%20+1,corn,250,'Candy Corn') for i in range(35)]
+        mains={'A':'Main','B':'Boss'};inventory=stock(chest,mule)
+        found=sm.open_space_goal(inventory,mains,low=15)
+        self.assertEqual(found['open'],{'A':(5,10),'B':(100,45)});self.assertEqual(found['slots'],10)
+        moved=found['goal'];self.assertEqual({k:v//250 for k,v in moved['places']['A']['Mule'].items()},{next(iter(moved['places']['A']['Mule'])):45})  # corn goes to corn
+        self.assertNotIn('Main',moved['places']['A']);self.assertNotIn('B',moved['places'])
+        state=sm.LayoutState(inventory,moved);jobs=sm.next_layout_jobs(state)
+        self.assertEqual([(l['who'],l['op'],l['quantity'],l['name']) for j in jobs for l in j['items']],[('Mule','take',2500,'Candy Corn')]);self.assertEqual(sm.next_layout_jobs(state),[]);self.assertEqual(state.missing(),0)
+        self.assertEqual(sm.open_space_goal(stock(chest[:80],mule),mains,low=15)['slots'],0)  # not low
+        self.assertEqual(sm.open_space_goal(stock(chest[:80],mule),mains,low=15,every=True)['slots'],10)
+        # The own account is full: another account takes what is missing, by trade.
+        full=mule+[row(4,i+1,corn,250,'Candy Corn') for i in range(10)];inventory=stock(chest,full);found=sm.open_space_goal(inventory,mains,low=15);self.assertEqual(found['slots'],10)
+        state=sm.LayoutState(inventory,found['goal']);kinds=[]
+        for _ in range(9):
+            jobs=sm.next_layout_jobs(state)
+            if not jobs:break
+            kinds+=[j['kind'] for j in jobs]
+        self.assertEqual(kinds,['trade','move']);self.assertEqual(state.missing(),0);self.assertEqual(state.places['A',sm.INVENTORY_STORAGE]['free'],15)
+        self.assertEqual(sm.open_space_goal(inventory,mains,{'use':[['B','Bank',False]]},low=15)['slots'],10)  # then the roomy chest of B
+        found=sm.open_space_goal(inventory,mains,{'use':[['B','Bank',False]]},low=15);self.assertEqual(list(found['goal']['places']['B']),[sm.INVENTORY_STORAGE])
+        state=sm.LayoutState(inventory,found['goal']);self.assertEqual([j['kind'] for j in sm.next_layout_jobs(state)],['trade']);self.assertEqual((sm.next_layout_jobs(state),state.missing()),([],0))
+        inventory['B']['places'][sm.INVENTORY_STORAGE]['rows']=chest[:76];self.assertEqual(sm.open_space_goal(inventory,mains,{'use':[['B','Bank',False]]},low=15)['slots'],0)  # not roomy
+
+    def test_requests_are_understood_with_shorthand_names(self):
+        parse=supply_manager.parse_request
+        for text,want in (('Trade me 7 pie',(7,'pie')),('trade me 7 pie',(7,'pie')),('TRADE ME 7 PIE',(7,'PIE')),('trade me 3x  corn!',(3,'corn')),('Trade me 2 stacks of lunars',(2,'lunars')),('trade me a stack of gitb',(1,'gitb')),
+                          ('Trade me pie',(1,'pie')),('trade me 12 full stacks war supplies.',(12,'war supplies')),('trade me',None),('trade 1 pie',(1,'pie')),('hello',None),('please trade me 7 pie',None)):
+            self.assertEqual(parse(text),want,text)
+        names=['Slice of Pumpkin Pie','Pumpkin Cookie','Candy Corn','Candy Apple','Hard Apple Cider','Golden Egg','Eggnog','Lunar Fortune','Ghost-in-the-Box','Birthday Cupcake','Delicious Cake',
+               'Transmogrifier Tonic','Yuletide Tonic','War Supplies','Drake Kabob','Pahnai Salad','Witch\'s Brew','Tengu Support Flare']
+        one=lambda query:supply_manager.named_items(query,names)
+        for query,want in (('pie','Slice of Pumpkin Pie'),('Pies','Slice of Pumpkin Pie'),('corn','Candy Corn'),('CC','Candy Corn'),('Lunars','Lunar Fortune'),('GitB','Ghost-in-the-Box'),('gitbs','Ghost-in-the-Box'),
+                           ('ghost in the box','Ghost-in-the-Box'),('apples','Candy Apple'),('cider','Hard Apple Cider'),('eggs','Golden Egg'),('eggnog','Eggnog'),('cupcakes','Birthday Cupcake'),('cake','Delicious Cake'),
+                           ('transmog','Transmogrifier Tonic'),('war supplies','War Supplies'),('ws','War Supplies'),('DK','Drake Kabob'),('witches brew',None),('brew',"Witch's Brew"),('flares','Tengu Support Flare'),('res scrolls','Scroll of Resurrection')):
+            self.assertEqual(one(query),[want] if want else [],query)
+        self.assertEqual(one('pumpkin'),['Pumpkin Cookie','Slice of Pumpkin Pie']);self.assertEqual(one('candy'),['Candy Apple','Candy Corn']);self.assertEqual(one('xyz'),[]);self.assertEqual(one('!'),[])
+    def test_requested_stacks_come_from_as_few_characters_as_possible(self):
+        pie=('28436','pie');row=lambda n,slot,name='Slice of Pumpkin Pie',flags=0x80001:self.line(28436,9,n,name=name,flags=flags,slot=slot)
+        files={'inv_A__A.tsv':self.snapshot('A','2026-12-23 10:00:00',row(250,1),row(250,2),row(249,3),row(250,4,flags=0x80101)),
+               'inv_A___storage.tsv':self.snapshot('@storage','2026-12-23 10:00:00',row(250,1)),
+               'inv_A__Mule.tsv':self.snapshot('Mule','2026-12-23 10:00:00',*[row(250,n) for n in range(1,9)]),
+               'inv_B__B.tsv':self.snapshot('B','2026-12-23 10:00:00',*[row(250,n) for n in range(1,6)])}
+        inventory=supply_manager.build_inventory(files,{'a':['A','Mule'],'b':['B']});stock=supply_manager.request_stock(inventory)['Slice of Pumpkin Pie']
+        count=lambda s:{w:sum(k.values()) for w,k in s.items()}
+        self.assertEqual(count(stock),{('a','A'):2,('a','@storage'):1,('a','Mule'):8,('b','B'):5})
+        bases={'a':'A','b':'B'};pick=lambda n:[(a,w,q) for a,w,_,q in supply_manager.pick_stacks(stock,n,bases)]
+        self.assertEqual(pick(1),[('a','@storage',1)]);self.assertEqual(pick(2),[('a','A',2)]);self.assertEqual(pick(4),[('b','B',4)]);self.assertEqual(pick(7),[('a','Mule',7)])
+        self.assertEqual(sum(q for *_,q in pick(16)),16);self.assertEqual({a for a,*_ in pick(16)},{'a','b'})
+        for n in range(1,17):
+            rows=pick(n);self.assertEqual(sum(q for *_,q in rows),n);self.assertTrue(all(q<=count(stock)[a,w] for a,w,q in rows));self.assertEqual(len({r[:2] for r in rows}),len(rows))
+        kind=next(iter(stock['b','B']));left=supply_manager.request_stock(inventory,reserved={('b','B',*kind[:3]):300})['Slice of Pumpkin Pie'];self.assertEqual(count(left)['b','B'],3)
+        hidden={('a',28436,0,'')};self.assertEqual(set(supply_manager.request_stock(inventory,hidden)['Slice of Pumpkin Pie']),{('b','B')})
+        self.assertEqual(supply_manager.trading_characters([{'who':'Mule'},{'who':'@storage'},{'who':'A'}],'A'),['A','Mule']);self.assertEqual(supply_manager.trading_characters([{'who':'@storage'}],'A'),['A'])
     def test_starter_weapons_stay(self):
         item=supply_manager.describe_item([1,1,6124,32,2621,1,0,1,0,0,'','Starter Daggers',''])
         self.assertTrue(supply_manager.stays_put([1,1,6124,32],item,'A',set(),()));self.assertFalse(supply_manager.stays_put([1,1,6124,32],{**item,'name':'Daggers'},'A',set(),()))
