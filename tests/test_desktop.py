@@ -641,6 +641,13 @@ class QtDesktop(unittest.TestCase):
         from qt_app import InventoryQueue
         self.assertEqual(InventoryQueue(self.window).jobs[0]['state'],'done')
 
+    def test_inventory_job_survives_the_gap_of_a_relaunch(self):
+        jobs,job,tick,requests=self.inventory_job(True);path=self.window.exe.parent/'Config'/'invjob_Character One.tsv';session=self.window.sessions['Character One']
+        session['process'].alive=False;tick();self.assertEqual(job['state'],'starting')  # the old bot ended, the relaunch is not noted yet
+        old=dict(session);session.clear();tick();self.assertEqual(job['state'],'starting');session.update(old)
+        session['process'].alive=True;tick();self.assertFalse(jobs.gone);self.assertTrue(path.exists())
+        session['process'].alive=False;tick();jobs.gone[job['id']]-=jobs.GONE_SECONDS;tick();self.assertEqual((job['state'],path.exists(),jobs.gone),('failed',False,{}))
+
     def test_inventory_job_closes_a_bot_it_opened_and_keeps_paused_ones_paused(self):
         jobs,job,tick,requests=self.inventory_job(False)
         self.assertEqual((requests,job['after']),([],'stop'))
@@ -658,7 +665,8 @@ class QtDesktop(unittest.TestCase):
         self.assertTrue(jobs.cancel(job['id']));self.assertFalse(path.exists());self.assertEqual(job['state'],'cancelled')
         self.window.inventory_scan(['Character One']);tick();second=jobs.jobs[-1];path.unlink();self.bot_says(second,'running');tick()
         self.assertTrue(jobs.cancel(second['id']));self.assertEqual(path.with_suffix('.cancel').read_text(),second['id']);self.assertEqual(second['state'],'running')
-        self.window.sessions['Character One']['process'].alive=False;tick()
+        self.window.sessions['Character One']['process'].alive=False;tick();self.assertEqual(second['state'],'running')  # it has to stay gone
+        jobs.gone[second['id']]-=jobs.GONE_SECONDS;tick()
         self.assertEqual(second['state'],'failed');self.assertFalse(path.with_suffix('.cancel').exists());self.assertFalse(jobs.cancel(second['id']))
 
     def test_layout_jobs_run_in_pairs_and_stop_on_trouble(self):
@@ -844,7 +852,9 @@ class QtDesktop(unittest.TestCase):
         (logs/'stock_Character One.ini').write_text('[Stock]\nRes Scrolls=12\nEssence of Celerity=900\nArmor of Salvation=40\nGrail of Might=7\nUpdated=2026-12-20 10:00\n')
         info=w.remote_bot_info(key,set())
         self.assertEqual(info['avg_cost'],{'Armor':3850})
-        self.assertEqual(info['stock'],{'Res Scrolls':12,'Essence':900,'Armor':40,'Grail':7})
+        self.assertEqual(info['stock'],{'Res Scrolls':12,'Essence':900,'Armor':40,'Grail':7,'Turtle Stone':0})
+        with open(logs/'stock_Character One.ini','a') as f:f.write('Jadeite Summoning Stone=3\n')
+        self.assertEqual(w.remote_bot_info(key,set())['stock']['Turtle Stone'],3)
         w.account_record(key)['farm']='Ministerial'
         self.assertNotIn('crafted',w.remote_bot_info(key,set()))
 
