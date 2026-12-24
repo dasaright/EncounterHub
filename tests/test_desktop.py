@@ -514,10 +514,15 @@ class QtDesktop(unittest.TestCase):
         goal={'kinds':{},'places':{'Character One':{}},'mains':{},'hidden':[],'crafters':[]};found={'goal':goal,'slots':5,'open':{}}
         with patch.object(w,'open_spaces',lambda every=False:({},found)):
             run.next_look=0;run.look_for_open_spaces();self.assertFalse(run.running())  # the bot is off: it is not started for this
+            key='Character One';w.sessions[key]={'process':FakeOwnedProcess(None),'phase':'done','stopping':False,'character':key}
+            for command,paused in (('',False),('Paused',True)):  # the hub just started and does not know yet, or it is paused: left alone
+                w.tree.set(key,'command',command);(w.paused_accounts.add if paused else w.paused_accounts.discard)(key);run.next_look=0;run.look_for_open_spaces();self.assertFalse(run.running())
+            w.paused_accounts.discard(key);w.tree.set(key,'command','Running')
             with patch.object(w,'account_busy',lambda key:True):
                 run.data={'state':'stopped','goal':goal};run.next_look=0;run.look_for_open_spaces();self.assertEqual(run.data['state'],'stopped')
                 run.data={};run.next_look=0;run.look_for_open_spaces();self.assertTrue(run.running() and run.data['auto'])
                 run.data={};run.next_look=0;run.look_for_open_spaces();self.assertFalse(run.running())  # not again right away
+            w.sessions.clear();w.tree.set(key,'command','')
         # The Organize button: loose items on the main character go to whoever collects them; pressed again it stops.
         for path in (w.exe.parent/'Log').glob('inv_*.tsv'):path.write_bytes(path.read_bytes().replace(b'10:00:00\t5\r\n',b'10:00:00\t5\t45\t0\r\n'))
         run.data={};pane.poll();asked=[]
@@ -614,6 +619,12 @@ class QtDesktop(unittest.TestCase):
             for i in range(row.childCount()):walk(row.child(i))
         for i in range(pane.stored.topLevelItemCount()):walk(pane.stored.topLevelItem(i))
         return w,pane,rows
+
+    def test_free_spaces_of_the_storage_characters(self):
+        w=self.window;self.write_snapshots(w);path=w.exe.parent/'Log'/'inv_Character One__Mule Two.tsv';path.write_bytes(path.read_bytes().replace(b'10:00:00\t5\r\n',b'10:00:00\t5\t45\t0\r\n'))
+        pane=self.show_inventory(w);self.assertEqual(pane.free.text(),'Free spaces: 44')  # not the main character, not the chest
+        self.assertIn('Mule Two 44',pane.free.toolTip());self.assertNotIn('Character One 4',pane.free.toolTip())
+        pane.plan_options={'use':[['Character One','Mule Two',False]]};pane.show_free();self.assertEqual(pane.free.text(),'Free spaces: 0')  # ignored
 
     def test_a_ticked_row_lets_you_choose_how_many(self):
         from PySide6.QtWidgets import QSpinBox
@@ -755,6 +766,16 @@ class QtDesktop(unittest.TestCase):
             if job['kind']=='collect':job['state']='done'
         self.assertEqual(sorted(tick()),[('B','receive'),('C','trade')])
 
+    def test_accounts_delete_at_the_same_time(self):
+        w=self.window;jobs=w.inventory_jobs;w.rows={**w.rows,**{k:w.rows['Character One'] for k in 'ABC'}};started=[]
+        jobs.watch=lambda job:None;jobs.start=lambda job:(started.append((job['account'],job['kind'])),job.update(state='running',base=job['account']))
+        def tick():jobs.next_tick=0;jobs.tick();done=started[:];started.clear();return done
+        jobs.add('scan','A');jobs.add('delete','A',items=[]);jobs.add('delete','B',items=[]);jobs.add('delete','C',items=[]);jobs.add('delete','C',items=[])
+        self.assertEqual(tick(),[('B','delete'),('C','delete'),('A','scan')]);self.assertEqual(tick(),[])
+        for job in jobs.jobs:
+            if job['state']=='running':job['state']='done'
+        self.assertEqual(tick(),[('A','delete'),('C','delete')])  # after what was queued before it, one job per account
+
     def test_a_hub_restart_during_a_relaunch_starts_the_job_over(self):
         from qt_app import InventoryQueue
         jobs,job,tick,requests=self.inventory_job(True);w=self.window;self.assertEqual((job['state'],job['after']),('starting','farm'))
@@ -814,7 +835,13 @@ class QtDesktop(unittest.TestCase):
             job=next(j for j in jobs.jobs if j['account']==key and j['state']=='starting');path=config/('invjob_'+key+'.tsv');self.assertIn('after\thold',path.read_text());path.unlink()
             (log/('invjob_'+key+'.status')).write_text('id\t'+job['id']+'\nstate\t'+state+'\ntext\tx\n');return job
         run.survey();self.assertEqual({k:e['was'] for k,e in run.data['accounts'].items()},{'One':'farm','Two':'farm','Three':'stop'});tick()
-        self.assertEqual([r[:2] for r in requests],[('restart','One'),('restart','Two')]);self.assertEqual([j['state'] for j in jobs.jobs],['starting','starting','queued'])  # two relaunches at a time
+        # Farming bots are paused first: they finish their run and sell. Closed ones begin already.
+        run.tick();self.assertEqual(sorted((*r[:2],r[3]) for r in requests),[('command','One','Pause'),('command','Two','Pause')]);self.assertIn('to finish the run and sell',run.data['text'])
+        run.tick();self.assertEqual(len(requests),2);self.assertEqual([(j['account'],j['state']) for j in jobs.jobs],[('One','queued'),('Two','queued'),('Three','starting')])
+        jobs.add('delete','One',items=[]);tick();self.assertEqual(jobs.jobs[-1]['state'],'queued');jobs.jobs.pop()
+        requests.clear();w.paused_accounts.add('One');run.tick();tick();self.assertEqual([j['state'] for j in jobs.jobs],['starting','queued','starting'])
+        run.entry('Two')['selling']-=run.SELL_SECONDS+1;run.tick();tick();self.assertEqual([r[:2] for r in requests],[('restart','Two')])  # it never paused: as before
+        self.assertEqual(run.data['text'],'Taking inventory of every character')
         bot('One');bot('Two');tick();tick();bot('Three');tick();self.assertTrue(all(run.waiting(k) for k in keys));self.assertEqual(shown['One','status'],'Organizing: waiting for the next step')
         with patch.object(w,'crafting_accounts',lambda:set(keys)):self.assertEqual(w.organizing_crafters(),{'One','Two'})  # Three was closed
         requests.clear();goal={'places':{k:{} for k in keys},'kinds':{},'mains':{}};run.data.update(goal=goal,scan=False);ids=[jobs.add('move',k,items=[]) for k in keys];run.data['jobs']=run.halt(ids);self.assertEqual(run.data['jobs'],ids)
@@ -843,6 +870,15 @@ class QtDesktop(unittest.TestCase):
         # Continue right after Stop: the bots are still on their way back to farming.
         w.sessions.update(One=session()|{'stopping':True,'auto_restart':True},Two=session()|{'auto_restart_at':1.0},Three=session()|{'stopping':True});run.data.update(goal=goal,scan=False);run.hold()
         self.assertEqual({k:e['was'] for k,e in run.data['accounts'].items()},{'One':'farm','Two':'farm','Three':'stop'});run.data['accounts'].clear()
+        # Stop while a bot still finishes its run: it farms again once it has paused.
+        run.data.update(state='running',goal=goal);w.sessions.update(One=session()|{'pending':'Pause'},Two=session());w.sessions.pop('Three');w.paused_accounts=set();run.hold();self.assertEqual((run.entry('One')['was'],run.selling()),('pause',{'One','Two'}))
+        run.stop();requests.clear();run.tick();self.assertEqual([(*r[:2],r[3]) for r in requests],[('command','Two','Pause')]);requests.clear();w.paused_accounts|={'One','Two'};run.tick()
+        self.assertEqual(([r[:2] for r in requests],run.data['accounts']),([('restart','Two')],{}));requests.clear();run.data.pop('sold',None);w.sessions['Three']=session()
+        # What was sold is gone: the bots look again before anything is planned.
+        run.data.update(state='running',goal=goal,jobs=[]);w.sessions.update(One=session(),Two=session());w.paused_accounts=set();run.hold();run.tick();w.paused_accounts|={'One','Two','Three'};run.tick()
+        self.assertEqual({(j['kind'],j['account']) for j in jobs.unfinished()},{('hold',k) for k in keys});self.assertTrue(run.waiting('One'))
+        for job in jobs.unfinished():job['state']='done'
+        run.data['accounts'].clear();requests.clear()
         # An account whose turn comes later stops farming as well; a farming one goes on from its own state.
         run.data.update(state='running',goal=goal);w.sessions.update(One=session(),Two=session());w.sessions.pop('Three');w.paused_accounts=set();run.hold();first=jobs.add('move','One',items=[]);queued=run.halt([first])
         self.assertEqual([(j['kind'],j['account']) for j in jobs.unfinished()],[('move','One'),('hold','Two')]);self.assertEqual(len(queued),2)
