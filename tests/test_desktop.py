@@ -822,9 +822,21 @@ class QtDesktop(unittest.TestCase):
         stuck=next(j for j in jobs.unfinished() if j['account']=='Two');bot('One');stuck['started']-=jobs.TAKE_SECONDS+1;tick()
         self.assertEqual([r[:2] for r in requests],[('restart','Two')]);self.assertFalse(run.waiting('Two'))  # it did not take the step
         bot('Two');bot('Three');tick();requests.clear()
-        # Pairs keep their order for each account.
+        # One trade at a time for each account.
         for a,b in (('One','Two'),('One','Three')):jobs.add('receive',b,partner=a,district=[0,0,1],items=[],pair=a+b);jobs.add('trade',a,partner=b,district=[0,0,1],items=[],pair=a+b)
         tick();self.assertEqual([(j['account'],j['state']) for j in jobs.unfinished()],[('Two','starting'),('One','starting'),('Three','queued'),('One','queued')])
+        # Accounts that are free do not wait for a trade that cannot start yet, and the busiest accounts go first.
+        order=[];free=set('ABCDE');pairs=[('A','B'),('A','C'),('C','D'),('A','E')]
+        with patch.object(jobs,'jobs',[]),patch.object(jobs,'start',lambda job:(order.append(job['account']),job.update(state='running'))),patch.object(run,'waiting',lambda key:True):
+            for a,b in pairs:jobs.add('receive',b,pair=a+b);jobs.add('trade',a,pair=a+b)
+            jobs.side_by_side({'B'},[]);self.assertEqual(order,['C','A']);order.clear()
+            for job in jobs.jobs:
+                if job['state']=='running':job['state']='done'
+            jobs.side_by_side(set(),[]);self.assertEqual(sorted(order),['A','B','C','D'])
+            # A trade that needs the room another one makes waits for exactly that one.
+            jobs.jobs.clear();order.clear();give=jobs.add('trade','A',pair='1');jobs.add('receive','B',pair='1');jobs.add('trade','C',pair='2',behind=[give]);jobs.add('receive','D',pair='2',behind=[give])
+            jobs.side_by_side({'B'},[]);self.assertEqual(order,[])
+            jobs.jobs[0]['state']=jobs.jobs[1]['state']='done';jobs.side_by_side(set(),[]);self.assertEqual(sorted(order),['C','D'])
         run.stop();run.data['jobs']=[];run.tick();self.assertEqual((requests,set(run.data['accounts'])),([],set(keys)))  # still at work
         for job in jobs.unfinished():jobs.cancel(job['id'])
         run.tick();self.assertEqual(sorted(r[:2] for r in requests),[('restart','One'),('restart','Two'),('stop','Three')]);self.assertFalse(run.data['accounts'])
