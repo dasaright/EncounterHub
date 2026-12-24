@@ -843,6 +843,8 @@ def inventory_job_text(job):
     lines = [("id", job["id"]), ("kind", job["kind"]), ("after", job["after"])]
     if job["kind"] in ("trade", "receive", "collect"):
         lines += [("partner", job["partner"]), ("district", *job["district"])]
+    if job.get("once"):  # not a registered trader: only this very character, and no friend entry
+        lines += [("once", 1)]
     if any(i.get("op") for i in job.get("items", ())):  # a step of the layout: never customized items
         lines += [("item", i["who"], i["model"], i["extra"], i["quantity"], i["code"], i["name"], 0, "", i["op"]) for i in job["items"]]
     elif job["kind"] == "trade":
@@ -892,6 +894,39 @@ def counts_stacks(item):
 def with_stacks(quantity, show=True):
     stacks = quantity // STACK
     return f"{quantity:,}" + (f" ({stacks:,} stack{'' if stacks == 1 else 's'})" if show and stacks else "")
+
+
+def by_stacks(item):
+    """White consumables are picked in full stacks, everything else one by one."""
+    return bool(item["stackable"]) and item["category"] == "Consumables" and item["rarity"] == "White"
+
+
+def amount_text(quantity, stacks):
+    """750 -> "3 stacks", 300 -> "1 stack + 50"; without stacks just the number."""
+    full, rest = divmod(quantity, STACK) if stacks else (0, quantity)
+    parts = ([f"{full:,} stack{'' if full == 1 else 's'}"] if full else []) + ([f"{rest:,}"] if rest or not full else [])
+    return " + ".join(parts)
+
+
+def amount_of_item(name, quantity, stacks):
+    return amount_text(quantity, stacks) + (" of " if stacks and quantity >= STACK else " × ") + name
+
+
+def job_contents(items):
+    """What a trade or delete job is about: (one short text, one line per kind of item)."""
+    kinds = {}
+    for item in items:
+        kind = kinds.setdefault((item["model"], item["extra"], item["code"], item["name"]), [0, bool(item.get("stacks"))])
+        kind[0] += item["quantity"]
+    lines = [amount_of_item(key[3], quantity, stacks) for key, (quantity, stacks) in kinds.items()]
+    return (lines[0] if len(lines) == 1 else f"{len(lines):,} items"), lines
+
+
+def stacked_here(inventory, account, who, item):
+    """by_stacks for a request that only names the item."""
+    place = inventory.get(account, {}).get("places", {}).get(who) or {"rows": ()}
+    row = next((row for row in place["rows"] if row[2] == item["model"] and row[6] == item["extra"] and row[10] == item["code"]), None)
+    return row is not None and by_stacks(describe_item(row))
 
 
 def item_theme(item):
@@ -1138,6 +1173,7 @@ def valid_plan_options(options):
 # into another. Every round is worked out from what the bots last saw, so a step that failed is simply planned again.
 CHEST_RESERVE = 7  # chest slots left free for what other accounts send
 TRADE_ITEMS = 35  # slots of one trade job (5 windows)
+TRADE_WINDOW = 7  # free bag slots the receiving bot insists on
 
 
 def chest_slots(place):
@@ -1361,6 +1397,9 @@ def _trades(state, only_with_room):
             chest, lines, slots = (source, INVENTORY_STORAGE), [], 0
             if source == target:
                 continue
+            main = state.places.get((target, state.goal["mains"].get(target)))
+            if main and main["free"] < TRADE_WINDOW:
+                continue  # full bags: this account can only give until its chest takes some of it
             for key in sorted(state.places[chest]["stacks"]):
                 stack = state.kinds[key]["stack"]
                 quantity = min(balance[source, key], -balance[target, key], state.has(chest, key), (TRADE_ITEMS - slots) * stack,
@@ -1500,8 +1539,20 @@ SHORTHAND = {
     "totbag": "Trick-or-Treat Bag", "war supply": "War Supplies", "warsup": "War Supplies", "war sup": "War Supplies", "transmo": "Transmogrifier Tonic", "tmog": "Transmogrifier Tonic", "clover": "Four-Leaf Clover", "bunny": "Chocolate Bunny",
     "res scroll": "Scroll of Resurrection", "rez scroll": "Scroll of Resurrection", "rez": "Scroll of Resurrection", "res": "Scroll of Resurrection",
     "essence": "Essence of Celerity", "bu": "Essence of Celerity", "armor": "Armor of Salvation", "grail": "Grail of Might",
+    **dict.fromkeys(("turtle", "turtle stone", "turtle summon", "turtle summoning stone", "jadeite", "jadeite stone", "jadeite summon"), "Jadeite Summoning Stone"),
 }
-REQUEST = re.compile(r"trade\s+(?:me\s+)?(?!me\b)(?:(\d{1,4}|an?|one)\s*x?\s+)?(?:(?:full\s+)?stacks?\s+(?:of\s+)?)?(?:the\s+)?(\S.*?)\s*[.!?]*", re.I)
+SINGLES = {"Jadeite Summoning Stone": "Turtle Stone"}  # asked for one by one, not in full stacks: {name: what the answers call it}
+
+
+class Stacks(int):
+    """A number of which the player said "stacks"; that matters for the items counted one by one."""
+
+
+def request_unit(name):
+    return 1 if name in SINGLES else STACK
+
+
+REQUEST = re.compile(r"trade\s+(?:me\s+)?(?!me\b)(?:(\d{1,4}|an?|one)\s*x?\s+)?((?:full\s+)?stacks?\s+(?:of\s+)?)?(?:the\s+)?(\S.*?)\s*[.!?]*", re.I)
 
 
 def _plain(text):
@@ -1522,12 +1573,13 @@ TAKE_ALL = re.compile(r"take\s+(?:this|these|that|my|all|everything)\b.*", re.I 
 
 
 def parse_request(text):
-    """("Trade me 7 pie") -> (7, "pie"); without a number one stack is meant. None when it is not a request."""
+    """("Trade me 7 pie") -> (7, "pie"); without a number one is meant. None when it is not a request."""
     match = REQUEST.fullmatch(" ".join(str(text).split()))
     if not match:
         return None
     count = match[1] or "1"
-    return (int(count) if count.isdigit() else 1), match[2]
+    count = int(count) if count.isdigit() else 1
+    return (Stacks(count) if match[2] else count), match[3]
 
 
 def parse_requests(text):
@@ -1568,6 +1620,7 @@ def named_items(query, names):
 
 def request_stock(inventory, hidden=(), reserved=None):
     """Full stacks of tradable consumables: {name: {(account, who): {kind: stacks}}}; a kind is (model, extra, code, full name).
+    The SINGLES are counted one by one instead.
     reserved: {(account, who, model, extra, code): quantity} already promised to other trades."""
     stock = {}
     for account, data in inventory.items():
@@ -1575,13 +1628,14 @@ def request_stock(inventory, hidden=(), reserved=None):
             stacks = {}
             for row in place["rows"]:
                 item = describe_item(row)
-                if row[5] < STACK or item["blocked"] or not item["stackable"] or item["type"] not in ("Consumable", "Scroll") or \
+                unit = request_unit(without_year(item["name"]))
+                if row[5] < unit or item["blocked"] or not item["stackable"] or item["type"] not in ("Consumable", "Scroll") or \
                         hidden_key(account, item) in hidden:
                     continue
                 kind = (item["model"], item["extra"], item["code"], item["name"])
-                stacks[kind] = stacks.get(kind, 0) + 1
+                stacks[kind] = stacks.get(kind, 0) + row[5] // unit
             for kind, count in stacks.items():
-                count -= -(-(reserved or {}).get((account, who, *kind[:3]), 0) // STACK)
+                count -= -(-(reserved or {}).get((account, who, *kind[:3]), 0) // request_unit(without_year(kind[3])))
                 if count > 0:
                     stock.setdefault(without_year(kind[3]), {}).setdefault((account, who), {})[kind] = count
     return stock
