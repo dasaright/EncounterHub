@@ -41,11 +41,11 @@ Click an item's row to tick it; the commands above the list act on everything ti
 
 **Organize** is the quick one. Loose items in the shared chests and on the main characters go to a storage character that already collects them, on any account; what has no such home goes into open slots of its own account. It lists what goes where and asks before the bots start; **Stop Organizing** ends it.
 
-**Ignored Characters** lists the characters both kinds of organizing leave alone; add or remove them there. Every other character, new ones too, is used for storage.
+**Ignored Characters** lists the characters both kinds of organizing leave alone; add or remove them there. Every other character, new ones too, is used for storage. **Free spaces** next to **Stored** counts their open bag slots; point at it to see them per character.
 
 **Defrag Organize** is the thorough one: it previews a layout in which every character is filled up with the kind of item it mostly holds already (one consumable, weapons, tomes…), smaller kinds share what is left, and the main characters and shared chests end up as empty as possible. Free equipment pack slots take weapons on any storage character. Leave characters out, choose another character or a home account for an item, or mark an item for deletion (**Delete Marked…** asks before destroying anything); the hub remembers it. The layout is only a preview: nothing moves until you press **Start…**. That first takes inventory of every character and works the layout out again from what it finds. The bots then work in rounds: characters move items to and from their own shared chest, and the main characters trade between accounts in Great Temple of Balthazar. **Stop** ends it at any time and **Continue** picks up from where it is.
 
-While **Organize** or **Defrag Organize** runs, the accounts that take part do nothing else: their bots stop farming at once, stay in the game between two steps and work next to each other. When it is over, or stopped, they go back to what they did before.
+While **Organize** or **Defrag Organize** runs, the accounts that take part do nothing else: their bots are paused first, so they finish their run, identify and sell; then they stay in the game between two steps and work next to each other. When it is over, or stopped, they go back to what they did before.
 
 **Store by itself when a chest has fewer free slots than** (in Defrag Organize) puts stacks into free slots of the storage characters automatically when a chest runs low, first inside the account then on characters of other accounts by trade, and last into the shared chest of an account with plenty of room. It checks at most every 30 minutes and never starts a bot that is off.
 
