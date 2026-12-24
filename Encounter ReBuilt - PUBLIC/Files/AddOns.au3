@@ -5225,7 +5225,8 @@ Global Const $GC_S_INV_STORAGE = "@storage"
 Global Const $GC_I_INV_PASSIVE_MS = 60000 ; shortest time between two passive refreshes
 Global Const $GC_I_INV_PASSIVE_NAMES = 25 ; item names decoded per passive refresh (each one waits for a game frame)
 Global Const $GC_I_INV_REWRITE_MS = 600000 ; an unchanged snapshot still gets a new time this often
-Global Const $GC_I_INV_TRADE_WAIT_MS = 600000 ; how long to wait for the trader before giving up on a character
+Global Const $GC_I_INV_TRADE_WAIT_MS = 600000 ; how long two of our own bots wait for each other
+Global Const $GC_I_INV_PLAYER_WAIT_MS = 300000 ; how long to wait for a player to come and finish a trade before the job is given up
 Global Const $GC_I_INV_COLLECT_IDLE_MS = 90000 ; "take this stuff" ends this long after the last trade
 Global Const $GC_I_INV_TRADE_SLOTS = 7
 Global Const $GC_I_INV_UIMSG_LOGOUT = 0x1000009D ; wparam { 0, 0 } = back to character select
@@ -5239,7 +5240,11 @@ Global $g_m_InvNames[]
 Global $g_b_InvNamesLoaded = False
 Global $g_m_InvWritten[], $g_m_InvWrittenAt[]
 Global $g_as_InvRoster[0]
+Global $g_b_InvFriendsBusy = False ; the friend list is being changed: the other caller leaves it alone
+Global $g_m_InvFriendTries[], $g_m_InvFriendTriedAt[], $g_m_InvFriendWarned[], $g_m_InvFriendSeen[] ; by trader name
 Global $g_s_InvJobID = "", $g_s_InvJobKind = "", $g_s_InvJobAfter = "", $g_s_InvJobPartner = ""
+Global $g_b_InvHeld = False ; organizing: idle on whichever character the last step ended, until the next one
+Global $g_b_InvJobOnce = False ; the partner is no registered trader: only that very character, and no friend entry
 Global $g_i_InvJobRegion = 0, $g_i_InvJobLanguage = 0, $g_i_InvJobDistrict = 0
 Global $g_av2_InvJobItems[0][$GC_I_INVJOB_COLS]
 Global $g_b_InvJobHold = False ; items of the layout are stuck in the bags: do not go on to the farm, which sells loot
@@ -5448,6 +5453,7 @@ Func Inv_TakeJob()
 	$g_s_InvJobKind = ""
 	$g_s_InvJobAfter = "stop"
 	$g_s_InvJobPartner = ""
+	$g_b_InvJobOnce = False
 	$g_b_InvJobHold = False
 	$g_i_InvJobDistrict = 0
 	$g_s_InvJobErrors = ""
@@ -5466,6 +5472,8 @@ Func Inv_TakeJob()
 				$g_s_InvJobAfter = $l_as_F[1]
 			Case "partner"
 				$g_s_InvJobPartner = $l_as_F[1]
+			Case "once"
+				$g_b_InvJobOnce = ($l_as_F[1] = "1")
 			Case "district"
 				If UBound($l_as_F) < 4 Then ContinueLoop
 				$g_i_InvJobRegion = Int($l_as_F[1])
@@ -5488,6 +5496,7 @@ Func Inv_TakeJob()
 		EndSwitch
 	Next
 	If $g_s_InvJobID = "" Then Return False
+	If $g_s_InvJobKind = "hold" Then Return True
 	If $g_s_InvJobKind = "delete" Or $g_s_InvJobKind = "move" Then Return UBound($g_av2_InvJobItems) > 0
 	If $g_s_InvJobKind = "collect" Then Return $g_s_InvJobPartner <> ""
 	If $g_s_InvJobKind = "receive" Then Return $g_s_InvJobPartner <> "" And UBound($g_av2_InvJobItems) > 0
@@ -5529,8 +5538,10 @@ EndFunc   ;==>Inv_Cancelled
 Func Inv_RunJobAtStart()
 	If Not Inv_TakeJob() Then Return False
 	Local $l_s_Base = Supply_CharacterName(), $l_s_State
-	Inv_Status($g_s_InvJobKind = "scan" ? "Starting the scan" : $g_s_InvJobKind = "delete" ? "Starting to delete" : $g_s_InvJobKind = "move" ? "Starting to move items" : "Starting the trade")
-	If $g_s_InvJobKind = "scan" Then
+	Inv_Status($g_s_InvJobKind = "scan" ? "Starting the scan" : $g_s_InvJobKind = "delete" ? "Starting to delete" : $g_s_InvJobKind = "move" ? "Starting to move items" : $g_s_InvJobKind = "hold" ? "Waiting for the other accounts" : "Starting the trade")
+	If $g_s_InvJobKind = "hold" Then
+		$l_s_State = "done"
+	ElseIf $g_s_InvJobKind = "scan" Then
 		$l_s_State = Inv_RunScan($l_s_Base)
 	ElseIf $g_s_InvJobKind = "move" Then
 		$l_s_State = Inv_RunMove()
@@ -5558,10 +5569,31 @@ Func Inv_RunJobAtStart()
 	If $g_s_InvJobAfter = "pause" Then $g_b_PauseRequested = True ; Main() goes idle after the party setup
 	If $g_b_InvJobHold Then $g_b_PauseRequested = True
 	If $l_b_Farm And Not $g_b_InvJobHold Then Return False
+	$g_b_InvHeld = ($g_s_InvJobAfter = "hold")
 	$g_i_BotState = $GC_I_BOTSTATE_IDLE
 	GUI_BotStateRender()
 	Return True
 EndFunc   ;==>Inv_RunJobAtStart
+
+; Main loop. While the hub organizes, the bot stays idle in the game: the next step's job file is taken without a relaunch.
+; Somebody who resumes it, or asks for anything else, gets the farming character back first.
+Func Inv_HoldTick()
+	If Not $g_b_InvHeld Then Return
+	If $g_i_BotState = $GC_I_BOTSTATE_IDLE And Not $g_b_ResumeRequested And Not Supply_ManualRequestPending() Then
+		If FileExists(Inv_JobPath()) And AddOns_GWRunning() Then Inv_RunJobAtStart()
+		If Not AddOns_GWRunning() Then $g_b_Heartbeat = False ; the main loop starts the game again
+		If $g_b_InvHeld Or Not $g_b_Heartbeat Then Return
+	EndIf
+	$g_b_InvHeld = False
+	If Not (Inv_CurrentName() = Supply_CharacterName()) And Not Inv_SwitchCharacter(Supply_CharacterName()) Then
+		AddOns_Out("[WARN] Could not get back to " & Supply_CharacterName() & "; restarting the game")
+		GUI_CloseOwnedGameClients()
+		$g_b_Heartbeat = False
+		Return
+	EndIf
+	AddOns_Out("[INFO] Preparing party setup")
+	HeartbeatStep(Farm_SetupFunc(), Farm_SetupFunc())
+EndFunc   ;==>Inv_HoldTick
 
 ; Waits until bags and chest are there and stopped changing.
 Func Inv_WaitLoaded($a_i_Timeout = 30000)
@@ -5724,7 +5756,7 @@ Func Inv_FindPlayer($a_s_Name)
 		If $l_i_Agent = 0 Then ContinueLoop
 		Local $l_p_Name = Memory_Read($l_p_Player + $GC_I_OFFSET_PLAYER_NAME, "ptr")
 		If $l_p_Name = 0 Then ContinueLoop
-		If StringStripWS(Memory_Read($l_p_Name, "wchar[20]"), 3) == $a_s_Name And Agent_GetAgentPtr($l_i_Agent) <> 0 Then Return $l_i_Agent
+		If StringStripWS(Memory_Read($l_p_Name, "wchar[20]"), 3) = $a_s_Name And Agent_GetAgentPtr($l_i_Agent) <> 0 Then Return $l_i_Agent
 	Next
 	Return 0
 EndFunc   ;==>Inv_FindPlayer
@@ -5738,6 +5770,7 @@ Func Inv_Traders()
 	Local $l_as_Out[0]
 	For $i = -1 To UBound($l_as_Names) - 1
 		Local $l_s_Name = StringStripWS($i = -1 ? $g_s_InvJobPartner : $l_as_Names[$i], 3)
+		If $i = -1 And $g_b_InvJobOnce Then ContinueLoop
 		If $i = -1 And UBound($g_av2_InvJobItems) > 0 Then
 			If $g_av2_InvJobItems[0][$GC_I_INVJOB_OP] <> "" Then ContinueLoop ; trades between our own bots need no friend entry
 		EndIf
@@ -5778,48 +5811,178 @@ Func Inv_FriendAccount($a_p_Friend)
 	Return StringRegExp($l_s_Account, "^0*$") ? "" : $l_s_Account
 EndFunc   ;==>Inv_FriendAccount
 
-; Puts registered traders on the friend list when they are missing. Cheap when nothing is missing; $a_b_Now skips the wait
-; between two checks and tries names again that could not be added earlier.
+; Keeps the friend list like the Registered Traders: adds who is missing and removes who was taken off the list. Cheap when
+; nothing changed; $a_b_Now skips the wait between two checks and tries names again that could not be added earlier.
 Func Inv_SyncTraders($a_b_Now = False)
-	Static $s_h_Last = 0, $s_m_Tries[], $s_m_TriedAt[], $s_m_Seen[]
+	Static $s_h_Last = 0
+	If $g_b_InvFriendsBusy Then Return
 	If Not $a_b_Now And $s_h_Last <> 0 And TimerDiff($s_h_Last) < $GC_I_INV_FRIENDS_MS Then Return
 	If Not AddOns_GWRunning() Or Not Inv_Loaded() Then Return
 	$s_h_Last = TimerInit()
+	$g_b_InvFriendsBusy = True
+	Inv_DropFriends()
+	Inv_AddFriends($a_b_Now, True)
+	$g_b_InvFriendsBusy = False
+EndFunc   ;==>Inv_SyncTraders
+
+; Runs every second next to whatever the bot is doing (AdlibRegister): a changed list is carried out at once, also in the
+; middle of a farm run. Never waits for the server; it looks again a second later instead.
+Func Inv_TraderTick()
+	Static $s_s_List = Default, $s_h_Changed = 0
+	If Not $g_b_InvDeskReady Or $g_b_InvFriendsBusy Or Not AddOns_GWRunning() Then Return
+	If Map_GetMapID() = 0 Or $g_p_FriendList = 0 Then Return ; loading
+	Local $l_s_List = Inv_TraderList()
+	If @error Then Return
+	If Not ($l_s_List == $s_s_List) Then
+		If Not IsKeyword($s_s_List) Then $s_h_Changed = TimerInit() ; the main loop takes care of the list found at the start
+		$s_s_List = $l_s_List
+	EndIf
+	If $s_h_Changed = 0 Then Return
+	If TimerDiff($s_h_Changed) > 20000 Then $s_h_Changed = 0
+	$g_b_InvFriendsBusy = True
+	Inv_DropFriends()
+	Inv_AddFriends(False, False)
+	$g_b_InvFriendsBusy = False
+EndFunc   ;==>Inv_TraderTick
+
+; Config\traders.txt as text; @error when it cannot be read, which must not look like an empty list.
+Func Inv_TraderList()
+	Local $l_h_File = FileOpen(@ScriptDir & "\Config\traders.txt", 0)
+	If $l_h_File = -1 Then Return SetError(1, 0, "")
+	Local $l_s_Text = FileRead($l_h_File)
+	FileClose($l_h_File)
+	Return SetError(0, 0, $l_s_Text)
+EndFunc   ;==>Inv_TraderList
+
+; The traders this account had as friends: Log\friends_<character>.ini, name = account id. Whoever is in there but no longer
+; registered is to be removed, also when that happened while this bot was closed.
+Func Inv_FriendsPath()
+	Return @ScriptDir & "\Log\friends_" & Supply_CharacterFileKey() & ".ini"
+EndFunc   ;==>Inv_FriendsPath
+
+Func Inv_FriendByAccount($a_s_Account)
+	Local $l_p_Array = Memory_Read($g_p_FriendList, "ptr"), $l_i_Size = Memory_Read($g_p_FriendList + 0x8, "dword")
+	If $l_p_Array = 0 Or $l_i_Size = 0 Or $l_i_Size > 1000 Then Return SetError(1, 0, 0) ; not loaded, or nobody left
+	For $i = 0 To $l_i_Size - 1
+		Local $l_p_Friend = Memory_Read($l_p_Array + 0x4 * $i, "ptr")
+		If $l_p_Friend = 0 Then ContinueLoop
+		If Memory_Read($l_p_Friend, "dword") = $GC_I_FRIEND_TYPE_FRIEND And Inv_FriendAccount($l_p_Friend) = $a_s_Account Then Return $l_p_Friend
+	Next
+	Return 0
+EndFunc   ;==>Inv_FriendByAccount
+
+; The same call the game makes for its own Remove button: account id, saved name, 0. (GwAu3's Friend_RemoveFriend leaves the
+; last one unset.) The name is read from the friend entry itself.
+Func Inv_RemoveFriend($a_p_Friend)
+	If Memory_GetValue("RemoveFriend") = 0 Then Return False
+	Local $l_d_Id = DllStructCreate("byte[16]", DllStructGetPtr($g_d_RemoveFriend, 2)), $l_d_Words = DllStructCreate("dword[4]", DllStructGetPtr($l_d_Id))
+	For $i = 0 To 3
+		DllStructSetData($l_d_Words, 1, Memory_Read($a_p_Friend + 0x8 + 4 * $i, "dword"), $i + 1)
+	Next
+	DllStructSetData($g_d_RemoveFriend, 3, $a_p_Friend + 0x18)
+	DllStructSetData($g_d_RemoveFriend, 4, 0)
+	Core_Enqueue($g_p_RemoveFriend, DllStructGetSize($g_d_RemoveFriend))
+	Return True
+EndFunc   ;==>Inv_RemoveFriend
+
+Func Inv_DropFriends()
+	Static $s_m_Gone[], $s_m_Tries[], $s_m_TriedAt[]
+	Local $l_s_Path = Inv_FriendsPath(), $l_as2_Had = IniReadSection($l_s_Path, "Friends")
+	If @error Then Return
+	Inv_TraderList()
+	If @error Then Return
 	Local $l_as_Traders = Inv_Traders()
+	For $i = 1 To $l_as2_Had[0][0]
+		Local $l_s_Name = $l_as2_Had[$i][0], $l_s_Account = $l_as2_Had[$i][1], $l_s_Keeper = ""
+		For $k = 0 To UBound($l_as_Traders) - 1
+			If $l_as_Traders[$k] = $l_s_Name Or IniRead($GC_S_INV_TRADER_ACCOUNTS, "Accounts", $l_as_Traders[$k], "") = $l_s_Account Then $l_s_Keeper = $l_as_Traders[$k]
+			If $l_s_Keeper = $l_s_Name Then ExitLoop
+		Next
+		If $l_s_Keeper = $l_s_Name Then
+			If MapExists($s_m_Gone, $l_s_Name) Then MapRemove($s_m_Gone, $l_s_Name)
+			ContinueLoop
+		EndIf
+		; Missing twice in a row, a moment apart, before anybody is removed.
+		If Not MapExists($s_m_Gone, $l_s_Name) Then
+			$s_m_Gone[$l_s_Name] = TimerInit()
+			$s_m_Tries[$l_s_Name] = 0
+			$s_m_TriedAt[$l_s_Name] = 0
+			ContinueLoop
+		EndIf
+		If TimerDiff($s_m_Gone[$l_s_Name]) < 900 Then ContinueLoop
+		If $l_s_Keeper = "" Then
+			Local $l_p_Friend = Inv_FriendByAccount($l_s_Account)
+			If @error And $s_m_Tries[$l_s_Name] = 0 Then ContinueLoop
+			If $l_p_Friend <> 0 Then
+				If $s_m_Tries[$l_s_Name] >= 3 Or ($s_m_Tries[$l_s_Name] > 0 And TimerDiff($s_m_TriedAt[$l_s_Name]) < 5000) Then ContinueLoop
+				If $s_m_Tries[$l_s_Name] = 2 Then AddOns_Out("[WARN] " & $l_s_Name & " is still on the friend list; last try to remove that friend")
+				$s_m_Tries[$l_s_Name] += 1
+				$s_m_TriedAt[$l_s_Name] = TimerInit()
+				Inv_RemoveFriend($l_p_Friend)
+				ContinueLoop
+			EndIf
+			AddOns_Out("[INFO] Removed " & $l_s_Name & " from the friend list: no longer a registered trader")
+		Else
+			AddOns_Out("[INFO] " & $l_s_Name & " is no longer a registered trader; the friend stays because of " & $l_s_Keeper & ", the same account")
+		EndIf
+		IniDelete($l_s_Path, "Friends", $l_s_Name)
+		MapRemove($s_m_Gone, $l_s_Name)
+		; Registered again later: start afresh.
+		If MapExists($g_m_InvFriendTries, $l_s_Name) Then MapRemove($g_m_InvFriendTries, $l_s_Name)
+		If MapExists($g_m_InvFriendSeen, $l_s_Name) Then MapRemove($g_m_InvFriendSeen, $l_s_Name)
+	Next
+EndFunc   ;==>Inv_DropFriends
+
+; $a_b_Wait: give the server up to 4 seconds to answer; otherwise the next call sees the result.
+Func Inv_AddFriends($a_b_Now, $a_b_Wait)
+	Local $l_as_Traders = Inv_Traders(), $l_s_List = @CRLF & Inv_TraderList() & @CRLF
 	For $i = 0 To UBound($l_as_Traders) - 1
 		Local $l_s_Name = $l_as_Traders[$i], $l_b_Own = (Inv_CurrentName() = $l_s_Name)
 		For $k = 0 To UBound($g_as_InvRoster) - 1
 			If $g_as_InvRoster[$k] = $l_s_Name Then $l_b_Own = True
 		Next
 		If $l_b_Own Then ContinueLoop
-		Local $l_p_Known = Inv_TraderFriend($l_s_Name)
-		If $l_p_Known <> 0 Then
-			If Not MapExists($s_m_Seen, $l_s_Name) Then AddOns_Out("[INFO] Registered trader " & $l_s_Name & " is on the friend list as " & Memory_Read($l_p_Known + 0x18, "wchar[20]"))
-			$s_m_Seen[$l_s_Name] = True
-			ContinueLoop
-		EndIf
-		If MapExists($s_m_Tries, $l_s_Name) Then
+		If Inv_FriendKnown($l_s_Name, $l_s_List) Then ContinueLoop
+		If MapExists($g_m_InvFriendTries, $l_s_Name) Then
+			Local $l_f_Since = TimerDiff($g_m_InvFriendTriedAt[$l_s_Name])
+			If $g_m_InvFriendTries[$l_s_Name] = 1 And $l_f_Since > 4000 And Not MapExists($g_m_InvFriendWarned, $l_s_Name) Then
+				$g_m_InvFriendWarned[$l_s_Name] = True
+				AddOns_Out("[WARN] Could not add " & $l_s_Name & " to the friend list. If that account is already a friend under another character, play " & $l_s_Name & " once while this bot runs; otherwise check the name")
+			EndIf
 			; The server says no without a reason we can read: ask again only at the next trade, at most once a minute.
-			If TimerDiff($s_m_TriedAt[$l_s_Name]) < 60000 Or ($s_m_Tries[$l_s_Name] >= 3 And Not $a_b_Now) Then ContinueLoop
+			If $l_f_Since < 60000 Or ($g_m_InvFriendTries[$l_s_Name] >= 3 And Not $a_b_Now) Then ContinueLoop
 		Else
-			$s_m_Tries[$l_s_Name] = 0
+			$g_m_InvFriendTries[$l_s_Name] = 0
 		EndIf
 		If Memory_GetValue("AddFriend") = 0 Then Return
-		$s_m_Tries[$l_s_Name] += 1
-		$s_m_TriedAt[$l_s_Name] = TimerInit()
+		$g_m_InvFriendTries[$l_s_Name] += 1
+		$g_m_InvFriendTriedAt[$l_s_Name] = TimerInit()
 		Friend_AddFriend($l_s_Name, $l_s_Name)
+		If Not $a_b_Wait Then Return ; one per second, so that a fight goes on in between
 		Local $l_h_Timer = TimerInit()
 		Do
 			Sleep(100)
-			Local $l_p_Friend = Inv_TraderFriend($l_s_Name)
-		Until $l_p_Friend <> 0 Or TimerDiff($l_h_Timer) > 4000 Or Not AddOns_GWRunning()
-		If $l_p_Friend <> 0 Then
-			AddOns_Out("[INFO] Added registered trader " & $l_s_Name & " to the friend list")
-		ElseIf $s_m_Tries[$l_s_Name] = 1 Then
-			AddOns_Out("[WARN] Could not add " & $l_s_Name & " to the friend list. If that account is already a friend under another character, play " & $l_s_Name & " once while this bot runs; otherwise check the name")
-		EndIf
+		Until Inv_FriendKnown($l_s_Name, $l_s_List) Or TimerDiff($l_h_Timer) > 4000 Or Not AddOns_GWRunning()
 	Next
-EndFunc   ;==>Inv_SyncTraders
+EndFunc   ;==>Inv_AddFriends
+
+; Is this trader on the friend list? Says so once and remembers it for the day the trader is taken off the list.
+Func Inv_FriendKnown($a_s_Name, $a_s_List)
+	Local $l_p_Friend = Inv_TraderFriend($a_s_Name)
+	If $l_p_Friend = 0 Then Return False
+	If MapExists($g_m_InvFriendSeen, $a_s_Name) Then Return True
+	Local $l_s_Account = Inv_FriendAccount($l_p_Friend)
+	If $l_s_Account = "" Then Return True ; not complete yet
+	$g_m_InvFriendSeen[$a_s_Name] = True
+	If MapExists($g_m_InvFriendTries, $a_s_Name) Then
+		AddOns_Out("[INFO] Added registered trader " & $a_s_Name & " to the friend list")
+	Else
+		AddOns_Out("[INFO] Registered trader " & $a_s_Name & " is on the friend list as " & Memory_Read($l_p_Friend + 0x18, "wchar[20]"))
+	EndIf
+	; Only names of the list: a trade's partner alone is never removed.
+	If StringInStr(StringReplace($a_s_List, @CR, @LF), @LF & $a_s_Name & @LF) Then IniWrite(Inv_FriendsPath(), "Friends", $a_s_Name, $l_s_Account)
+	Return True
+EndFunc   ;==>Inv_FriendKnown
 
 ; Character the trader's account is playing now; "" when it is offline or not a friend.
 Func Inv_TraderPlaying($a_s_Trader)
@@ -5833,6 +5996,7 @@ EndFunc   ;==>Inv_TraderPlaying
 Func Inv_FindPartner()
 	Local $l_i_Agent = Inv_FindPlayer($g_s_InvJobPartner)
 	If $l_i_Agent <> 0 Then Return $l_i_Agent
+	If $g_b_InvJobOnce Then Return 0
 	Local $l_s_Playing = Inv_TraderPlaying($g_s_InvJobPartner)
 	Return $l_s_Playing = "" ? 0 : Inv_FindPlayer($l_s_Playing)
 EndFunc   ;==>Inv_FindPartner
@@ -5845,7 +6009,8 @@ Func Inv_TradeWithPartner()
 	If Not Inv_TradeOpen() Then Return False
 	Local $l_s_Name = StringStripWS(Trade_GetTradeInfo("PartnerName"), 3)
 	If $l_s_Name = "" Then Return False
-	If $l_s_Name == $g_s_InvJobPartner Or $l_s_Name == $g_s_InvPartnerNow Then Return True
+	If $l_s_Name = $g_s_InvJobPartner Or $l_s_Name == $g_s_InvPartnerNow Then Return True
+	If $g_b_InvJobOnce Then Return False
 	If Not (Inv_TraderPlaying($g_s_InvJobPartner) == $l_s_Name) Then Return False
 	$g_s_InvPartnerNow = $l_s_Name ; checked once per trade window: the friend list may flicker in between
 	Return True
@@ -6050,8 +6215,9 @@ EndFunc   ;==>Inv_TradeSession
 ; Waits for the trader and hands the batch over. 1 = traded, 0 = gave up, -1 = cancelled or the game is gone.
 Func Inv_TradeBatch(ByRef $a_av2_Batch, $a_s_Who)
 	Local $l_h_Timer = TimerInit(), $l_i_Failed = 0
+	Local $l_i_Wait = $g_av2_InvJobItems[0][$GC_I_INVJOB_OP] <> "" ? $GC_I_INV_TRADE_WAIT_MS : $GC_I_INV_PLAYER_WAIT_MS
 	Inv_SyncTraders(True)
-	While TimerDiff($l_h_Timer) < $GC_I_INV_TRADE_WAIT_MS
+	While TimerDiff($l_h_Timer) < $l_i_Wait
 		Inv_SyncTraders()
 		If Inv_Cancelled() Or Not AddOns_GWRunning() Then Return -1
 		Local $l_i_Agent = Inv_FindPartner()
@@ -6675,7 +6841,7 @@ Func Inv_RunReceive($a_s_Base)
 	Trade_InitTradePartner() ; forget earlier requests
 	; Collecting ends by itself a while after the last trade.
 	While ($l_b_Collect Or Inv_LayoutOpen() > 0) And Not ($l_b_Collect And $g_b_InvJobHold) _
-		And TimerDiff($l_h_Idle) < (($l_b_Traded And $l_b_Collect) ? $GC_I_INV_COLLECT_IDLE_MS : $GC_I_INV_TRADE_WAIT_MS)
+		And TimerDiff($l_h_Idle) < (($l_b_Traded And $l_b_Collect) ? $GC_I_INV_COLLECT_IDLE_MS : $l_b_Collect ? $GC_I_INV_PLAYER_WAIT_MS : $GC_I_INV_TRADE_WAIT_MS)
 		If Inv_Cancelled() Or Not AddOns_GWRunning() Then ExitLoop
 		If AddOns_GetEmptyInventorySlotCount() < $GC_I_INV_TRADE_SLOTS Then
 			Inv_Error($a_s_Base & " needs 7 free bag slots to receive items")

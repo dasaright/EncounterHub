@@ -3722,6 +3722,12 @@ Func RestartGW()
         WinSetTitle($g_h_MainGUI, "", "Encounter Re:Built - " & $l_s_Character)
 
 		GUI_RenderingCheck()
+		If $g_b_InvHeld Then ; organizing: back in the game, but not back to farming
+			$g_i_BotState = $GC_I_BOTSTATE_IDLE
+			GUI_BotStateRender()
+			$g_b_Heartbeat = AddOns_GWRunning()
+			Return
+		EndIf
 		GUI_SetBotState($GC_I_BOTSTATE_RUN)
 
 		AddOns_Out("[INFO] Preparing party setup")
@@ -3774,9 +3780,11 @@ Func Main()
         Sleep(1000)
     WEnd
 	AdlibRegister("Inv_DeskTick", 1000)
+	AdlibRegister("Inv_TraderTick", 1000)
 
 	; Encounter Hub's inventory scan or trade comes before farming; a job may also end with the bot staying idle.
 	Local $l_b_JobIdle = Inv_RunJobAtStart()
+	$g_b_Heartbeat = AddOns_GWRunning() ; without the party setup nothing else tells the main loop that the game is there
 	Craft_RestoreWait()
 	If Not $l_b_JobIdle Then
 		AddOns_Out("[INFO] Preparing party setup")
@@ -3797,6 +3805,9 @@ Func Main()
             RestartGW()
             ContinueLoop
         EndIf
+
+        ; The next step of organizing, or the way back from it.
+        Inv_HoldTick()
 
         ; Keep hub inventory columns current while running, paused, or trading.
         SupplyStats_Update()

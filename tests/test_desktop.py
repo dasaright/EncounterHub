@@ -474,7 +474,7 @@ class QtDesktop(unittest.TestCase):
         job=w.inventory_jobs.jobs[0];self.assertEqual((job['kind'],sorted((i['who'],i['name'],i['quantity']) for i in job['items'])),
             ('delete',[('Character One','Echovald Shield',1),('Mule Two','Birthday Cupcake',3)]));self.assertFalse(pane.checked)
         text=inventory_job_text(dict(job,after='farm'));self.assertIn('kind\tdelete\r\n',text);self.assertIn('Birthday Cupcake\t0\t\r\n',text)
-        self.assertIn('Delete 2 item(s)',pane.activity.topLevelItem(0).text(2))
+        self.assertIn('Delete 2 items',pane.activity.topLevelItem(0).text(2))
         self.assertNotIn('queued',w.inventory_delete([dict(job['items'][0],account='Character One',quantity=9999)]))
         for bad in ([],'x',[{}]):self.assertFalse(w.inventory_delete(bad))
 
@@ -594,9 +594,78 @@ class QtDesktop(unittest.TestCase):
         mule.write_bytes(old+(cake.replace('Birthday Cupcake','Golden Egg').replace('\t'+cake.split('\t')[2]+'\t','\t99999\t')+'\r\n').encode())
         self.assertIn('trade Character One, then Mule Two in about 1 minute',ask('Trade me 1 cupcake, 1 egg').replace('\nTaco Alt\t',' '));sent()
         self.assertEqual([(j['kind'],[(i['who'],i['quantity'],i['name']) for i in j['items']]) for j in jobs.jobs],[('trade',[(key,250,'Birthday Cupcake'),('Mule Two',250,'Golden Egg')])]);jobs.jobs.clear();mule.write_bytes(old)
+        mule.write_bytes(old+cake.replace('Birthday Cupcake','Jadeite Summoning Stone').replace('\t'+cake.split('\t')[2]+'\t','\t30966\t').replace('\t250\t','\t50\t').encode()+b'\r\n')
+        self.assertIn('Only 50 Turtle Stones available',ask('Trade me 60 turtle'));sent();self.assertIn('Only 50 Turtle Stones available',ask('Trade me a stack of turtles'));sent();self.assertFalse(jobs.jobs)
+        self.assertIn('trade Character One, then Mule Two in',ask('Trade me 1 cupcake, 20 turtle').replace('\nTaco Alt\t',' '));sent()
+        self.assertEqual([(i['who'],i['quantity'],i['name']) for i in jobs.jobs[0]['items']],[(key,250,'Birthday Cupcake'),('Mule Two',20,'Jadeite Summoning Stone')])
+        self.assertIn('Only 30 Turtle Stones available',ask('Trade me 31 turtle'));sent();jobs.jobs.clear();mule.write_bytes(old)  # 20 are promised
         w.save_traders(['Taco']);self.assertEqual(w.trade_desk(),key);w.save_traders([],'');self.assertEqual((config/'tradedesk.txt').read_bytes(),b'')
         from qt_app import RegisteredTradersDialog
         dialog=RegisteredTradersDialog(None,['Taco'],[],[('a','Account 1'),('b','Account 2')],'b');self.assertEqual(dialog.desk.currentData(),'b')
+
+    def amounts_inventory(self):
+        w=self.window;self.write_snapshots(w);log=w.exe.parent/'Log'
+        line=lambda slot,model,rarity,n,name:'\t'.join(map(str,(1,slot,model,9,rarity,n,0,0x80001,0,0,'',name,'')))+'\r\n'
+        path=log/'inv_Character One__Mule Two.tsv'
+        path.write_bytes(path.read_bytes()+''.join((line(2,22269,2621,250,'Birthday Cupcake'),line(3,22269,2621,250,'Birthday Cupcake'),line(4,30966,2624,50,'Jadeite Summoning Stone'))).encode())
+        pane=self.show_inventory(w);pane.stored.expandAll();rows={}
+        def walk(row):
+            rows[row.text(0) or row.text(2)]=row
+            for i in range(row.childCount()):walk(row.child(i))
+        for i in range(pane.stored.topLevelItemCount()):walk(pane.stored.topLevelItem(i))
+        return w,pane,rows
+
+    def test_a_ticked_row_lets_you_choose_how_many(self):
+        from PySide6.QtWidgets import QSpinBox
+        w,pane,rows=self.amounts_inventory();field=lambda name:pane.stored.itemWidget(rows[name],1);cake='Birthday Cupcake';stone='Jadeite Summoning Stone'
+        self.assertIsNone(field(cake));pane.set_checked([rows[cake],rows[stone],rows['Echovald Shield']],True)
+        self.assertIsNone(field('Echovald Shield'));self.assertIsNone(field('Consumables'))
+        self.assertEqual((field(cake).text(),field(cake).maximum(),field(stone).text(),field(stone).maximum()),('3 stacks + 43',4,'50',50))
+        field(cake).setValue(2);self.assertEqual(field(cake).text(),'2 stacks')
+        self.assertEqual({p[1]:p[2] for p in pane.ticked_places() if p[3]['name']==cake},{'Mule Two':500})  # one character has both
+        self.assertEqual(len([s for s in pane.stored.findChildren(QSpinBox) if not s.isHidden()]),3)  # none stays behind
+        self.assertEqual(field('Mule Two').text(),'2 stacks');field('Mule Two').setValue(1);self.assertEqual(field(cake).text(),'1 stack')
+        spin=field(stone);spin.lineEdit().setText('20');spin.interpretText();self.assertEqual(spin.text(),'20')
+        pane.refresh_stored();pane.poll();self.assertEqual(sorted(p[2] for p in pane.ticked_places()),[1,20,250])  # kept when the list is drawn again
+        pane.trade_checked();self.assertFalse(pane.checked or pane.amounts)
+        self.assertEqual({l['item']['name']:l['quantity'] for l in pane.lines.values()},{cake:250,stone:20,'Echovald Shield':1})
+        spins={pane.trade.topLevelItem(i).text(0):pane.trade.itemWidget(pane.trade.topLevelItem(i),1) for i in range(3)}
+        self.assertEqual((spins[cake].text(),spins[cake].maximum(),spins[stone].maximum()),('1 stack',3,50));spins[cake].setValue(3)
+        self.assertEqual(sorted(l['quantity'] for l in pane.lines.values()),[1,20,503]);self.assertEqual(spins[cake].text(),'2 stacks + 3')
+        spins[cake].interpretText();self.assertEqual(spins[cake].text(),'2 stacks + 3')
+
+    def test_custom_trader_for_one_trade(self):
+        w,pane,rows=self.amounts_inventory();w.save_traders(['Taco']);pane.poll();stone='Jadeite Summoning Stone'
+        self.assertTrue(pane.custom.isHidden());pane.trader.setCurrentIndex(pane.trader.count()-1);self.assertFalse(pane.custom.isHidden())
+        with patch('qt_app.QtDialogs.askyesno',return_value=True) as ask:
+            pane.set_checked([rows[stone]],True);pane.stored.itemWidget(rows[stone],1).setValue(20);pane.trade_checked()
+            pane.start_trade();self.assertIn('Type the character',pane.hint.text());pane.custom.setText('x9');pane.start_trade();self.assertIn('not a valid',pane.hint.text());ask.assert_not_called()
+            pane.custom.setText(' some  Friend ');pane.start_trade();self.assertIn('20 × '+stone,ask.call_args[0][1]);self.assertIn('Only the character some Friend',ask.call_args[0][1])
+        job=w.inventory_jobs.jobs[0];self.assertEqual((job['partner'],job['once'],job['items'][0]['quantity'],job['items'][0]['stacks']),('some Friend',True,20,False))
+        self.assertEqual((pane.lines,pane.custom.text(),pane.trader.currentIndex(),w.registered_traders()),({},'',0,['Taco']))
+        pane.poll();self.assertEqual(pane.activity.topLevelItem(0).text(2),'Trade 20 × '+stone+' to some Friend')
+        items=[dict(job['items'][0],account='Character One')];w.inventory_trade('taco',[0,0,1],items,True);self.assertEqual((w.inventory_jobs.jobs[1]['partner'],'once' in w.inventory_jobs.jobs[1]),('Taco',False))
+        self.assertIn('itself',w.inventory_trade('mule two',[0,0,1],items,True)['message']);self.assertIn('not a registered',w.inventory_trade('Some Friend',[0,0,1],items)['message'])
+
+    def test_a_trade_that_is_not_completed_is_cleared_for_all_accounts(self):
+        jobs=self.window.inventory_jobs
+        for account,batch in (('Character One','a'),('B','a'),('C','b')):jobs.add('trade',account,partner='Pal',district=[0,0,1],items=[],batch=batch)
+        first,second,third=jobs.jobs;first['errors']=['Pal did not complete the trade with Character One'];jobs.finish(first,'failed','Traded 0 of 1 items to Pal')
+        self.assertEqual([j['state'] for j in (first,second,third)],['failed','cancelled','queued']);self.assertIn('Cleared',second['text'])
+        third['errors']=['X was not found where the last scan saw it'];fourth=jobs.add('trade','D',partner='Pal',district=[0,0,1],items=[],batch='b');jobs.finish(third,'partial','')
+        self.assertEqual(jobs.jobs[-1]['state'],'queued')
+
+    def test_registered_traders_change_at_once_and_in_order(self):
+        from qt_app import RegisteredTradersDialog
+        calls=[];dialog=RegisteredTradersDialog(None,['Taco'],[],[('a','Account 1')],'a',lambda names,desk,done:calls.append((names,desk,done)))
+        def add(name):dialog.name.setCurrentText(name);dialog.add()
+        add('Sina');add('Sina');add('Bad1');self.assertEqual([c[:2] for c in calls],[(['Taco','Sina'],'a')])
+        add('Second One');dialog.list.item(0).setSelected(True);dialog.remove();self.assertEqual(len(calls),1)  # waits for the first answer
+        calls[0][2]('saved');self.assertEqual(calls[1][:2],(['Sina','Second One'],'a'));calls[1][2]('all saved');self.assertEqual((len(calls),dialog.problem.text()),(2,'all saved'))
+        dialog.remove();self.assertEqual(len(calls),2)  # nothing chosen
+        w=self.window;pane=self.show_inventory(w)
+        with patch.object(RegisteredTradersDialog,'exec',lambda d:(d.name.setCurrentText('Sina'),d.add())):pane.edit_traders()
+        self.assertEqual(w.registered_traders(),['Sina']);self.assertEqual((w.exe.parent/'Config'/'traders.txt').read_bytes(),b'Sina\r\n')
 
     def test_inventory_same_names_fold_into_one_row_that_opens_to_the_mods(self):
         w=self.window;self.write_snapshots(w);path=w.exe.parent/'Log'/'inv_Character One___storage.tsv'
@@ -734,6 +803,37 @@ class QtDesktop(unittest.TestCase):
         receive['state']='cancelled';jobs.jobs[2]['state']='done';run.tick();self.assertEqual(run.data['state'],'stopped');self.assertIn('No trade',run.data['text'])
         self.assertIn('Going on',w.inventory_layout('continue')['message']);self.assertTrue(run.running());run.stop();self.assertFalse(run.running())
         self.assertFalse(w.inventory_layout('x'));self.assertFalse(w.inventory_transfer(keys[0],keys[0],[item]))
+    def test_organizing_holds_its_accounts_until_it_is_over(self):
+        w=self.window;jobs=w.inventory_jobs;run=w.layout_run;keys=['One','Two','Three'];requests=[];w.requests=Mock(put=requests.append);shown={}
+        w.rows={key:w.rows['Character One'] for key in keys};w.account_characters={key:[key] for key in keys};w.tree.set=lambda key,column,*value:shown.update({(key,column):value[0]}) if value else ''
+        w.session_character=w.row_character=lambda key:key;config=w.exe.parent/'Config';log=w.exe.parent/'Log';log.mkdir(exist_ok=True);w.settings['inventory_spaces']=0
+        session=lambda:{'process':FakeOwnedProcess(None),'phase':'done','stopping':False,'character':'x'}
+        w.sessions.update(One=session(),Two=session());w.launch=lambda names:w.sessions.update({names[0]:session()})
+        def tick():jobs.next_tick=0;jobs.tick()
+        def bot(key,state='done'):
+            job=next(j for j in jobs.jobs if j['account']==key and j['state']=='starting');path=config/('invjob_'+key+'.tsv');self.assertIn('after\thold',path.read_text());path.unlink()
+            (log/('invjob_'+key+'.status')).write_text('id\t'+job['id']+'\nstate\t'+state+'\ntext\tx\n');return job
+        run.survey();self.assertEqual({k:e['was'] for k,e in run.data['accounts'].items()},{'One':'farm','Two':'farm','Three':'stop'});tick()
+        self.assertEqual([r[:2] for r in requests],[('restart','One'),('restart','Two')]);self.assertEqual([j['state'] for j in jobs.jobs],['starting','starting','queued'])  # two relaunches at a time
+        bot('One');bot('Two');tick();tick();bot('Three');tick();self.assertTrue(all(run.waiting(k) for k in keys));self.assertEqual(shown['One','status'],'Organizing: waiting for the next step')
+        with patch.object(w,'crafting_accounts',lambda:set(keys)):self.assertEqual(w.organizing_crafters(),{'One','Two'})  # Three was closed
+        requests.clear();goal={'places':{k:{} for k in keys},'kinds':{},'mains':{}};run.data.update(goal=goal,scan=False);ids=[jobs.add('move',k,items=[]) for k in keys];run.data['jobs']=run.halt(ids);self.assertEqual(run.data['jobs'],ids)
+        tick();self.assertEqual((requests,{j['state'] for j in jobs.unfinished()}),([],{'starting'}))  # all at once, no relaunch
+        stuck=next(j for j in jobs.unfinished() if j['account']=='Two');bot('One');stuck['started']-=jobs.TAKE_SECONDS+1;tick()
+        self.assertEqual([r[:2] for r in requests],[('restart','Two')]);self.assertFalse(run.waiting('Two'))  # it did not take the step
+        bot('Two');bot('Three');tick();requests.clear()
+        # Pairs keep their order for each account.
+        for a,b in (('One','Two'),('One','Three')):jobs.add('receive',b,partner=a,district=[0,0,1],items=[],pair=a+b);jobs.add('trade',a,partner=b,district=[0,0,1],items=[],pair=a+b)
+        tick();self.assertEqual([(j['account'],j['state']) for j in jobs.unfinished()],[('Two','starting'),('One','starting'),('Three','queued'),('One','queued')])
+        run.stop();run.data['jobs']=[];run.tick();self.assertEqual((requests,set(run.data['accounts'])),([],set(keys)))  # still at work
+        for job in jobs.unfinished():jobs.cancel(job['id'])
+        run.tick();self.assertEqual(sorted(r[:2] for r in requests),[('restart','One'),('restart','Two'),('stop','Three')]);self.assertFalse(run.data['accounts'])
+        # Continue right after Stop: the bots are still on their way back to farming.
+        w.sessions.update(One=session()|{'stopping':True,'auto_restart':True},Two=session()|{'auto_restart_at':1.0},Three=session()|{'stopping':True});run.data.update(goal=goal,scan=False);run.hold()
+        self.assertEqual({k:e['was'] for k,e in run.data['accounts'].items()},{'One':'farm','Two':'farm','Three':'stop'});run.data['accounts'].clear()
+        # An account whose turn comes later stops farming as well; a farming one goes on from its own state.
+        run.data.update(state='running',goal=goal);w.sessions.update(One=session(),Two=session());w.sessions.pop('Three');w.paused_accounts=set();run.hold();first=jobs.add('move','One',items=[]);queued=run.halt([first])
+        self.assertEqual([(j['kind'],j['account']) for j in jobs.unfinished()],[('move','One'),('hold','Two')]);self.assertEqual(len(queued),2)
     def test_layout_needs_measured_bags_and_queues_moves(self):
         w=self.window;self.write_snapshots(w);run=w.layout_run;self.assertIn('inventory of every',w.inventory_layout('start')['message'])
         self.assertEqual({j['kind'] for j in w.inventory_jobs.jobs},{'scan'});run.tick();self.assertTrue(run.data['scan'])  # waits for them
@@ -760,6 +860,14 @@ class QtDesktop(unittest.TestCase):
         def once(*args):w.monitor_stop.set();return True
         with patch.object(w,'step',side_effect=once):w.monitor()
         self.assertTrue(session['auto_restart'] and session['stopping']);self.assertEqual(session['stop_phase'],'bot');self.assertFalse(process.alive)
+        # With a job: out of the bot's reach while it is stopped, and no restart at all when it has the job already.
+        path=self.window.exe.parent/'invjob_x.tsv';path.write_text('job')
+        for there in (True,False):
+            process=FakeOwnedProcess(None);session={'process':process,'phase':'done','stopping':False,'pending':None};seen=[];stop=process.terminate
+            process.terminate=lambda:(seen.append(path.exists()),stop());w.sessions['Character One']=session;w.requests.put(('restart','Character One',session,path));w.monitor_stop.clear()
+            with patch.object(w,'step',side_effect=once):w.monitor()
+            self.assertEqual((process.alive,session['stopping'],seen,path.exists()),(not there,there,[False] if there else [],there))
+            if there:path.unlink()
 
     def test_inventory_over_the_remote_window(self):
         from qt_app import RemoteServer,RemoteDesktop,RemoteHub
