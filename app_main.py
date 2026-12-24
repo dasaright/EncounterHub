@@ -13,7 +13,7 @@ import time
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
-VERSION = '2.13.0'
+VERSION = '2.14.0'
 
 
 def command_action(command, buttons):
@@ -626,9 +626,18 @@ class Hub:
                         except OSError as exc:self.report(name,'command','Stop failed: '+str(exc))
                     elif action=='restart' and not s['stopping']:
                         # Inventory jobs: stop bot and clients now, then relaunch the same character (it finds its job file).
+                        # A bot that has just come up may take the file by itself: then it is at work already and stays.
+                        aside=command.with_suffix('.wait') if command else None
+                        if aside:
+                            try:os.replace(command,aside)
+                            except FileNotFoundError:continue
+                            except OSError:aside=None
                         s.update(auto_restart=True,stopping=True,stop_phase='bot',pending=None)
                         try:s['process'].terminate()
                         except OSError as exc:s.update(auto_restart=False,stopping=False,stop_phase=None);self.report(name,'command','Stop failed: '+str(exc))
+                        finally:
+                            try:aside and os.replace(aside,command)
+                            except OSError as exc:self.report(name,'command','Job file: '+str(exc))
                     elif action=='option' and not s['stopping']:
                         key,desired=command;s.setdefault('option_sent',set()).discard(key);s['option_requests'][key]=(desired,time.monotonic()+10)
                         s['next_options']=0

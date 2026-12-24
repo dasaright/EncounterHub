@@ -340,12 +340,40 @@ class Inventory(unittest.TestCase):
         kind=next(iter(stock['b','B']));left=supply_manager.request_stock(inventory,reserved={('b','B',*kind[:3]):300})['Slice of Pumpkin Pie'];self.assertEqual(count(left)['b','B'],3)
         hidden={('a',28436,0,'')};self.assertEqual(set(supply_manager.request_stock(inventory,hidden)['Slice of Pumpkin Pie']),{('b','B')})
         self.assertEqual(supply_manager.trading_characters([{'who':'Mule'},{'who':'@storage'},{'who':'A'}],'A'),['A','Mule']);self.assertEqual(supply_manager.trading_characters([{'who':'@storage'}],'A'),['A'])
+    def test_turtle_stones_are_counted_one_by_one(self):
+        sm=supply_manager;row=lambda n,slot,name='Jadeite Summoning Stone',model=30966:self.line(model,9,n,name=name,flags=0x80001,slot=slot);name='Jadeite Summoning Stone'
+        files={'inv_A___storage.tsv':self.snapshot('@storage','2026-12-23 10:00:00',row(50,1),row(8,2),row(249,3,'Golden Egg',22752)),'inv_A__A.tsv':self.snapshot('A','2026-12-23 10:00:00',row(3,1))}
+        inventory=sm.build_inventory(files,{'a':['A']});stock=sm.request_stock(inventory);self.assertEqual(set(stock),{name})  # 249 eggs are no full stack
+        self.assertEqual({w:sum(k.values()) for w,k in stock[name].items()},{('a','@storage'):58,('a','A'):3})
+        kind=next(iter(stock[name]['a','@storage']));left=sm.request_stock(inventory,reserved={('a','@storage',*kind[:3]):20})[name];self.assertEqual(sum(left['a','@storage'].values()),38)
+        for query in ('turtle','Turtles','turtle stones','TURTLE STONE','jadeite','jadeite stones','jadeite summoning stone'):self.assertEqual(sm.named_items(query,stock),[name],query)
+        self.assertEqual([isinstance(n,sm.Stacks) for text in ('trade me 2 turtle','trade me 2 stacks of turtle','trade me a full stack of turtle') for n,_ in sm.parse_requests(text)],[False,True,True])
+    def test_amounts_are_named_in_stacks_only_for_white_consumables(self):
+        sm=supply_manager;self.assertEqual([sm.amount_text(n,True) for n in (3,250,300,750,250000)],['3','1 stack','1 stack + 50','3 stacks','1,000 stacks']);self.assertEqual(sm.amount_text(1250,False),'1,250')
+        item=lambda model,n,name,stacks=False:{'model':model,'extra':0,'code':'','name':name,'quantity':n,'stacks':stacks}
+        self.assertEqual(sm.job_contents([item(1,250,'Pie',True),item(1,500,'Pie',True)]),('3 stacks of Pie',['3 stacks of Pie']))
+        self.assertEqual(sm.job_contents([item(2,20,'Stone')])[0],'20 × Stone');self.assertEqual(sm.job_contents([item(1,250,'Pie',True),item(2,20,'Stone')]),('2 items',['1 stack of Pie','20 × Stone']))
+        job={'id':'x','kind':'trade','after':'farm','partner':'Pal','district':[0,0,1],'items':[{**item(2,20,'Stone'),'who':'A'}]}
+        self.assertNotIn('once',sm.inventory_job_text(job));self.assertIn('\r\nonce\t1\r\n',sm.inventory_job_text({**job,'once':True}))
     def test_starter_weapons_stay(self):
         item=supply_manager.describe_item([1,1,6124,32,2621,1,0,1,0,0,'','Starter Daggers',''])
         self.assertTrue(supply_manager.stays_put([1,1,6124,32],item,'A',set(),()));self.assertFalse(supply_manager.stays_put([1,1,6124,32],{**item,'name':'Daggers'},'A',set(),()))
     def test_chest_panes_count_only_when_they_are_usable(self):
         slots=lambda *bags:supply_manager.chest_slots({'slots':125,'rows':[[bag,1] for bag in bags]})
         self.assertEqual([slots(),slots(6,8),slots(8,11),slots(12)],[100,100,100,125]);self.assertEqual(supply_manager.chest_slots({'slots':75,'rows':[]}),75)
+    def test_no_trade_goes_to_a_character_with_full_bags(self):
+        cake=lambda bag,slot:[bag,slot,22269,9,2621,250,0,0x80001,0,0,'','Cupcake','']
+        def jobs(used):
+            place=lambda who,rows,slots:{'who':who,'updated':'','gold':0,'rows':rows,'slots':slots,'pack':0}
+            junk=[[1,n,5899,29,2621,1,0,1,0,0,'','Kit',''] for n in range(1,used+1)]
+            inventory={'A':{'places':{'MainA':place('MainA',[],60),'@storage':place('@storage',[cake(8,1)],100)},'roster':[]},
+                       'B':{'places':{'MainB':place('MainB',junk,60),'Mule':place('Mule',[],45),'@storage':place('@storage',[],100)},'roster':[]}}
+            key=supply_manager.kind_key(supply_manager.describe_item(cake(8,1)))
+            goal={'kinds':{key:{'model':22269,'extra':0,'code':'','name':'Cupcake','stack':250,'weapon':False}},'mains':{'A':'MainA','B':'MainB'},'hidden':[],'crafters':[],
+                  'places':{'A':{'MainA':{},'@storage':{}},'B':{'MainB':{},'Mule':{key:250},'@storage':{}}}}
+            return [(j['kind'],j['account'],j['to']) for j in supply_manager.next_layout_jobs(supply_manager.LayoutState(inventory,goal))]
+        self.assertEqual(jobs(53),[('trade','A','B')]);self.assertEqual(jobs(54),[])
+
     def test_layout_is_carried_out_step_by_step(self):
         import random
         names=[('Cupcake',22269,9),('Corn',28431,9),('Kabob',17060,9),('Soup',17061,9),('Essence',24859,9),('Tome',21796,9),('Kit',5899,29),('Dust',929,11),('Shield',780,24),('Sword',781,24),('Grip',900,8)]
