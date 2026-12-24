@@ -44,7 +44,15 @@ Global $g_b_FiberScrollsDisabled = False
 Global $g_i_FiberScrollsCrafted = 0
 
 #Region Farm selection and settings
+; What the bot farms right now: a ConsCrafter account farms Ministerial between two crafting runs (Craft_Shift).
 Func Farm_Name()
+	Local $l_s_Farm = Farm_Chosen()
+	If $l_s_Farm = "ConsCrafter" And $g_b_Craft_Break Then Return "Ministerial"
+	Return $l_s_Farm
+EndFunc
+
+; The farm chosen in the hub.
+Func Farm_Chosen()
 	Switch StringLower(IniRead($GC_S_FARM_INI, "Farms", Supply_CharacterName(), "Ministerial"))
 		Case "fiber"
 			Return "Fiber"

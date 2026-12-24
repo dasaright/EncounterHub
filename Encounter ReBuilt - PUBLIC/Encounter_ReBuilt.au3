@@ -585,7 +585,11 @@ Func Inventory($a_b_CleanUpInventory = False)
 
     If Not $a_b_CleanUpInventory Then
         Local $l_i_EmptyStgSlots = AddOns_GetEmptyStorageSlotCount()
-        If $l_i_EmptyStgSlots <= 0 Then
+        If $l_i_EmptyStgSlots <= 0 And $g_b_Craft_Break Then
+            $g_b_Craft_NoFarm = True ; a paused bot would miss its next crafting run
+            AddOns_Out("[WARN] The chest is full; no more Ministerial until the next crafting run")
+            Return SetError(1, 0, False)
+        ElseIf $l_i_EmptyStgSlots <= 0 Then
             $g_b_PauseRequested = True
             AddOns_Out("[WARN] Not enough empty slots available")
             Return SetError(1, 0, False)
@@ -2775,7 +2779,7 @@ Func CreateTradeSet()
     EndIf
 
 	; ConsCrafter accounts keep their ectos: they are its working capital for buying materials.
-	If $l_b_EctoChecked And Farm_Name() <> "ConsCrafter" Then
+	If $l_b_EctoChecked And Farm_Chosen() <> "ConsCrafter" Then
         $l_m_TradeSet[$GC_I_MODELID_GLOB_OF_ECTOPLASM] = $GC_I_EXTRAID_ANY
     EndIf
 
@@ -3772,7 +3776,9 @@ Func Main()
 	AdlibRegister("Inv_DeskTick", 1000)
 
 	; Encounter Hub's inventory scan or trade comes before farming; a job may also end with the bot staying idle.
-	If Not Inv_RunJobAtStart() Then
+	Local $l_b_JobIdle = Inv_RunJobAtStart()
+	Craft_RestoreWait()
+	If Not $l_b_JobIdle Then
 		AddOns_Out("[INFO] Preparing party setup")
 		HeartbeatStep(Farm_SetupFunc(), Farm_SetupFunc())
 	EndIf
@@ -3819,6 +3825,7 @@ Func Main()
 
         Switch GUI_GetBotState()
 			Case $GC_I_BOTSTATE_RUN
+				If Not Craft_Shift() Then ContinueLoop
 				Switch Farm_Name()
 					Case "Fiber"
 						Fiber_Main()
@@ -3846,7 +3853,7 @@ Func Main()
 				EndIf
 				GUI_UpdateStatistics()
 				; ConsCrafter spends gold on materials by design, so the automatic Buy Cons gold trigger stays off for it.
-				If Farm_Name() = "ConsCrafter" Then
+				If Farm_Chosen() = "ConsCrafter" Then
 					Supply_CheckManualRequest()
 				Else
 					Supply_CheckRequests()
