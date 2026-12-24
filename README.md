@@ -45,6 +45,10 @@ Click an item's row to tick it; the commands above the list act on everything ti
 
 **Store by itself when a chest has fewer free slots than** (in Defrag Organize) puts stacks into free slots of the storage characters automatically when a chest runs low, first inside the account then on characters of other accounts by trade, and last into the shared chest of an account with plenty of room. It checks at most every 30 minutes and never starts a bot that is off.
 
+## ConsCrafter
+
+Select **ConsCrafter** in the Farm column; it plays the account's main character. It crafts the consumables checked in Farm Options > ConsCrafter until the traders are out of materials, the skill points are used up or the profit falls below the minimum. With **Check every 6 hours** and **Farm Ministerial until the next run** on, it then farms Ministerial and goes back to crafting 6 hours after the last crafting run began, once the Ministerial run in progress is finished. If the chest is full, it waits for the next crafting run instead.
+
 ## Fiber farm
 
 Select **Fiber** in the Farm column and a Ranger (R/A) in Character. The character needs the quest "A New Escort"; the bot recruits Pyre Fierceshot and loads both builds itself. It farms Dragon Moss in Drazach Thicket from Saint Anjeka's Shrine (route ported from gw-suite's fiber bot), salvages dragon roots during runs, and cleans its inventory at the normal merchant when bags fill or salvage kits run out. When the stored fiber (bags, storage and the material tab) reaches the Supply Manager's fiber threshold (default 6,500), it travels to Embark Beach, buys the bones missing to match the fiber at Shad (stored bones are used first), crafts Scrolls of Resurrection at Alcus Nailbiter, stores the scrolls and leftovers, and resumes. Bones are bought and crafted in rounds sized to the free bag slots, and a gold reserve (default 30,000) is never spent. The global gold trigger above applies to the Fiber farm too. The farm lives in `Encounter ReBuilt - PUBLIC/Files/FiberFarm.au3`.
