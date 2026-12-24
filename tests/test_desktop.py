@@ -860,7 +860,7 @@ class QtDesktop(unittest.TestCase):
         self.assertEqual(craft['order'][-1],'Res Scrolls');self.assertEqual(craft['selected'],craft['order'])
         supply=configparser.ConfigParser();supply.read(w.exe.parent/'Config'/'supply.ini')
         self.assertEqual(supply['ConsCrafter']['Items'],'Essence of Celerity|Armor of Salvation|Grail of Might|Jadeite Summoning Stone|Res Scrolls')
-        self.assertEqual(supply['ConsCrafter']['SkillPointReserve'],'0')
+        self.assertEqual((supply['ConsCrafter']['SkillPointReserve'],supply['ConsCrafter']['FarmWhileWaiting']),('0','true'))
         self.assertEqual((supply['ConsCrafter']['MinProfitEctos'],supply['ConsCrafter']['CheckHourly']),('0','false'))
         self.assertEqual(supply['ConsCrafterArms']['grail of might'],'2.5')
         # ConsCrafter plays the account's main character, which stays selectable.
@@ -890,6 +890,11 @@ class QtDesktop(unittest.TestCase):
         self.assertEqual(says(craft),'Run #1 · Buying materials for Grail of Might (3 of 5)')
         self.assertEqual(says(craft+["[SUPPLY] Talking to Eyja: agent 31 'Eyja' at 1,2, 80 away"]),'Run #1 · Crafting Grail of Might (3 of 5)')
         craft+=['[CRAFT] Finished: no skill points left (0, keeping 0). Crafted 0 Res Scrolls, spent 0g on materials.','[CRAFT] Check every 6 hours: next run at 22:20 (waiting for trader restock)']
+        farm=craft+['[CRAFT] Farming Ministerial until 22:20'];self.assertEqual(says(farm),'Run #1 · Farming Ministerial until 22:20')
+        self.assertEqual(says(farm+['[INFO] Starting run #2','[INFO] Engaging in battle']),'Run #2 · Engaging in battle')
+        from qt_app import next_craft
+        due=path.with_name('craftnext_x.ini');self.assertEqual(next_craft(due),'');due.write_text('[Craft]\nNext=2026/12/24 00:02:30\n')
+        at=time.mktime(time.strptime('2026/12/23 20:00','%Y/%m/%d %H:%M'));self.assertEqual((next_craft(due,at),next_craft(due,at+86400)),('00:03',''))
         self.assertEqual(says(craft,minutes=200),'Waiting until 22:20 (no skill points left)');self.assertEqual(bot_activity(path.with_name('none.log')),'')
 
     def test_bot_window_decides_the_command_column(self):
