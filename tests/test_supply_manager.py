@@ -374,6 +374,19 @@ class Inventory(unittest.TestCase):
             return [(j['kind'],j['account'],j['to']) for j in supply_manager.next_layout_jobs(supply_manager.LayoutState(inventory,goal))]
         self.assertEqual(jobs(53),[('trade','A','B')]);self.assertEqual(jobs(54),[])
 
+    def test_a_trade_that_needs_emptied_slots_says_so(self):
+        row=lambda slot,model,name:[8+(slot-1)//25,(slot-1)%25+1,model,9,2621,250,0,0x80001,0,0,'',name,'']
+        def flags(used):
+            place=lambda who,rows,slots:{'who':who,'updated':'','gold':0,'rows':rows,'slots':slots,'pack':0}
+            corn=[row(n,28431,'Corn') for n in range(1,3)];junk=[[*row(n,5899,'Kit')[:3],29,2621,1,0,1,0,0,'','Kit',''] for n in range(3,used+1)]
+            inventory={'A':{'places':{'MuleA':place('MuleA',[],45),'@storage':place('@storage',corn+junk,100)},'roster':[]},
+                       'B':{'places':{'MuleB':place('MuleB',[],45),'@storage':place('@storage',[row(1,22269,'Cupcake'),row(2,22269,'Cupcake')],100)},'roster':[]}}
+            keys={name:supply_manager.kind_key(supply_manager.describe_item(row(1,model,name))) for name,model in (('Corn',28431),('Cupcake',22269))}
+            goal={'kinds':{keys[n]:{'model':m,'extra':0,'code':'','name':n,'stack':250,'weapon':False} for n,m in (('Corn',28431),('Cupcake',22269))},'mains':{},'hidden':[],'crafters':[],
+                  'places':{'A':{'MuleA':{keys['Cupcake']:500},'@storage':{}},'B':{'MuleB':{keys['Corn']:500},'@storage':{}}}}
+            return [(j['account'],j['after_gifts']) for j in supply_manager.next_layout_jobs(supply_manager.LayoutState(inventory,goal))]
+        self.assertEqual(flags(50),[('A',False),('B',False)]);self.assertEqual(flags(100),[('A',False),('B',True)])
+
     def test_layout_is_carried_out_step_by_step(self):
         import random
         names=[('Cupcake',22269,9),('Corn',28431,9),('Kabob',17060,9),('Soup',17061,9),('Essence',24859,9),('Tome',21796,9),('Kit',5899,29),('Dust',929,11),('Shield',780,24),('Sword',781,24),('Grip',900,8)]

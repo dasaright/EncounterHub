@@ -1370,7 +1370,10 @@ def next_layout_jobs(state):
 
 
 def _trades(state, only_with_room):
+    """One round of trades. The hub runs them in any order, except that a job with "after_gifts" counts on chest slots that
+    earlier trades of the receiving account empty."""
     jobs = []
+    emptied = {}
     accounts = [a for a in state.goal["places"] if (a, INVENTORY_STORAGE) in state.places]
     total = lambda account, key: sum(state.has(w, key) - state.wants(w, key) for w in state.places if w[0] == account)
     balance = {(account, key): total(account, key) for account in accounts for key in state.kinds}
@@ -1394,28 +1397,32 @@ def _trades(state, only_with_room):
 
     for source in accounts:
         for target in accounts:
-            chest, lines, slots = (source, INVENTORY_STORAGE), [], 0
+            chest, lines, slots, waits = (source, INVENTORY_STORAGE), [], 0, False
             if source == target:
                 continue
             main = state.places.get((target, state.goal["mains"].get(target)))
             if main and main["free"] < TRADE_WINDOW:
                 continue  # full bags: this account can only give until its chest takes some of it
+            reserve = 0 if only_with_room else CHEST_RESERVE
             for key in sorted(state.places[chest]["stacks"]):
                 stack = state.kinds[key]["stack"]
                 quantity = min(balance[source, key], -balance[target, key], state.has(chest, key), (TRADE_ITEMS - slots) * stack,
-                               state.room((target, INVENTORY_STORAGE), key, 0 if only_with_room else CHEST_RESERVE))
+                               state.room((target, INVENTORY_STORAGE), key, reserve))
                 if quantity > 0 and only_with_room:
                     quantity = welcome(target, key, quantity)
                 if quantity <= 0:
                     continue
+                waits = waits or quantity > state.room((target, INVENTORY_STORAGE), key, reserve + emptied.get(target, 0))
                 balance[source, key] -= quantity
                 balance[target, key] += quantity
                 slots += -(-quantity // stack)
+                before = state.places[chest]["free"]
                 state.take(chest, key, quantity)
+                emptied[source] = emptied.get(source, 0) + state.places[chest]["free"] - before
                 state.add((target, INVENTORY_STORAGE), key, quantity)
                 lines.append(state.line(INVENTORY_STORAGE, key, quantity, "give"))
             if lines:
-                jobs.append({"kind": "trade", "account": source, "to": target, "items": lines})
+                jobs.append({"kind": "trade", "account": source, "to": target, "items": lines, "after_gifts": waits})
     return jobs
 
 
