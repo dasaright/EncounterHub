@@ -1,4 +1,5 @@
 """Native Qt desktop, matching TacoBot's colors and control treatment."""
+import collections
 import ctypes
 import base64
 import json
@@ -2774,17 +2775,19 @@ class InventoryQueue:
 
     RELAUNCHES=2
     def side_by_side(self,busy,active):
-        """Organizing holds all its accounts: each does its own steps, in their order, next to the others. Only starting games
-        is kept to a few at a time."""
-        blocked=set(busy);starting=sum(job['state']=='starting' and not job.get('direct') for job in active)
-        for job in [job for job in self.jobs if job['state']=='queued' and not self.at_once(job)]:
-            if job['state']!='queued':continue  # started with its partner
+        """Organizing holds all its accounts: each does its own steps next to the others. Any two free accounts trade right away,
+        those with the most trades ahead first; everything else keeps its order. Only starting games is kept to a few at a time."""
+        blocked=set(busy);ahead=collections.Counter(job['account'] for job in self.jobs if job['state']=='queued' and job.get('pair'));starting=sum(job['state']=='starting' and not job.get('direct') for job in active)
+        waiting=[job for job in self.jobs if job['state']=='queued' and not self.at_once(job)];open_jobs={job['id'] for job in self.unfinished()}
+        for job in sorted(waiting,key=lambda job:-sum(ahead[other['account']] for other in self.group(job)) if job.get('pair') else -1000):
+            if job['state']!='queued' or open_jobs&set(job.get('behind') or ()):continue  # started with its partner, or needs the room another trade makes
             group=[other for other in self.group(job) if other['state']=='queued'];accounts={other['account'] for other in group}
             launches=sum(not self.desktop.layout_run.waiting(account) for account in accounts)
             if not accounts&blocked and not (starting and launches and starting+launches>self.RELAUNCHES):
                 starting+=launches
                 for other in group:self.start(other)
-            blocked|=accounts
+                blocked|=accounts
+            elif not job.get('pair'):blocked|=accounts
 
     def at_once(self,job):return job['kind']=='collect' and bool(job.get('request'))
 
@@ -3018,14 +3021,16 @@ class LayoutRun:
         self.data.update(before=now,round=self.data['round']+1);queued=[]
         for step in steps:
             if step['kind']=='move':queued.append(jobs.add('move',step['account'],items=step['items']))
-            else:queued+=self.exchange(step['account'],step['to'],step['items'])
+            else:
+                gifts=[job['id'] for job in jobs.jobs if job['id'] in queued and job['kind']=='trade' and job['account']==step['to']] if step.get('after_gifts') else []
+                queued+=self.exchange(step['account'],step['to'],step['items'],gifts)
         self.data['jobs']=self.halt(queued);self.set('running',f"Round {self.data['round']}: {'moving items inside accounts' if steps[0]['kind']=='move' else 'trading between accounts'}, {left:,} items to go")
 
-    def exchange(self,source,target,items):
+    def exchange(self,source,target,items,behind=()):
         """One trade between two bots: the main character of one account gives, the other one's receives."""
         jobs=self.desktop.inventory_jobs;pair=os.urandom(6).hex();mains={key:jobs.character(key) for key in (source,target)}
-        return [jobs.add('receive',target,partner=mains[source],district=list(self.DISTRICT),items=items,pair=pair),
-                jobs.add('trade',source,partner=mains[target],district=list(self.DISTRICT),items=items,pair=pair)]
+        return [jobs.add('receive',target,partner=mains[source],district=list(self.DISTRICT),items=items,pair=pair,behind=list(behind)),
+                jobs.add('trade',source,partner=mains[target],district=list(self.DISTRICT),items=items,pair=pair,behind=list(behind))]
 
 
 class TradeDesk:
