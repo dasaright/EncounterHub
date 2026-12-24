@@ -2826,7 +2826,7 @@ class InventoryQueue:
             job['direct']=True;self.show(job,'Next step','starting');return
         if held is not None:held['held']=False
         if running:
-            self.show(job,'Stopping the current run','starting');desktop.requests.put(('restart',key,session,None));return
+            self.show(job,'Stopping the current run','starting');desktop.requests.put(('restart',key,session,path));return
         self.show(job,'Starting the game','starting');desktop.launch([key])
         if not desktop.account_busy(key):
             self.finish(job,'failed','The bot did not start: '+desktop.tree.set(key,'status'))
@@ -2862,7 +2862,7 @@ class InventoryQueue:
             return
         if job.get('direct') and time.time()-job.get('started',0)>self.TAKE_SECONDS and self.file(job).exists() and not self.session_gone(job):
             job.pop('direct');job['started']=time.time();self.desktop.layout_run.keep(job['account'],False);self.show(job,'Restarting the bot for this step','starting')  # it went on farming, or is stuck
-            self.desktop.requests.put(('restart',job['account'],self.desktop.sessions[job['account']],None));return
+            self.desktop.requests.put(('restart',job['account'],self.desktop.sessions[job['account']],self.file(job)));return
         if self.closed(job):self.finish(job,'failed','The bot closed before it could begin')
         elif time.time()-job.get('started',0)>self.START_SECONDS:self.finish(job,'failed','The game did not get ready within 15 minutes')
 
@@ -2957,7 +2957,8 @@ class LayoutRun:
         desktop=self.desktop;accounts=self.data.setdefault('accounts',{});keys=desktop.account_characters if self.data.get('scan') else self.data['goal'].get('places',{})
         for key in [key for key in keys if key in desktop.rows and key not in accounts]:
             after=next((job['after'] for job in desktop.inventory_jobs.unfinished(key) if job['state']!='queued' and job.get('after') in ('farm','pause','stop')),None)
-            accounts[key]={'was':after or ('stop' if not desktop.account_busy(key) else 'pause' if key in desktop.paused_accounts else 'farm'),'held':False}
+            session=desktop.sessions.get(key) or {};back=session.get('auto_restart') or session.get('auto_restart_at') is not None  # relaunching: it would farm
+            accounts[key]={'was':after or ('farm' if back else 'stop' if not desktop.account_busy(key) else 'pause' if key in desktop.paused_accounts else 'farm'),'held':False}
             if after=='stop':accounts[key]['opened']=True
 
     def halt(self,queued):

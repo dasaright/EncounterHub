@@ -828,6 +828,9 @@ class QtDesktop(unittest.TestCase):
         run.stop();run.data['jobs']=[];run.tick();self.assertEqual((requests,set(run.data['accounts'])),([],set(keys)))  # still at work
         for job in jobs.unfinished():jobs.cancel(job['id'])
         run.tick();self.assertEqual(sorted(r[:2] for r in requests),[('restart','One'),('restart','Two'),('stop','Three')]);self.assertFalse(run.data['accounts'])
+        # Continue right after Stop: the bots are still on their way back to farming.
+        w.sessions.update(One=session()|{'stopping':True,'auto_restart':True},Two=session()|{'auto_restart_at':1.0},Three=session()|{'stopping':True});run.data.update(goal=goal,scan=False);run.hold()
+        self.assertEqual({k:e['was'] for k,e in run.data['accounts'].items()},{'One':'farm','Two':'farm','Three':'stop'});run.data['accounts'].clear()
         # An account whose turn comes later stops farming as well; a farming one goes on from its own state.
         run.data.update(state='running',goal=goal);w.sessions.update(One=session(),Two=session());w.sessions.pop('Three');w.paused_accounts=set();run.hold();first=jobs.add('move','One',items=[]);queued=run.halt([first])
         self.assertEqual([(j['kind'],j['account']) for j in jobs.unfinished()],[('move','One'),('hold','Two')]);self.assertEqual(len(queued),2)
@@ -857,6 +860,14 @@ class QtDesktop(unittest.TestCase):
         def once(*args):w.monitor_stop.set();return True
         with patch.object(w,'step',side_effect=once):w.monitor()
         self.assertTrue(session['auto_restart'] and session['stopping']);self.assertEqual(session['stop_phase'],'bot');self.assertFalse(process.alive)
+        # With a job: out of the bot's reach while it is stopped, and no restart at all when it has the job already.
+        path=self.window.exe.parent/'invjob_x.tsv';path.write_text('job')
+        for there in (True,False):
+            process=FakeOwnedProcess(None);session={'process':process,'phase':'done','stopping':False,'pending':None};seen=[];stop=process.terminate
+            process.terminate=lambda:(seen.append(path.exists()),stop());w.sessions['Character One']=session;w.requests.put(('restart','Character One',session,path));w.monitor_stop.clear()
+            with patch.object(w,'step',side_effect=once):w.monitor()
+            self.assertEqual((process.alive,session['stopping'],seen,path.exists()),(not there,there,[False] if there else [],there))
+            if there:path.unlink()
 
     def test_inventory_over_the_remote_window(self):
         from qt_app import RemoteServer,RemoteDesktop,RemoteHub
