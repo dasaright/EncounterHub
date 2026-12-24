@@ -1250,7 +1250,9 @@ EndFunc
 	its limit is reached. Materials are bought until the bags and storage are full, then crafted in one trip;
 	ectos are sold to Argus (never below the break-even price) when gold runs short.
 	With CheckHourly on, the bot then waits until 6 hours after the run started (at least 10 minutes after it
-	ended) for the traders to restock and runs again; otherwise it goes idle after the run.
+	ended) for the traders to restock and runs again; otherwise it goes idle after the run. With FarmWhileWaiting on
+	it farms Ministerial until then, with the same character; the Ministerial run in progress is finished first.
+	The next run's time is kept in Log\craftnext_<character>.ini for the hub, and for a bot relaunched by an inventory job.
 	A pause (Pause, Force Pause, Trade Mode, Buy Cons) works like ConsCrafter's Stop: the current step finishes,
 	what was bought is crafted, everything is stored, then the bot pauses.
 
@@ -1263,6 +1265,7 @@ EndFunc
 	    BankTarget=900000                       ; ...until the bank holds this much
 	    Limit=0                                 ; most of each consumable per run (0 = no limit)
 	    CheckHourly=true
+	    FarmWhileWaiting=true                   ; farm Ministerial until the next run
 	    [ConsCrafterArms]
 	    Res Scrolls=3.5                         ; armbraces a 250 stack sells for
 #ce ==============================================================================================================================
@@ -1277,6 +1280,9 @@ Global $g_i_Craft_EctoPrice = 0, $g_a_Craft_LotPrice[9] = [0, 0, 0, 0, 0, 0, 0, 
 Global $g_i_Craft_Made = 0, $g_i_Craft_ItemMade = 0, $g_i_Craft_GoldSpent = 0, $g_i_Craft_EctosSold = 0, $g_i_Craft_GoldFromEctos = 0
 Global $g_s_Craft_Current = ""
 Global $g_h_Craft_NextRun = 0, $g_i_Craft_WaitMs = 0 ; 6-hour re-check: a run is due once TimerDiff($g_h_Craft_NextRun) >= $g_i_Craft_WaitMs
+
+Global $g_b_Craft_Break = False ; farming Ministerial until the next run
+Global $g_b_Craft_NoFarm = False ; Ministerial cannot go on (chest full): just wait for the next run
 
 #Region Settings
 Func Craft_Setting($a_s_Key, $a_v_Default)
@@ -1320,6 +1326,41 @@ Func Craft_Stopping()
 	Return $g_b_SupplyStop
 EndFunc
 
+Func Craft_NextPath()
+	Return @ScriptDir & "\Log\craftnext_" & Supply_CharacterFileKey() & ".ini"
+EndFunc
+
+; Main loop, before every run: changes between crafting and Ministerial. False = the game connection was lost.
+Func Craft_Shift()
+	Local $l_b_Break = Farm_Chosen() = "ConsCrafter" And $g_h_Craft_NextRun <> 0 And Not $g_b_Craft_NoFarm _
+		And Craft_SettingOn("CheckHourly", True) And Craft_SettingOn("FarmWhileWaiting", True)
+	If $l_b_Break Then $l_b_Break = TimerDiff($g_h_Craft_NextRun) < $g_i_Craft_WaitMs
+	If $l_b_Break = $g_b_Craft_Break Then Return True
+	$g_b_Craft_Break = $l_b_Break
+	If $l_b_Break Then
+		AddOns_Out("[CRAFT] Farming Ministerial until " & Craft_ClockIn($g_i_Craft_WaitMs - TimerDiff($g_h_Craft_NextRun)))
+		Return HeartbeatStep("SetupEncounter", "SetupEncounter")
+	EndIf
+	If Farm_Chosen() <> "ConsCrafter" Or $g_b_Craft_NoFarm Then Return True
+	AddOns_Out("[CRAFT] Ministerial stops for the next crafting run; emptying the bags")
+	Inventory(True)
+	Return IsAlive("Emptying the bags before crafting")
+EndFunc
+
+; A bot relaunched by an inventory job keeps its crafting time, unless the job brought it something to craft with.
+Func Craft_RestoreWait()
+	If Farm_Chosen() <> "ConsCrafter" Then Return
+	Local $l_i_Left = _DateDiff("s", _NowCalc(), IniRead(Craft_NextPath(), "Craft", "Next", ""))
+	If @error Or $l_i_Left <= 0 Or $g_s_InvJobID = "" Or $g_s_InvJobKind = "collect" Or Not Craft_SettingOn("CheckHourly", True) Then
+		FileDelete(Craft_NextPath())
+		Return
+	EndIf
+	$g_i_Craft_WaitMs = $l_i_Left * 1000
+	$g_h_Craft_NextRun = TimerInit()
+	$g_b_Craft_Break = Craft_SettingOn("FarmWhileWaiting", True)
+	AddOns_Out("[CRAFT] " & ($g_b_Craft_Break ? "Farming Ministerial until " : "Check every 6 hours: next run at ") & Craft_ClockIn($g_i_Craft_WaitMs))
+EndFunc
+
 ; One main-loop pass: wait out the 6-hour restock window, or run once.
 Func Craft_Main()
 	AddOns_PurgeHook()
@@ -1338,6 +1379,8 @@ Func Craft_Main()
 		EndIf
 	EndIf
 	$g_h_Craft_NextRun = 0
+	$g_b_Craft_NoFarm = False
+	FileDelete(Craft_NextPath())
 
 	AddOns_Out("[CRAFT] Starting run #" & ($g_i_Count_Runs + 1))
 	Local $l_h_Start = TimerInit()
@@ -1352,6 +1395,7 @@ Func Craft_Main()
 		If $l_i_Wait < $GC_I_CRAFT_RECHECK_MIN_GAP_MS Then $l_i_Wait = $GC_I_CRAFT_RECHECK_MIN_GAP_MS
 		$g_i_Craft_WaitMs = $l_i_Wait
 		$g_h_Craft_NextRun = TimerInit()
+		IniWrite(Craft_NextPath(), "Craft", "Next", _DateAdd("s", Int($l_i_Wait / 1000), _NowCalc()))
 		AddOns_Out("[CRAFT] Check every 6 hours: next run at " & Craft_ClockIn($l_i_Wait) & " (waiting for trader restock)")
 	Else
 		AddOns_Out("[CRAFT] Run finished and Check every 6 hours is off; the bot is now paused")
