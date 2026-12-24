@@ -5539,7 +5539,8 @@ Func Inv_RunJobAtStart()
 	If Not Inv_TakeJob() Then Return False
 	Local $l_s_Base = Supply_CharacterName(), $l_s_State
 	Inv_Status($g_s_InvJobKind = "scan" ? "Starting the scan" : $g_s_InvJobKind = "delete" ? "Starting to delete" : $g_s_InvJobKind = "move" ? "Starting to move items" : $g_s_InvJobKind = "hold" ? "Waiting for the other accounts" : "Starting the trade")
-	If $g_s_InvJobKind = "hold" Then
+	If $g_s_InvJobKind = "hold" Then ; the hub wants to know what is left after selling
+		If Map_GetInstanceInfo("IsOutpost") And Inv_Loaded() Then Inv_Snapshot()
 		$l_s_State = "done"
 	ElseIf $g_s_InvJobKind = "scan" Then
 		$l_s_State = Inv_RunScan($l_s_Base)
@@ -5578,7 +5579,12 @@ EndFunc   ;==>Inv_RunJobAtStart
 ; Main loop. While the hub organizes, the bot stays idle in the game: the next step's job file is taken without a relaunch.
 ; Somebody who resumes it, or asks for anything else, gets the farming character back first.
 Func Inv_HoldTick()
-	If Not $g_b_InvHeld Then Return
+	If Not $g_b_InvHeld Then
+		; Paused by the hub (or the user) before organizing: from the first step on it belongs to that.
+		If $g_i_BotState <> $GC_I_BOTSTATE_IDLE Or $g_b_ResumeRequested Or Not FileExists(Inv_JobPath()) Then Return
+		If Not StringInStr(FileRead(Inv_JobPath()), "after" & @TAB & "hold") Then Return
+		$g_b_InvHeld = True
+	EndIf
 	If $g_i_BotState = $GC_I_BOTSTATE_IDLE And Not $g_b_ResumeRequested And Not Supply_ManualRequestPending() Then
 		If FileExists(Inv_JobPath()) And AddOns_GWRunning() Then Inv_RunJobAtStart()
 		If Not AddOns_GWRunning() Then $g_b_Heartbeat = False ; the main loop starts the game again

@@ -23,7 +23,7 @@ from supervisor import ensure, RemoteProcess, command_line
 from supply_manager import SupplyDialog, normalize_config, PROFILES, MARKET_FILE, read_market_prices, apply_market_prices
 from supply_manager import (INVENTORY_STORAGE, INVENTORY_STORAGE_NAME, inventory_file_key, build_inventory, inventory_groups,
     available_quantity, deletable_quantity, without_characters, hidden_key, plan_layout, valid_plan_options, layout_goal, LayoutState, next_layout_jobs, inventory_job_text, parse_job_status, matching_first, search_tokens,
-    parse_requests, named_items, request_stock, request_unit, SINGLES, Stacks, without_year, pick_items, trading_characters, STACK, TAKE_ALL, taker_name, chest_slots, estimated_slots, open_space_goal, counts_stacks, with_stacks,
+    parse_requests, named_items, request_stock, request_unit, SINGLES, Stacks, without_year, pick_items, trading_characters, STACK, TAKE_ALL, taker_name, chest_slots, estimated_slots, free_spaces, open_space_goal, counts_stacks, with_stacks,
     by_stacks, amount_text, amount_of_item, job_contents, stacked_here)
 
 
@@ -2762,10 +2762,10 @@ class InventoryQueue:
         active=[job for job in self.jobs if job['state'] in ('starting','running')]
         for job in active:
             if job['state'] not in INVENTORY_FINAL:self.watch(job)  # its partner may just have ended it
-        # "Take this" by whisper: that character sets off at once, next to whatever other accounts are doing.
+        # "Take this" by whisper and deleting involve one account only: they start at once, next to whatever other accounts are doing.
         busy={job['account'] for job in active if job['state'] not in INVENTORY_FINAL}
         for job in [job for job in self.jobs if job['state']=='queued' and self.at_once(job)]:
-            if job['account'] not in busy:busy.add(job['account']);self.start(job)
+            if job['account'] not in busy and not (job['kind']=='delete' and self.comes_after(job)):busy.add(job['account']);self.start(job)
         if self.desktop.layout_run.running():self.side_by_side(busy,active);return
         # Both sides of a trade between two bots run at the same time; everything else runs alone.
         first=next((job for job in active if not self.at_once(job)),None) or next((job for job in self.jobs if job['state']=='queued' and not self.at_once(job)),None)
@@ -2777,7 +2777,7 @@ class InventoryQueue:
     def side_by_side(self,busy,active):
         """Organizing holds all its accounts: each does its own steps next to the others. Any two free accounts trade right away,
         those with the most trades ahead first; everything else keeps its order. Only starting games is kept to a few at a time."""
-        blocked=set(busy);ahead=collections.Counter(job['account'] for job in self.jobs if job['state']=='queued' and job.get('pair'));starting=sum(job['state']=='starting' and not job.get('direct') for job in active)
+        blocked=set(busy)|self.desktop.layout_run.selling();ahead=collections.Counter(job['account'] for job in self.jobs if job['state']=='queued' and job.get('pair'));starting=sum(job['state']=='starting' and not job.get('direct') for job in active)
         waiting=[job for job in self.jobs if job['state']=='queued' and not self.at_once(job)];open_jobs={job['id'] for job in self.unfinished()}
         for job in sorted(waiting,key=lambda job:-sum(ahead[other['account']] for other in self.group(job)) if job.get('pair') else -1000):
             if job['state']!='queued' or open_jobs&set(job.get('behind') or ()):continue  # started with its partner, or needs the room another trade makes
@@ -2789,7 +2789,11 @@ class InventoryQueue:
                 blocked|=accounts
             elif not job.get('pair'):blocked|=accounts
 
-    def at_once(self,job):return job['kind']=='collect' and bool(job.get('request'))
+    def at_once(self,job):return job['kind']=='delete' or job['kind']=='collect' and bool(job.get('request'))
+
+    def comes_after(self,job):
+        """Something else was queued for the same account before it, or its bot is just selling for the organizer."""
+        return job['account'] in self.desktop.layout_run.selling() or any(other['account']==job['account'] and other['state']=='queued' for other in self.jobs[:self.jobs.index(job)])
 
     def group(self,first):return [job for job in self.jobs if job is first or job.get('pair') and job.get('pair')==first.get('pair')]
 
@@ -2961,8 +2965,27 @@ class LayoutRun:
         for key in [key for key in keys if key in desktop.rows and key not in accounts]:
             after=next((job['after'] for job in desktop.inventory_jobs.unfinished(key) if job['state']!='queued' and job.get('after') in ('farm','pause','stop')),None)
             session=desktop.sessions.get(key) or {};back=session.get('auto_restart') or session.get('auto_restart_at') is not None  # relaunching: it would farm
-            accounts[key]={'was':after or ('farm' if back else 'stop' if not desktop.account_busy(key) else 'pause' if key in desktop.paused_accounts else 'farm'),'held':False}
+            asked=session.get('pending')=='Pause' and not after  # the user has paused it already, it only finishes its run
+            accounts[key]={'was':after or ('farm' if back else 'stop' if not desktop.account_busy(key) else 'pause' if asked or key in desktop.paused_accounts else 'farm'),
+                           'held':not after and not back and key in desktop.paused_accounts and desktop.account_busy(key)}
             if after=='stop':accounts[key]['opened']=True
+            if not after and not back and desktop.account_busy(key) and session.get('phase')=='done' and key not in desktop.paused_accounts:accounts[key]['selling']=time.time()
+
+    SELL_SECONDS=1500
+    def selling(self):return {key for key,entry in (self.data.get('accounts') or {}).items() if entry.get('selling')}
+
+    def let_sell(self):
+        """A farming bot is paused first: it finishes its run, identifies and sells what it found, and only then takes part.
+        Returns the accounts that are still at it."""
+        desktop=self.desktop
+        for key in self.selling():
+            entry=self.entry(key);session=desktop.sessions.get(key)
+            if key in desktop.paused_accounts and self.desktop.account_busy(key):entry.update(held=True);self.data.setdefault('sold',[]).append(key)
+            elif desktop.account_busy(key) and time.time()-entry['selling']<self.SELL_SECONDS:
+                if not session.get('pending') and time.time()-entry.get('asked',0)>10:entry['asked']=time.time();desktop.requests.put(('command',key,session,'Pause'))
+                continue
+            del entry['selling'];self.save()
+        return self.selling()
 
     def halt(self,queued):
         """Accounts whose turn comes later stop farming now as well."""
@@ -2978,8 +3001,9 @@ class LayoutRun:
     def release(self):
         """It is over: farming bots go back to farming, bots that were closed close again, paused ones stay idle."""
         desktop=self.desktop
+        self.let_sell()  # stopped meanwhile: the pause still has to come before the bot can go on
         for key,entry in list((self.data.get('accounts') or {}).items()):
-            if desktop.inventory_jobs.unfinished(key):continue
+            if desktop.inventory_jobs.unfinished(key) or entry.get('selling'):continue
             del self.data['accounts'][key];self.save();session=desktop.sessions.get(key)
             if session is None or session['stopping'] or session['process'].poll() is not None:continue
             if entry['was']=='stop' and entry.get('opened'):session['stopping']=True;desktop.requests.put(('stop',key,session,None))
@@ -2987,22 +3011,29 @@ class LayoutRun:
 
     AUTO_SECONDS=1800;AUTO_SLOTS=3  # between two automatic runs; fewer slots are not worth stopping a bot
     next_look=0.0;last_auto=None
+    def farming(self,key):return self.desktop.account_busy(key) and self.desktop.sessions[key]['phase']=='done' and key not in self.desktop.paused_accounts and self.desktop.tree.set(key,'command')=='Running'
+
     def look_for_open_spaces(self):
-        """A shared chest is running low: put stacks into free character slots, if only running bots are needed for it."""
+        """A shared chest is running low: put stacks into free character slots, if only farming bots are needed for it. Paused
+        ones stay as they are; right after the hub starts it is not known yet which ones that is."""
         now=time.monotonic();desktop=self.desktop
         if now<self.next_look or not desktop.spaces_limit():return
         self.next_look=now+60
         if self.last_auto is not None and now-self.last_auto<self.AUTO_SECONDS or desktop.inventory_jobs.unfinished():return
         if self.data.get('state')=='stopped' and not self.data.get('auto'):return  # the user may want to continue that one
         inventory,found=desktop.open_spaces()
-        if found['slots']<self.AUTO_SLOTS or not all(desktop.account_busy(key) for key in found['goal']['places']):return
+        if found['slots']<self.AUTO_SLOTS or not all(self.farming(key) for key in found['goal']['places']):return
         self.last_auto=now;self.begin(found['goal'],inventory,True)
 
     def tick(self):
         if not self.running():self.release();self.look_for_open_spaces()
         if not self.running():return
-        jobs=self.desktop.inventory_jobs;self.hold()
-        if jobs.unfinished():return
+        jobs=self.desktop.inventory_jobs;self.hold();selling=self.let_sell()
+        text='Waiting for '+', '.join(sorted(map(self.desktop.account_label,selling)))+' to finish the run and sell' if selling else 'Taking inventory of every character' if self.data.get('scan') else ''
+        if text and text!=self.data['text']:self.set('running',text)
+        if selling or jobs.unfinished():return
+        sold=self.data.pop('sold',[])
+        if sold and not self.data.get('scan'):self.data['jobs']=[jobs.add('hold',key) for key in sold];self.set('running','Looking at what is left after selling');return
         mine=[job for job in jobs.jobs if job['id'] in self.round_jobs()]
         bad=next((job for job in mine if job['state'] in ('failed','cancelled') and job['kind']!='hold' and not job.get('release_at')),None)
         if bad:self.set('stopped',self.desktop.account_label(bad['account'])+': '+bad['text']+('. '+'; '.join(bad['errors']) if bad['errors'] else '')+'. Continue tries again.');return
@@ -3407,7 +3438,7 @@ class OrganizeDialog(QDialog):
     def start(self):
         moves=self.plan['moves'];trades=sum(m['trade'] for m in moves)
         if QtDialogs.askyesno('Defrag Organize',f"Take inventory of every character, then rearrange all of them? As last seen that is {len(moves)-trades:,} moves inside accounts and {trades:,} between them; "
-            'what the inventory finds decides.\n\nEvery account is used. Accounts you are playing yourself get disconnected. Bots stop farming right away and go back to it when everything is done. You can stop at any time; items then stay where they are.'):self.command('start')
+            'what the inventory finds decides.\n\nEvery account is used. Accounts you are playing yourself get disconnected. Bots that farm finish their run and sell first, and go back to farming when everything is done. You can stop at any time; items then stay where they are.'):self.command('start')
 
     def use_changed(self,item,column):
         if column or item.data(0,self.THEME) or item.data(0,self.WHERE)<0:return
@@ -3487,7 +3518,8 @@ class InventoryPane(QWidget):
 
         left=QWidget();split.addWidget(left);stored=QVBoxLayout(left);stored.setContentsMargins(0,0,8,0)
         head=QHBoxLayout();stored.addLayout(head)
-        title=QLabel('Stored');title.setStyleSheet('font-size:18px;font-weight:600;');head.addWidget(title);head.addStretch()
+        title=QLabel('Stored');title.setStyleSheet('font-size:18px;font-weight:600;');head.addWidget(title)
+        self.free=QLabel('');self.free.setStyleSheet('color:#8b9aab;');head.addSpacing(8);head.addWidget(self.free);head.addStretch()
         self.organize_button=QPushButton('Organize');self.organize_button.setToolTip('Quick: put loose items from the shared chests and main characters on characters that already collect them, then into open spaces (asks first)')
         self.organize_button.clicked.connect(self.organize);head.addWidget(self.organize_button)
         self.defrag_button=QPushButton('Defrag Organize');self.defrag_button.setToolTip('Thorough: take inventory and sort every character on every account, one kind of item each. Shows a preview first')
@@ -3600,8 +3632,18 @@ class InventoryPane(QWidget):
                 present={key:entry for group in inventory_groups(self.inventory) for key,entry in self.group_entries(group,self.counts)};self.counts={}
                 self.checked={key:present[key] for key in self.checked if key in present}
             self.refresh_stored();self.check_lines()
+        self.show_free()
         if result.get('more'):QTimer.singleShot(0,self.poll)
         self.show_commands()
+
+    def show_free(self):
+        account=self.account.currentData();ignored={tuple(use[:2]) for use in self.plan_options.get('use',[]) if not use[2]}|self.away
+        spaces=[space for space in free_spaces(self.inventory,self.mains,ignored) if account in (None,space[0])];lines=[]
+        for key in dict.fromkeys(space[0] for space in spaces):
+            mine=[space for space in spaces if space[0]==key];names=', '.join(f'{who} {free}' for _,who,free in mine if free)
+            lines.append(f'{self.host.account_label(key)}: {sum(space[2] for space in mine)}'+(f' ({names})' if names else ''))
+        self.free.setText(f'Free spaces: {sum(space[2] for space in spaces):,}' if self.inventory else '')
+        self.free.setToolTip('Open bag slots of the storage characters, without main characters, ignored characters and shared chests.\n\n'+'\n'.join(lines))
 
     def show_accounts(self):
         accounts=[(key,self.host.account_label(key),tuple(names)) for key,names in self.host.account_characters.items()]
@@ -3806,7 +3848,7 @@ class InventoryPane(QWidget):
         return (places[0][0],places[0][3]['model'],places[0][3]['extra'],places[0][3]['code']) if places else None
 
     def refresh_stored(self):
-        self.debounce.stop();account=self.account.currentData()
+        self.debounce.stop();self.show_free();account=self.account.currentData()
         shown=self.inventory if self.show_hidden.isChecked() else without_characters(self.inventory,self.away)
         groups=inventory_groups(shown,self.search.text(),self.scope.currentData(),account)
         tree=self.stored;tree.setUpdatesEnabled(False);position=tree.verticalScrollBar().value();expanded=set(self.expanded);tree.clear();self.entries=[];self.entry_keys=[]
@@ -3900,7 +3942,7 @@ class InventoryPane(QWidget):
             names=targets.setdefault(target,{});old=names.get(kinds[key]['name'],0);names[kinds[key]['name']]=old+quantity
         lines=[host.account_label(a)+' — '+who+': '+', '.join(f'{n:,} {name}' for name,n in list(names.items())[:4])+(f' and {len(names)-4} more' if len(names)>4 else '') for (a,who),names in sorted(targets.items())]
         more=[f'… and {len(lines)-14} more characters'] if len(lines)>14 else []
-        if QtDialogs.askyesno('Organize',f"Store {found['slots']} loose stack(s)?\n\n"+'\n'.join(lines[:14]+more)+'\n\nThe bots involved stop farming until this is done and go back to it afterwards.'
+        if QtDialogs.askyesno('Organize',f"Store {found['slots']} loose stack(s)?\n\n"+'\n'.join(lines[:14]+more)+'\n\nThe bots involved finish their run and sell first; they farm again when this is done.'
             +('\n\nThis replaces the stopped run, which can then no longer be continued.' if self.layout.get('state')=='stopped' else '')):
             host.inventory_request('inventory_layout',['spaces'],self.answered)
 
@@ -4805,7 +4847,7 @@ class Desktop(QMainWindow):
                 return {'message':item['name']+' is no longer where it was on '+self.account_label(key)+'. Nothing was deleted.'}
             accounts.setdefault(key,[]).append({**{k:item[k] for k in ('who','model','extra','quantity','code','name','customized','owner')},'stacks':stacked_here(inventory,key,item['who'],item)})
         queued=[self.inventory_jobs.add('delete',key,items=rows) for key,rows in accounts.items()]
-        return {'queued':queued,'message':'Deleting on '+str(len(queued))+' account(s), one at a time.'}
+        return {'queued':queued,'message':'Deleting on '+str(len(queued))+' account(s) at the same time.'}
 
     def hidden_items(self):
         return [key for key in self.settings.get('inventory_hidden',[]) if isinstance(key,list) and len(key)==4]

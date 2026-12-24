@@ -950,6 +950,14 @@ def estimated_slots(rows):
     return 20 + (10 if last[2] > 5 else 5) + sum(15 if last[bag] > 10 else 10 for bag in (3, 4))
 
 
+def free_spaces(inventory, mains, ignored=()):
+    """Open bag slots of the storage characters: [(account, who, free)]. Main and ignored characters and the shared chests do not
+    count, and neither does somebody no scan has seen."""
+    return [(account, who, max(0, (place.get("slots") or estimated_slots(place["rows"])) - sum(1 <= row[0] <= 4 for row in place["rows"])))
+            for account, data in inventory.items() for who, place in data["places"].items()
+            if who not in (INVENTORY_STORAGE, mains.get(account)) and (account, who) not in ignored]
+
+
 def stays_put(row, item, account, hidden, crafters):
     """Items no layout moves, wherever they are."""
     return bool(item["blocked"] or item["type"] in STAYING_TYPES or item["name"].startswith("Starter ")  # the chest refuses these
