@@ -634,8 +634,8 @@ def decode_mods(code):
             text = 'Inscription "' + inscription + '"' if inscription else ""
         elif identifier == 0x224:
             slaying = b or a
-        elif identifier == 0x008 and (a or b):
-            bane = b
+        elif identifier == 0x008 and (b or bane is None):
+            bane = b  # 0 is Undead ("of Deathbane")
         elif identifier in MOD_TEXTS:
             text = MOD_TEXTS[identifier](a, b)
         if text and text not in mods:
@@ -805,6 +805,125 @@ def inventory_groups(inventory, query="", scope="all", account=None):
             group["places"] = list(group["places"].items())
     groups.sort(key=lambda g: (g["item"]["name"].lower(), g["account"]))
     return groups
+
+
+# ----- sell posts: game-style tooltips and the matching text -----
+RARITY_TEXT = {"Gold": "#f8d060", "Green": "#00ff00", "Purple": "#bb88ee", "Blue": "#99eeff"}
+TIP_STAT, TIP_MOD, TIP_NOTE = "#ffffff", "#f0d486", "#a2a2a2"
+SHORT_ATTRIBUTES = {"Tactics": "tac", "Strength": "str", "Leadership": "lead"}
+SHORT_CONDITIONS = {"while Enchanted": "we", "while Hexed": "wh", "while in a Stance": "ws"}
+
+
+def item_stats(item):
+    """decode_mods() of weapons and upgrades. Other items (food, materials) carry codes that mean nothing here."""
+    decoded = decode_mods(item["code"] if item["weapon"] or item["type"] == ITEM_TYPES[8] else "")
+    # The game names the damage type in the damage line: "Slashing Dmg: 15-22". An elemental upgrade comes last and counts.
+    kinds = [mod[:-7] for mod in decoded["mods"] if re.fullmatch(r"\w+ Damage", mod)]
+    if kinds and decoded["stat"].startswith("Damage "):
+        decoded["mods"] = [mod for mod in decoded["mods"] if not re.fullmatch(r"\w+ Damage", mod)]
+        decoded["stat"] = kinds[-1] + " Dmg " + decoded["stat"][7:]
+    # A staff has base energy besides its damage; decode_mods() keeps only the latter as its main line.
+    decoded["energy"] = 0
+    if item["type"] == ITEM_TYPES[26]:
+        for start in range(0, len(item["code"]) - 7, 8):
+            _, amount, low, high = bytes.fromhex(item["code"][start:start + 8])
+            if ((high << 8 | low) >> 4) & 0x3FF == 0x22C:
+                decoded["energy"] = amount
+    return decoded
+
+
+def tooltip_lines(item, value=None):
+    """[[(text, color), ...], ...]: name, armor/damage with the requirement, mods in the item's order, value."""
+    lines = [[(item["name"], RARITY_TEXT.get(item["rarity"], TIP_STAT))]]
+    decoded = item_stats(item)
+    requirement = decoded["requirement"]
+    needs = " (Requires {} {})".format(*requirement) if requirement else ""
+    if decoded["stat"]:
+        lines.append([(re.sub(r" (?=\S+$)", ": ", decoded["stat"]), TIP_STAT), (needs, TIP_NOTE)])
+    elif needs:
+        lines.append([(needs.strip(), TIP_NOTE)])
+    if decoded["energy"]:
+        lines.append([("Energy +" + str(decoded["energy"]), TIP_MOD)])
+    for mod in decoded["mods"]:
+        text, bracket, note = mod.partition(" (")
+        lines.append([(text, TIP_MOD), (bracket + note, TIP_NOTE)])
+    if value is not None:
+        lines.append([("Value: {:,} gold".format(value), TIP_NOTE)])
+    return lines
+
+
+def short_mod(text):
+    """'Received physical damage -2 (while Enchanted)' -> '-2 we', 'Fire Magic +1 (20% chance ...)' -> '+1 fire (20%)'."""
+    main, _, note = text.rstrip(")").partition(" (")
+    condition = SHORT_CONDITIONS.get(note, "")
+    match = re.fullmatch(r"(.+) \+1", main)
+    if match and "chance while using skills" in note:
+        attribute = SHORT_ATTRIBUTES.get(match.group(1)) or match.group(1).split()[0].lower()
+        return "+1 {} ({})".format({"protection": "prot"}.get(attribute, attribute), note.split()[0])
+    match = re.fullmatch(r"Received physical damage (-\d+)", main)
+    if match and (condition or note.startswith("Chance: ")):
+        return match.group(1) + " " + (condition or "(" + note[8:] + ")")
+    match = re.fullmatch(r"Health (\+\d+)", main)
+    if match and (condition or not note):
+        return match.group(1) + " " + (condition or "hp")
+    match = re.fullmatch(r"Armor (\+\d+)", main)
+    if match and note.startswith("vs. "):
+        return match.group(1) + " " + note.replace("vs. ", "vs ").replace(" damage", "").lower()
+    # Weapons, staffs, wands and foci: usual trade shorthand.
+    health = re.fullmatch(r"while Health is (above|below) (\d+)%", note)
+    when = " " + condition if condition else " " + ("^" if health.group(1) == "above" else "<") + health.group(2) if health else ""
+    match = re.fullmatch(r"(Damage|Energy) ([+-]\d+%?)", main)
+    if match and (when or not note):
+        return match.group(2) + ("e" if match.group(1) == "Energy" else " dmg" if not when else "") + when
+    match = re.fullmatch(r"Halves (casting time|skill recharge) (?:of|on) (.*?)\s*spells(?: of item's attribute)?", main)
+    if match and note.startswith("Chance: "):
+        school = "item's attribute" if "item's attribute" in main else match.group(2).split()[0].lower() if match.group(2) else "all"
+        return "{} {} {}".format(note[8:], "HCT" if match.group(1) == "casting time" else "HSR", school)
+    match = re.fullmatch(r"Enchantments last (\d+%) longer", main)
+    if match:
+        return "+" + match.group(1) + " ench"
+    match = re.fullmatch(r'Inscription (".+")', main)
+    if match:
+        return match.group(1)
+    return text
+
+
+def post_line(code, item, quantity=1):
+    decoded = item_stats(item)
+    level, attribute = decoded["requirement"] or (None, "")
+    needs = " q{} {}".format(level, SHORT_ATTRIBUTES.get(attribute, attribute)) if level is not None else ""
+    count = " x{:,}".format(quantity) if quantity > 1 else ""
+    kind = decoded["stat"].partition(" Dmg ")
+    element = [kind[0].lower() + " dmg"] if kind[1] and kind[0] not in ("Slashing", "Blunt", "Piercing") else []
+    return "{}: {}{}{} {}".format(code, item["name"], count, needs, ", ".join(element + list(map(short_mod, decoded["mods"])))).rstrip()
+
+
+def post_codes(items):
+    """B1, B2, D1...: the first letter of the name, counted per letter."""
+    counts, result = {}, []
+    for item in items:
+        letter = item["name"][0].upper()
+        counts[letter] = counts.get(letter, 0) + 1
+        result.append(letter + str(counts[letter]))
+    return result
+
+
+def sell_post(entries):
+    """[(item, quantity, value)] sorted by name and requirement -> [(code, item, value, line of text)].
+
+    A buyer does not care which account holds a consumable, so equal stackable items become one entry."""
+    merged, stacks = [], {}
+    for item, quantity, value in entries:
+        identity = (item["model"], item["extra"], item["code"], item["name"])
+        if item["stackable"] and identity in stacks:
+            stacks[identity][1] += quantity
+            continue
+        merged.append([item, quantity, value])
+        if item["stackable"]:
+            stacks[identity] = merged[-1]
+    entries = sorted(merged, key=lambda e: (e[0]["name"].lower(), item_stats(e[0])["requirement"] or (99, "")))
+    return [(code, item, value, post_line(code, item, quantity))
+            for code, (item, quantity, value) in zip(post_codes([entry[0] for entry in entries]), entries)]
 
 
 def available_quantity(inventory, account, who, item):
