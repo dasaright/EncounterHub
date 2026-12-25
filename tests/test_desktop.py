@@ -404,6 +404,19 @@ class QtDesktop(unittest.TestCase):
         self.assertEqual([r[0] for r in self.rows(pane.stored)],['Echovald Shield','Worn Shield'])
         self.assertIn('Armor +10 (vs. Demons)',pane.stored.topLevelItem(0).text(4))
 
+    def test_sell_post_saves_what_is_shown_or_ticked(self):
+        from PySide6.QtGui import QImage
+        w=self.window;self.write_snapshots(w);pane=self.show_inventory(w);desktop=Path(self.temp.name)/'Desk';folder=desktop/'Sell Posts'
+        with patch('qt_app.QStandardPaths.writableLocation',return_value=str(desktop)),patch('qt_app.os.startfile',create=True) as opened:
+            pane.search.setText('shield "demon"?');pane.refresh_stored();pane.post_button.click()
+            self.assertEqual((folder/'shield demon.txt').read_text('utf-8'),'E1: Echovald Shield q9 tac -2 ws, +10 vs demons\nW1: Worn Shield q9 tac -2 ws, +10 vs demons\n')
+            self.assertFalse(QImage(str(folder/'shield demon.png')).isNull());opened.assert_called_once_with(folder)
+            self.assertIn('Still equipped: W1',pane.hint.text())
+            pane.set_checked([self.stored_row(pane,'Echovald Shield')],True);pane.search.setText('');pane.refresh_stored();pane.post_button.click()
+            self.assertEqual((folder/'Selected items.txt').read_text('utf-8'),'E1: Echovald Shield q9 tac -2 ws, +10 vs demons\n')
+            pane.clear_checked();pane.POST_ITEMS=1;pane.post_button.click();self.assertIn('too many',pane.hint.text());self.assertFalse((folder/'Items.txt').exists())
+            pane.search.setText('no such thing');pane.refresh_stored();self.assertFalse(pane.post_button.isEnabled())
+
     def test_inventory_materials_and_tomes_collapse_into_one_row_each(self):
         w=self.window;self.write_snapshots(w);path=w.exe.parent/'Log'/'inv_Character One___storage.tsv'
         extra=''.join('\t'.join(map(str,(8,i,model,kind,2621,n,0,0x80001,0,0,'',name,'')))+'\r\n' for i,(model,kind,n,name) in enumerate(

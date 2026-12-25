@@ -13,8 +13,8 @@ import re
 import textwrap
 import threading
 import time
-from PySide6.QtCore import Qt, Signal, QTimer, QSignalBlocker, QByteArray, QBuffer, QIODevice
-from PySide6.QtGui import QValidator, QIcon, QPixmap, QImageReader, QAction, QColor, QKeySequence, QShortcut
+from PySide6.QtCore import Qt, Signal, QTimer, QSignalBlocker, QByteArray, QBuffer, QIODevice, QPointF, QStandardPaths
+from PySide6.QtGui import QValidator, QIcon, QPixmap, QImageReader, QAction, QColor, QKeySequence, QShortcut, QFont, QFontMetricsF, QImage, QPainter
 from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,
     QCheckBox,QComboBox,QTableWidget,QTableWidgetItem,QHeaderView,QAbstractItemView,QFileDialog,QMessageBox,QLineEdit,QTabWidget,
     QDialog,QFormLayout,QGroupBox,QSpinBox,QListWidget,QListWidgetItem,QScrollArea,QDialogButtonBox,QDoubleSpinBox,QPlainTextEdit,QTreeWidget,QTreeWidgetItem,QSplitter)
@@ -24,7 +24,7 @@ from supply_manager import SupplyDialog, normalize_config, PROFILES, MARKET_FILE
 from supply_manager import (INVENTORY_STORAGE, INVENTORY_STORAGE_NAME, inventory_file_key, build_inventory, inventory_groups,
     available_quantity, deletable_quantity, without_characters, hidden_key, plan_layout, valid_plan_options, layout_goal, LayoutState, next_layout_jobs, inventory_job_text, parse_job_status, matching_first, search_tokens,
     parse_requests, named_items, request_stock, request_unit, SINGLES, Stacks, without_year, pick_items, trading_characters, STACK, TAKE_ALL, taker_name, chest_slots, estimated_slots, free_spaces, open_space_goal, counts_stacks, with_stacks,
-    by_stacks, amount_text, amount_of_item, job_contents, stacked_here)
+    by_stacks, amount_text, amount_of_item, job_contents, stacked_here, tooltip_lines, sell_post)
 
 
 
@@ -3502,6 +3502,81 @@ class AmountSpin(QSpinBox):
     def validate(self,text,position):return QValidator.State.Acceptable if re.match(r'\s*\d',text) else QValidator.State.Intermediate,text,position
 
 
+# ----- sell posts -----
+TIP_SCALE,TIP_PADDING,TIP_GAP=2,8,10
+
+
+def tip_font(size):
+    font = QFont("Constantia")
+    font.setPixelSize(size * TIP_SCALE)
+    font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.35 * TIP_SCALE)
+    font.setFeature(QFont.Tag("lnum"), 1)  # figures all as tall as capitals, like the game
+    return font
+
+
+def tooltip_width(item, value=None):
+    """Room for the longest line, and for the code beside the name."""
+    lines = tooltip_lines(item, value)
+    return max((0 if row else 56 * TIP_SCALE) + sum(QFontMetricsF(tip_font(14 if row else 16)).horizontalAdvance(text) for text, _ in line) for row, line in enumerate(lines))
+
+
+def draw_tooltip(item, value=None, code="", width=None):
+    lines = tooltip_lines(item, value)
+    fonts = [tip_font(16)] + [tip_font(14)] * (len(lines) - 1)
+    width = width or tooltip_width(item, value)
+    image = QImage(int(width) + 2 * TIP_PADDING * TIP_SCALE + 2, (2 * TIP_PADDING + 23 + 19 * (len(lines) - 1)) * TIP_SCALE, QImage.Format.Format_RGB32)
+    image.fill(QColor("#141414"))
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+    painter.setPen(QColor("#3c3c3c"))
+    painter.drawRect(0, 0, image.width() - 1, image.height() - 1)
+    y = (TIP_PADDING + 14) * TIP_SCALE
+    for row, (font, line) in enumerate(zip(fonts, lines)):
+        x = TIP_PADDING * TIP_SCALE
+        painter.setFont(font)
+        for text, color in line:
+            painter.setPen(QColor("#000000"))
+            painter.drawText(QPointF(x + TIP_SCALE, y + TIP_SCALE), text)
+            painter.setPen(QColor(color))
+            painter.drawText(QPointF(x, y), text)
+            x += QFontMetricsF(font).horizontalAdvance(text)
+        y += (22 if row == 0 else 19) * TIP_SCALE
+    if code:
+        font = QFont("Arial")
+        font.setPixelSize(19 * TIP_SCALE)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(QColor("#e02030"))
+        painter.drawText(QPointF(image.width() - (TIP_PADDING + 4) * TIP_SCALE - QFontMetricsF(font).horizontalAdvance(code), (TIP_PADDING + 16) * TIP_SCALE), code)
+    painter.end()
+    return image
+
+
+def draw_sheet(images, columns=3):
+    """Read down the first column, then the next one."""
+    gap = TIP_GAP * TIP_SCALE
+    width = max(image.width() for image in images)
+    tall = -(-len(images) // columns)
+    rows = [images[i::tall] for i in range(tall)]
+    columns = min(columns, len(images))
+    sheet = QImage(columns * (width + gap) + gap, sum(max(i.height() for i in row) + gap for row in rows) + gap, QImage.Format.Format_RGB32)
+    sheet.fill(QColor("#0a0a0a"))
+    painter = QPainter(sheet)
+    y = gap
+    for row in rows:
+        for column, image in enumerate(row):
+            painter.drawImage(gap + column * (width + gap), y, image)
+        y += max(image.height() for image in row) + gap
+    painter.end()
+    return sheet
+
+
+def draw_sell_post(post):
+    """One picture of everything in supply_manager.sell_post()."""
+    width=max(tooltip_width(item,value) for _,item,value,_ in post)
+    return draw_sheet([draw_tooltip(item,value,code,width) for code,item,value,_ in post])
+
+
 class InventoryPane(QWidget):
     CUSTOM='*'  # the trader who is typed in; no character is called that
     """Stored and Trade panes. host is the hub window or the remote window; host.inventory_request(method,args,done) runs a
@@ -3512,7 +3587,7 @@ class InventoryPane(QWidget):
     def __init__(self,host):
         super().__init__();self.host=host;self.files={};self.stamps={};self.inventory={};self.jobs=[];self.traders=[];self.desk='';self.spaces=0
         self.waiting=False;self.loaded=False;self.accounts_shown=None;self.entries=[];self.line_keys=[];self.lines={};self.jobs_shown=None;self.expanded=set();self.amounts={}
-        self.entry_keys=[];self.checked={};self.toggled=False;self.hidden=set();self.counts={};self.visible_keys=set();self.plan_options={};self.away=set();self.mains={};self.layout={}
+        self.entry_keys=[];self.checked={};self.toggled=False;self.hidden=set();self.counts={};self.visible_keys=set();self.plan_options={};self.away=set();self.mains={};self.layout={};self.groups=[]
         layout=QVBoxLayout(self);layout.setContentsMargins(16,16,16,16);layout.setSpacing(12)
         split=QSplitter(Qt.Orientation.Horizontal);layout.addWidget(split,1)
 
@@ -3539,8 +3614,9 @@ class InventoryPane(QWidget):
         self.trade_button=QPushButton('Trade');self.trade_button.setToolTip('Put the ticked items into the Trade pane');self.trade_button.clicked.connect(self.trade_checked)
         self.delete_button=QPushButton('Delete');self.delete_button.setToolTip('Destroy the ticked items in the game (asks first)');self.delete_button.clicked.connect(self.delete_checked)
         self.hide_button=QPushButton('Hide');self.hide_button.setToolTip('Take the ticked items off this list; they stay where they are in the game');self.hide_button.clicked.connect(self.hide_checked)
+        self.post_button=QPushButton('Sell Post');self.post_button.setToolTip('Save a picture and a text of the ticked items, or of everything on this list when nothing is ticked');self.post_button.clicked.connect(self.save_sell_post)
         self.clear_button=QPushButton('Clear selection');self.clear_button.clicked.connect(self.clear_checked)
-        for button in (self.trade_button,self.delete_button,self.hide_button,self.clear_button):commands.addWidget(button)
+        for button in (self.trade_button,self.delete_button,self.hide_button,self.post_button,self.clear_button):commands.addWidget(button)
         self.checked_label=QLabel('');self.checked_label.setStyleSheet('color:#8b9aab;');commands.addWidget(self.checked_label);commands.addStretch()
         self.characters_button=QPushButton('Characters');self.characters_button.setToolTip('Choose whose bags are on this list and in the Organize plan')
         self.characters_button.clicked.connect(self.edit_characters);commands.addWidget(self.characters_button)
@@ -3807,11 +3883,44 @@ class InventoryPane(QWidget):
     def show_commands(self):
         count=len(self.checked);unseen=sum(key not in self.visible_keys for key in self.checked)
         for button in (self.trade_button,self.delete_button,self.hide_button):button.setEnabled(count>0)
+        self.post_button.setEnabled(bool(count or self.groups))
         self.clear_button.setVisible(count>0);self.hide_button.setText('Unhide' if self.all_hidden() else 'Hide')
         self.checked_label.setText('' if not count else f'{count:,} selected'+(f' ({unseen:,} not shown right now)' if unseen else ''))
 
     def trade_checked(self):
         self.add_places(self.ticked_places());self.clear_checked()
+
+    POST_ITEMS=150
+    def post_entries(self):
+        """[(item, quantity, value)] for a sell post: the ticked items, or everything the list shows when nothing is ticked."""
+        if not self.checked:return [(group['item'],group['quantity'],group['value']) for group in self.groups]
+        counts={};result=[]
+        for group in inventory_groups(self.inventory):
+            keys=[key for key,_ in self.group_entries(group,counts) if key in self.checked]
+            if keys:result.append((group['item'],sum(self.ticked_amount(key) for key in keys),group['value']))
+        return result
+
+    def save_sell_post(self):
+        entries=self.post_entries();ticked=bool(self.checked)
+        sellable=[entry for entry in entries if entry[0]['blocked'] in ('','Equipped')];left=len(entries)-len(sellable)
+        if not sellable:self.hint.setText('Nothing here can be sold.' if entries else 'Nothing to make a sell post of.');return
+        if len(sellable)>self.POST_ITEMS:self.hint.setText(f'{len(sellable):,} items are too many for one sell post (at most {self.POST_ITEMS}). Narrow the search or tick the ones you want.');return
+        post=sell_post(sellable);search=re.sub(r'[<>:"/\\|?*\x00-\x1f]','',self.search.text()).strip(' .')[:60]
+        name=('Selected items' if ticked else search) or 'Items'
+        folder=Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DesktopLocation))/'Sell Posts'
+        try:
+            folder.mkdir(parents=True,exist_ok=True)
+            if not draw_sell_post(post).save(str(folder/(name+'.png'))):raise OSError('the picture could not be written')
+            (folder/(name+'.txt')).write_text('\n'.join(line for *_,line in post)+'\n','utf-8')
+        except OSError as exc:self.hint.setText('Could not save the sell post: '+str(exc));return
+        notes=[f'{len(post):,} item(s) saved as "{name}" (picture and text) in Desktop\\Sell Posts.']
+        if left:notes.append(f'{left:,} left out: not tradable.')
+        worn=[code for code,item,_,_ in post if item['equipped']]
+        if worn:notes.append('Still equipped: '+', '.join(worn)+'.')
+        if any(value is None for _,_,value,_ in post):notes.append('Some gold values are unknown until the next Scan.')
+        self.hint.setText(' '.join(notes))
+        try:os.startfile(folder)
+        except (OSError,AttributeError):pass
 
     def hide_checked(self):
         keys=[list(key) for key in dict.fromkeys(hidden_key(account,item) for account,_,_,item in self.checked.values())]
@@ -3859,6 +3968,7 @@ class InventoryPane(QWidget):
                 if hidden_key(group['account'],group['item']) in self.hidden:self.group_entries(group,counts)  # keeps the running numbers
                 else:keep.append(group)
             groups=keep
+        self.groups=groups;self.post_button.setEnabled(bool(groups or self.checked))
         rows=[];categories={};total=0;tokens=search_tokens(self.search.text())
         for group in groups:
             item=group['item'];total+=group['quantity'];label=self.host.account_label(group['account'])

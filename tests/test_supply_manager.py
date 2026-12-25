@@ -134,6 +134,37 @@ class Inventory(unittest.TestCase):
             files={'inv_Main One__Main One.tsv':self.snapshot('Main One','2026-12-23 10:00:00',line)}
             group,=supply_manager.inventory_groups(supply_manager.build_inventory(files,{'Main One':['Main One']}))
             self.assertEqual(group['value'],value);self.assertNotIn('284',' '.join(group['item']['details'])+group['item']['search']['all'])
+    def test_sell_post_is_sorted_coded_and_short(self):
+        files={'inv_Main One__Main One.tsv':self.snapshot('Main One','2026-12-23 10:00:00',
+            self.line(780,24,code=self.DEMON,name='Echovald Shield',rarity=2624)+'\t\t284',
+            self.line(781,24,code=self.DEMON,name='Bladed Shield',rarity=2624),self.line(782,24,code=self.DEMON,name='Bronze Shield',rarity=2624),
+            self.line(22269,9,250,code=self.DEMON,name='Birthday Cupcake',flags=0x80001))}
+        groups=supply_manager.inventory_groups(supply_manager.build_inventory(files,{'Main One':['Main One']}))
+        post=supply_manager.sell_post([(g['item'],g['quantity'],g['value']) for g in reversed(groups+groups[:1])])  # the cupcakes of two accounts
+        self.assertEqual(groups[0]['item']['name'],'Birthday Cupcake');self.assertEqual([line for *_,line in post],['B1: Birthday Cupcake x500','B2: Bladed Shield q9 tac -2 ws, +10 vs demons',
+            'B3: Bronze Shield q9 tac -2 ws, +10 vs demons','E1: Echovald Shield q9 tac -2 ws, +10 vs demons'])
+        tip=[''.join(text for text,_ in line) for line in supply_manager.tooltip_lines(post[3][1],post[3][2])]
+        self.assertEqual(tip,['Echovald Shield','Armor: 16 (Requires 9 Tactics)','Received physical damage -2 (while in a Stance)','Armor +10 (vs. Demons)','Value: 284 gold'])
+        self.assertEqual(len(supply_manager.tooltip_lines(post[0][1])),1)
+        short=supply_manager.short_mod
+        for text,expected in (('Healing Prayers +1 (20% chance while using skills)','+1 healing (20%)'),('Tactics +1 (20% chance while using skills)','+1 tac (20%)'),
+            ('Received physical damage -5 (Chance: 20%)','-5 (20%)'),('Health +45 (while Enchanted)','+45 we'),('Health +30','+30 hp'),
+            ('Damage +15% (while Health is above 50%)','+15% ^50'),('Energy +5','+5e'),('Holy Damage','Holy Damage')):self.assertEqual(short(text),expected)
+    def test_damage_type_belongs_to_the_damage_line(self):
+        code=lambda identifier,x,y:bytes((x,y,(identifier<<4)&255,identifier>>4)).hex().upper()
+        weapon=code(0x279,9,20)+code(0x27A,22,15);slashing,cold=[supply_manager.MOD_DAMAGE.index(k) if isinstance(supply_manager.MOD_DAMAGE,(tuple,list)) else next(i for i,n in supply_manager.MOD_DAMAGE.items() if n==k) for k in ('Slashing','Cold')]
+        def item(*kinds):
+            row=self.line(1,27,code=weapon+''.join(code(0x24B,0,k) for k in kinds),name='Long Sword',rarity=2624)
+            return supply_manager.inventory_groups(supply_manager.build_inventory({'inv_A__A.tsv':self.snapshot('A','2026-12-23 10:00:00',row)},{'A':['A']}))[0]['item']
+        attribute=supply_manager.item_stats(item())['requirement'][1]
+        for kinds,line,text in (((slashing,),'Slashing Dmg: 22-15',''),((slashing,cold),'Cold Dmg: 22-15',' cold dmg')):
+            tip=supply_manager.tooltip_lines(item(*kinds));self.assertEqual((len(tip),tip[1][0][0]),(2,line))
+            self.assertEqual(supply_manager.post_line('L1',item(*kinds)),'L1: Long Sword q9 '+attribute+text)
+    def test_staff_shows_base_energy_and_deathbane_names_undead(self):
+        code='000AC0A2'+'0B16A027'+'AF017000'+'00008000'+'00134022';row=self.line(1,26,code=code,name='Smiting Staff of Deathbane',rarity=2624)
+        item=supply_manager.inventory_groups(supply_manager.build_inventory({'inv_A__A.tsv':self.snapshot('A','2026-12-23 10:00:00',row)},{'A':['A']}))[0]['item']
+        tip=[''.join(text for text,_ in line) for line in supply_manager.tooltip_lines(item)]
+        self.assertEqual(tip[1:],['Damage: 11-22','Energy +10','Damage +19% (vs. Undead)'])
     def test_items_customized_for_their_holder_are_left_out(self):
         worn=lambda owner,name:self.line(1,4,code='',name=name,custom=1)+'\t'+owner
         files={'inv_Cinco__Cinco.tsv':self.snapshot('Cinco','2026-12-23 10:00:00',worn('Cinco',"Tenderfoot's Shoes"),worn('Taco','Taco Axe'),worn('','Old Boots')),
