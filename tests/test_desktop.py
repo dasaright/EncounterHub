@@ -1226,6 +1226,22 @@ class QtDesktop(unittest.TestCase):
         w.broker.call.assert_not_called()
         self.assertIn('No Ranger',w.tree.set(key,'status'))
 
+    def test_update_check_offers_a_bot_program_that_stayed_old(self):
+        import hashlib,hub,app_main,time
+        w=self.window;root=Path(self.temp.name)/'install';files={}
+        for name in ('app_main.py','hub.py','Launch Hub.vbs','Launch Hub.cmd','update.json','bot/Encounter ReBuilt/Encounter_ReBuilt.au3','bot/Encounter ReBuilt/Encounter_ReBuilt.exe'):
+            path=root/name.removeprefix('bot/');path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(b'x');files[name]=hashlib.sha256(b'x').hexdigest()
+        files['bot/Encounter ReBuilt/Encounter_ReBuilt.exe']='0'*64  # built on this PC: differs from the release, and that is fine
+        manifest=json.dumps({'format':1,'version':app_main.VERSION,'files':files}).encode()
+        def check():
+            w.busy_update=False
+            with patch.object(hub,'ROOT',root),patch.object(hub,'api',return_value={'object':{'sha':'c'}}),patch.object(hub,'remote_file',return_value=manifest):
+                w.check_update();deadline=time.monotonic()+10
+                while w.busy_update and time.monotonic()<deadline:self.app.processEvents();time.sleep(0.02)
+            return w.update_available
+        self.assertFalse(check());self.assertIn('up to date',w.notice.text())
+        (root/'Encounter ReBuilt'/app_main.BOT_OUTDATED).write_text('x');self.assertTrue(check());self.assertIn('Encounter_ReBuilt.exe',w.notice.text())
+
     def test_update_buttons_position_and_no_silent_install(self):
         self.assertLess(self.window.check_button.pos().y(),self.window.update_button.pos().y())
         self.assertFalse(self.window.update_button.isEnabled())

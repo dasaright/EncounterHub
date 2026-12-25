@@ -93,9 +93,45 @@ class Updates(unittest.TestCase):
 class Bundles(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.root=Path(self.temp.name);self.addCleanup(self.temp.cleanup)
-        self.payloads={'app_main.py':b'VERSION="new"\n','hub.py':b'HUB_BUNDLE_SUPPORT=True\n','qt_app.py':b'UI=True\n','qt_style.py':b'STYLE=True\n','supervisor.py':b'SUP=True\n','supply_manager.py':b'SUPPLY=True\n','bundle.json':b'{}','update.json':b'{}','bot/Encounter ReBuilt/Encounter_ReBuilt.au3':b'Source=True\n','bot/Encounter ReBuilt/Encounter_ReBuilt.exe':b'EXE'}
+        self.payloads={'app_main.py':b'VERSION="new"\n','hub.py':b'HUB_BUNDLE_SUPPORT=True\n','qt_app.py':b'UI=True\n','qt_style.py':b'STYLE=True\n','supervisor.py':b'SUP=True\n','supply_manager.py':b'SUPPLY=True\n','bundle.json':b'{}','update.json':b'{}','bot/Encounter ReBuilt/Encounter_ReBuilt.au3':b'Source=True\n','bot/Encounter ReBuilt/Encounter_ReBuilt.exe':b'MZ'+b'new'*50000}
         self.manifest={'format':1,'version':'new','files':{n:hashlib.sha256(b).hexdigest() for n,b in self.payloads.items()}}
         (self.root/'settings.json').write_text('KEEP')
+        # Neither the AutoIt nor the hub settings of the PC that runs the tests.
+        for patcher in (patch('app_main.find_aut2exe',return_value=None),patch.dict('os.environ',{'LOCALAPPDATA':str(self.root/'local')})):patcher.start();self.addCleanup(patcher.stop)
+        self.bot=self.root/'Encounter ReBuilt';self.exe=self.bot/'Encounter_ReBuilt.exe';self.released=self.payloads['bot/Encounter ReBuilt/Encounter_ReBuilt.exe']
+        self.hub_settings=self.root/'local'/'EncounterHub'/'settings.json';self.hub_settings.parent.mkdir(parents=True)
+    def old_bot(self):
+        self.bot.mkdir();self.exe.write_bytes(b'OLD');self.hub_settings.write_text(json.dumps({'bot_path':str(self.exe)}))
+    def compiler(self,output):
+        """An AutoIt that writes this program, or fails when it is None."""
+        def run(command,**kwargs):
+            if output:Path(command[4]).write_bytes(output)
+            return MagicMock(returncode=0 if output else 1,stdout='',stderr='')
+        for patcher in (patch('app_main.find_aut2exe',return_value=Path('Aut2Exe.exe')),patch('app_main.subprocess.run',side_effect=run)):patcher.start();self.addCleanup(patcher.stop)
+    def test_existing_bot_gets_the_released_program_without_autoit(self):
+        self.old_bot();(self.bot/'Encounter_ReBuilt.downloaded.exe').write_bytes(b'left by an older update')
+        self.assertIn('Installed the released bot program (AutoIt is not installed)',self.invoke());self.assertEqual(self.exe.read_bytes(),self.released)
+        self.assertEqual([p.name for p in self.bot.glob('*.exe')],['Encounter_ReBuilt.exe']);self.assertIn('is the released one',self.invoke())
+    def test_existing_bot_gets_the_released_program_when_rebuilding_fails(self):
+        self.old_bot();self.compiler(None)
+        self.assertIn('could not be rebuilt',self.invoke());self.assertEqual(self.exe.read_bytes(),self.released)
+    def test_rebuilt_program_is_preferred(self):
+        self.old_bot();built=b'MZ'+b'own'*50000;self.compiler(built)
+        self.assertIn('recompiled successfully',self.invoke());self.assertEqual(self.exe.read_bytes(),built)
+    def test_running_bot_keeps_its_program_and_the_new_one_is_staged(self):
+        import app_main
+        self.old_bot();real=app_main.os.replace
+        def replace(source,target):
+            if Path(target)==self.exe:raise PermissionError('in use')
+            return real(source,target)
+        with patch.object(app_main.os,'replace',side_effect=replace):self.assertIn('from the next bot start',self.invoke())
+        staged=self.bot/'Encounter_ReBuilt.updated.exe';self.assertEqual((self.exe.read_bytes(),staged.read_bytes()),(b'OLD',self.released))
+        self.assertEqual(json.loads(self.hub_settings.read_text())['bot_path'],str(staged))
+    def test_failed_bot_download_is_reported_and_offered_again(self):
+        import app_main
+        self.old_bot();name='bot/Encounter ReBuilt/Encounter_ReBuilt.exe';self.payloads[name]=b'<html>'
+        self.assertIn('still the OLD version',self.invoke());self.assertEqual(self.exe.read_bytes(),b'OLD');marker=self.bot/app_main.BOT_OUTDATED;self.assertTrue(marker.is_file())
+        self.payloads[name]=self.released;self.invoke();self.assertEqual(self.exe.read_bytes(),self.released);self.assertFalse(marker.exists())
     def invoke(self):
         import app_main
         def remote(name,commit):
@@ -108,7 +144,7 @@ class Bundles(unittest.TestCase):
         self.invoke()
         for name,data in self.payloads.items():
             relative=name[4:] if name.startswith('bot/') else name
-            if name.endswith('/Encounter_ReBuilt.exe'):relative='Encounter ReBuilt/Encounter_ReBuilt.downloaded.exe'
+            if name.endswith('/Encounter_ReBuilt.exe'):relative='Encounter ReBuilt/Encounter_ReBuilt.exe'
             self.assertEqual((self.root/relative).read_bytes(),data)
         self.assertEqual((self.root/'settings.json').read_text(),'KEEP')
         self.assertTrue((self.root/'Encounter ReBuilt'/'Encounter_ReBuilt.au3').is_file())
