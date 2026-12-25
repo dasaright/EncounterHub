@@ -5343,7 +5343,7 @@ Func Inv_CustomizedFor($a_p_Item)
 	Return StringRegExp($l_s_Name, "^[A-Za-z][A-Za-z' -]{1,18}$") ? $l_s_Name : ""
 EndFunc   ;==>Inv_CustomizedFor
 
-; bag, slot, model, type, rarity, quantity, extra id (dye), interaction flags, customized, equipped, mod struct, name, customized for
+; bag, slot, model, type, rarity, quantity, extra id (dye), interaction flags, customized, equipped, mod struct, name, customized for, gold value
 Func Inv_ItemLine($a_p_Item, $a_i_Bag, $a_i_Slot, $a_b_Equipped, ByRef $a_i_Budget)
 	Local $l_i_Model = Item_GetItemInfoByPtr($a_p_Item, "ModelID")
 	Local $l_i_Extra = Item_GetItemInfoByPtr($a_p_Item, "ExtraID")
@@ -5354,7 +5354,7 @@ Func Inv_ItemLine($a_p_Item, $a_i_Bag, $a_i_Slot, $a_b_Equipped, ByRef $a_i_Budg
 	Return $a_i_Bag & @TAB & $a_i_Slot & @TAB & $l_i_Model & @TAB & Item_GetItemInfoByPtr($a_p_Item, "ItemType") & @TAB & _
 		Item_GetItemInfoByPtr($a_p_Item, "Rarity") & @TAB & $l_i_Quantity & @TAB & $l_i_Extra & @TAB & $l_i_Flags & @TAB & _
 		(Item_GetItemInfoByPtr($a_p_Item, "Customized") <> 0 ? 1 : 0) & @TAB & ($a_b_Equipped ? 1 : 0) & @TAB & $l_s_Mod & @TAB & $l_s_Name & @TAB & _
-		Inv_CustomizedFor($a_p_Item) & @CRLF
+		Inv_CustomizedFor($a_p_Item) & @TAB & BitAND(Item_GetItemInfoByPtr($a_p_Item, "Value"), 0xFFFF) & @CRLF
 EndFunc   ;==>Inv_ItemLine
 
 Func Inv_BagLines($a_i_Bag, ByRef $a_i_Budget)

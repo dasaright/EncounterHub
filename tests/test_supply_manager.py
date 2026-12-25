@@ -128,6 +128,12 @@ class Inventory(unittest.TestCase):
         for query in ('Demon','demons','+10 demon','shield tactics 9','r9 demon','gold shield','vs. Demons'):self.assertEqual(found(query),['Echovald Shield'],query)
         self.assertEqual(found('Demon','mods'),['Echovald Shield']);self.assertEqual(found('Demon','names'),[])
         for query in ('+1 demon','r8 demon','charr'):self.assertEqual(found(query),[],query)
+    def test_gold_value_is_kept_but_not_shown(self):
+        shield=self.line(780,24,code=self.DEMON,name='Echovald Shield',rarity=2624)
+        for line,value in ((shield+'\t\t284',284),(shield+'\t',None),(shield,None)):  # new bot, bot before 2.15.0, oldest
+            files={'inv_Main One__Main One.tsv':self.snapshot('Main One','2026-12-23 10:00:00',line)}
+            group,=supply_manager.inventory_groups(supply_manager.build_inventory(files,{'Main One':['Main One']}))
+            self.assertEqual(group['value'],value);self.assertNotIn('284',' '.join(group['item']['details'])+group['item']['search']['all'])
     def test_items_customized_for_their_holder_are_left_out(self):
         worn=lambda owner,name:self.line(1,4,code='',name=name,custom=1)+'\t'+owner
         files={'inv_Cinco__Cinco.tsv':self.snapshot('Cinco','2026-12-23 10:00:00',worn('Cinco',"Tenderfoot's Shoes"),worn('Taco','Taco Axe'),worn('','Old Boots')),
