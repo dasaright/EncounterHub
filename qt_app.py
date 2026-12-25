@@ -5517,7 +5517,9 @@ class Desktop(QMainWindow):
                 for name,digest in manifest['files'].items():
                     if not isinstance(digest,str) or len(digest)!=64 or any(c not in '0123456789abcdef' for c in digest):
                         raise ValueError('Invalid SHA-256 in update manifest: '+name)
-                    if name.endswith('/Encounter_ReBuilt.exe'):continue  # Locally compiled AutoIt binaries are not byte-for-byte reproducible.
+                    if name.endswith('/Encounter_ReBuilt.exe'):  # Locally compiled AutoIt binaries are not byte-for-byte reproducible.
+                        if (app_root/'Encounter ReBuilt'/engine.BOT_OUTDATED).is_file():mismatches.append(name)
+                        continue
                     if name.startswith('bot/'):
                         relative=Path(name[len('bot/Encounter ReBuilt/'):])
                         candidates=(app_root/'Encounter ReBuilt'/relative, ROOT.parent/Path(name[4:]))

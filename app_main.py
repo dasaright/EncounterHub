@@ -13,7 +13,7 @@ import time
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
-VERSION = '2.16.0'
+VERSION = '2.16.1'
 
 
 def command_action(command, buttons):
@@ -43,6 +43,68 @@ def command_action(command, buttons):
             return None, 'Paused', True
         return None, 'Waiting for bot', False
     return command, 'Waiting for ' + command, False
+
+
+def find_aut2exe():
+    import shutil
+    candidates=[]
+    try:
+        import winreg
+        for hive,key in ((winreg.HKEY_LOCAL_MACHINE,r'SOFTWARE\AutoIt v3'),(winreg.HKEY_LOCAL_MACHINE,r'SOFTWARE\WOW6432Node\AutoIt v3'),(winreg.HKEY_CURRENT_USER,r'SOFTWARE\AutoIt v3')):
+            try:
+                with winreg.OpenKey(hive,key) as handle:
+                    install,_=winreg.QueryValueEx(handle,'InstallDir')
+                    candidates.append(Path(install)/'Aut2Exe'/'Aut2Exe.exe')
+            except OSError:pass
+    except ImportError:pass
+    candidates.extend((Path(os.environ.get('ProgramFiles(x86)',r'C:\Program Files (x86)'))/'AutoIt3'/'Aut2Exe'/'Aut2Exe.exe',
+                       Path(os.environ.get('ProgramFiles',r'C:\Program Files'))/'AutoIt3'/'Aut2Exe'/'Aut2Exe.exe'))
+    for candidate in candidates:
+        if candidate.is_file():return candidate
+    found=shutil.which('Aut2Exe.exe') or shutil.which('Aut2Exe')
+    return Path(found) if found else None
+
+
+BOT_OUTDATED='bot-outdated.txt'  # left beside the bot when an update could not bring its program up to date
+
+def refresh_bot(bot_root,digest,download):
+    """Bring the bot program in line with the source just installed: rebuild it here, or else use the released one.
+    Returns (program to start or None for the one used so far, what to tell the user)."""
+    import hashlib
+    exe=bot_root/'Encounter_ReBuilt.exe';staged=bot_root/'Encounter_ReBuilt.updated.exe';downloaded=bot_root/'Encounter_ReBuilt.downloaded.exe'
+    built=bot_root/'Encounter_ReBuilt.building.exe';marker=bot_root/BOT_OUTDATED
+    def released(path):return path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest()==digest
+    def install(source):
+        for target in (exe,staged):
+            try:os.replace(source,target)
+            except PermissionError:continue  # a running bot holds its program open
+            downloaded.unlink(missing_ok=True);marker.unlink(missing_ok=True);return target
+        raise OSError('running bots hold the bot program open')
+    def waits(target):return '' if target==exe else ' It is used from the next bot start on, because a running bot still has the previous one open.'
+    try:
+        compiler=find_aut2exe();reason='AutoIt is not installed'
+        if compiler:
+            reason='it could not be rebuilt on this PC'
+            try:
+                result=subprocess.run([str(compiler),'/in',str(bot_root/'Encounter_ReBuilt.au3'),'/out',str(built)],cwd=str(bot_root),capture_output=True,text=True,timeout=180)
+                if result.returncode==0 and built.is_file() and built.stat().st_size>100000:
+                    target=install(built);return target,'AutoIt bot recompiled successfully.'+waits(target)
+            except subprocess.TimeoutExpired:pass
+        # Without AutoIt or the GwAu3 library there is nothing to build with. The release carries the program built from this source.
+        if released(exe):
+            downloaded.unlink(missing_ok=True);marker.unlink(missing_ok=True);return exe,'The bot program is the released one.'
+        if not released(downloaded):  # an earlier update may have left an older one
+            payload=download()
+            if not payload.startswith(b'MZ') or len(payload)<100000:raise OSError('the downloaded bot program is damaged')
+            downloaded.write_bytes(payload)
+        target=install(downloaded);return target,'Installed the released bot program ('+reason+').'+waits(target)
+    except Exception as exc:
+        try:marker.write_text(str(exc),'utf-8')
+        except OSError:pass
+        return None,'WARNING: the bot program is still the OLD version ('+str(exc)+'). Check for Updates offers it again.'
+    finally:
+        try:built.unlink(missing_ok=True)
+        except OSError:pass
 
 
 def update_bundle(root=None, commit=None):
@@ -82,8 +144,7 @@ def update_bundle(root=None, commit=None):
         # The commit SHA pins every download to one immutable repository snapshot.
         # Manifest hashes are advisory: stale manifests must never strand an otherwise
         # valid update. Compare installed files against the actual downloaded bytes.
-        # The bundled EXE is only a fallback for fresh installs; existing installs
-        # recompile the updated AU3 source locally.
+        # refresh_bot() below rebuilds the bot of an existing install, or downloads the released EXE when it cannot.
         if name.endswith('/Encounter_ReBuilt.exe') and ((bot_root/'Encounter_ReBuilt.exe').is_file() or (app_root/'Encounter_ReBuilt.exe').is_file()):
             continue
         payload=remote_file(quote(source,safe='/'),commit)
@@ -139,48 +200,11 @@ def update_bundle(root=None, commit=None):
         stale=bot_root/'EncounterHub-main'
         if stale.is_dir():shutil.rmtree(stale)
 
-    def find_aut2exe():
-        candidates=[]
-        try:
-            import winreg
-            for hive,key in ((winreg.HKEY_LOCAL_MACHINE,r'SOFTWARE\AutoIt v3'),(winreg.HKEY_LOCAL_MACHINE,r'SOFTWARE\WOW6432Node\AutoIt v3'),(winreg.HKEY_CURRENT_USER,r'SOFTWARE\AutoIt v3')):
-                try:
-                    with winreg.OpenKey(hive,key) as handle:
-                        install,_=winreg.QueryValueEx(handle,'InstallDir')
-                        candidates.append(Path(install)/'Aut2Exe'/'Aut2Exe.exe')
-                except OSError:pass
-        except ImportError:pass
-        candidates.extend((Path(os.environ.get('ProgramFiles(x86)',r'C:\Program Files (x86)'))/'AutoIt3'/'Aut2Exe'/'Aut2Exe.exe',
-                           Path(os.environ.get('ProgramFiles',r'C:\Program Files'))/'AutoIt3'/'Aut2Exe'/'Aut2Exe.exe'))
-        for candidate in candidates:
-            if candidate.is_file():return candidate
-        found=shutil.which('Aut2Exe.exe') or shutil.which('Aut2Exe')
-        return Path(found) if found else None
-
-    bot_exe=bot_root/'Encounter_ReBuilt.exe';downloaded_exe=bot_root/'Encounter_ReBuilt.downloaded.exe';compiler=find_aut2exe();compile_note=''
-    if compiler:
-        temporary=bot_root/'Encounter_ReBuilt.updated.exe'
-        result=subprocess.run([str(compiler),'/in',str(bot_root/'Encounter_ReBuilt.au3'),'/out',str(temporary)],cwd=str(bot_root),capture_output=True,text=True,timeout=180)
-        if result.returncode==0 and temporary.is_file() and temporary.stat().st_size>100000:
-            try:
-                os.replace(temporary,bot_exe);downloaded_exe.unlink(missing_ok=True);compile_note='AutoIt bot recompiled successfully.'
-            except PermissionError:
-                bot_exe=bot_root/'Encounter_ReBuilt.updated.exe';os.replace(temporary,bot_exe);downloaded_exe.unlink(missing_ok=True);compile_note='AutoIt bot recompiled successfully and was staged because the previous bot instance still has its executable open.'
-        else:
-            temporary.unlink(missing_ok=True)
-            if downloaded_exe.exists():
-                try:os.replace(downloaded_exe,bot_exe)
-                except PermissionError:
-                    bot_exe=bot_root/'Encounter_ReBuilt.updated.exe';os.replace(downloaded_exe,bot_exe)
-            compile_note='AutoIt compiler was found but compilation failed; the included updated executable was retained. '+(result.stderr or result.stdout or '').strip()[-500:]
-    else:
-        if downloaded_exe.exists():
-            compile_note='AutoIt compiler was not found; the included updated executable is ready, but local recompilation was skipped.'
-        else:
-            compile_note='AutoIt compiler was not found; the existing bot executable was retained, but the updated AutoIt source has not been compiled.'
+    bot_exe,compile_note=refresh_bot(bot_root,manifest['files']['bot/Encounter ReBuilt/Encounter_ReBuilt.exe'],
+        lambda:remote_file(quote('Encounter ReBuilt - PUBLIC/Encounter_ReBuilt.exe',safe='/'),commit))
 
     settings_path=Path(os.environ.get('LOCALAPPDATA',str(Path.home())))/'EncounterHub'/'settings.json'
-    if settings_path.is_file():
+    if bot_exe and settings_path.is_file():
         try:
             settings=json.loads(settings_path.read_text('utf-8'))
             old_bot=Path(settings.get('bot_path','')).resolve() if settings.get('bot_path') else None
