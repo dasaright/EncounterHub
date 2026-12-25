@@ -666,7 +666,9 @@ def parse_inventory_file(text):
             numbers = [int(cell) for cell in cells[:10]]
         except ValueError:
             continue
-        rows.append(numbers + cells[10:12] + [cells[12] if len(cells) > 12 else ""])
+        # The last one is the merchant value in gold; None in snapshots of bots before 2.15.0.
+        rows.append(numbers + cells[10:12] + [cells[12] if len(cells) > 12 else "",
+                                              int(cells[13]) if len(cells) > 13 and cells[13].isdigit() else None])
     return {"who": head[2], "updated": head[3], "gold": int(head[4]) if head[4].isdigit() else 0, "rows": rows,
             "slots": int(head[5]) if len(head) > 5 and head[5].isdigit() else 0,
             "pack": int(head[6]) if len(head) > 6 and head[6].isdigit() else None}
@@ -704,7 +706,7 @@ def build_inventory(files, accounts):
 
 def describe_item(row):
     """Everything the tab shows and searches for one snapshot row (shared between equal rows: do not change it)."""
-    return _describe_item(tuple([0, 0] + list(row[2:])))
+    return _describe_item(tuple([0, 0] + list(row[2:13])))
 
 
 @lru_cache(maxsize=20000)
@@ -790,12 +792,12 @@ def inventory_groups(inventory, query="", scope="all", account=None):
                 if not matches_search(item, tokens, scope):
                     continue
                 if not item["stackable"]:
-                    groups.append({"account": key, "item": item, "quantity": item["quantity"], "places": [(who, item["quantity"])]})
+                    groups.append({"account": key, "item": item, "quantity": item["quantity"], "places": [(who, item["quantity"])], "value": row[13]})
                     continue
                 identity = (item["model"], item["extra"], item["code"], item["blocked"])
                 group = stacks.get(identity)
                 if group is None:
-                    group = stacks[identity] = {"account": key, "item": item, "quantity": 0, "places": {}}
+                    group = stacks[identity] = {"account": key, "item": item, "quantity": 0, "places": {}, "value": row[13]}
                     groups.append(group)
                 group["quantity"] += item["quantity"]
                 group["places"][who] = group["places"].get(who, 0) + item["quantity"]
