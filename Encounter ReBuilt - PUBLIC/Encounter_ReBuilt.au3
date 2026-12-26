@@ -601,7 +601,10 @@ Func Inventory($a_b_CleanUpInventory = False)
 	Local $l_i_MapID_Inventory
 
 	If $g_b_TravelGH Then
-		If Not Map_TravelGH() Then Return SetError(2, 0, False)
+		; Asking for the Guild Hall from inside it loads nothing and only waits for the 30 s timeout.
+		If Not (MapRetry_Enabled() And MapRetry_InGuildHall()) Then
+			If Not Map_TravelGH() Then Return SetError(2, 0, False)
+		EndIf
 		$l_i_MapID_Inventory = Map_GetMapID()
 	Else
 		$l_i_MapID_Inventory = Map_GetMapID()
@@ -613,7 +616,7 @@ Func Inventory($a_b_CleanUpInventory = False)
 
 	GoldCheck($l_i_MapID_Inventory)
 
-	If Not Pathing_GoMerchant($l_i_MapID_Inventory) Then Return SetError(3, 0, False)
+	If Not MapRetry_Walk("Pathing_GoMerchant", $l_i_MapID_Inventory, "Merchant") Then Return SetError(3, 0, False)
 
 	Local $l_ab_Bags = [UseBag(1), UseBag(2), UseBag(3), UseBag(4)]
 
@@ -827,15 +830,92 @@ EndFunc   ;==>PrepareHeroSkillbarsForQuest
 ; ===============================================================================================================================
 Func EnterQuest()
 	PrepareHeroSkillbarsForQuest()
-	If Not Pathing_GoHerald($GC_I_MAP_ID_OUTPOST) Then Return SetError(1, 0, False)
+	If Not MapRetry_Walk("Pathing_GoHerald", $GC_I_MAP_ID_OUTPOST, "Herald of Purity") Then Return SetError(1, 0, False)
 
 	GUICtrlSetState($g_i_CtrlID_CBX_Rendering, $GUI_DISABLE)
 	Local $l_b_DialogRet = AddOns_DialogLoad(0x84)
+	If Not $l_b_DialogRet Then $l_b_DialogRet = MapRetry_EnterQuest()
 	GUICtrlSetState($g_i_CtrlID_CBX_Rendering, $GUI_ENABLE)
 
 	Return $l_b_DialogRet
 EndFunc   ;==>EnterQuest
 #EndRegion QuestEntry
+
+#Region MapRetry
+; Right after a map load the character sometimes does not respond for a few seconds. The original routine then gave up after
+; about 2 s and restarted the game. As long as the client is still connected, these functions wait and try again first.
+; The original routine is kept: set MapRetry=0 under [General] in Config\settings.ini (read every time, no restart needed).
+Global Const $GC_I_MAPRETRY_ATTEMPTS = 3
+Global Const $GC_I_MAPRETRY_DELAY = 3000
+Global $g_b_MapRetry_GaveUp = False ; all attempts used up although the client is still connected
+
+Func MapRetry_Enabled()
+	Return IniRead($GC_S_SETTINGS_INI_PATH, "General", "MapRetry", "1") <> "0"
+EndFunc   ;==>MapRetry_Enabled
+
+; Guild halls are the only maps besides Kaineng Center with a merchant route.
+Func MapRetry_InGuildHall()
+	Local $l_i_MapID = Map_GetMapID()
+	If $l_i_MapID = $GC_I_MAP_ID_OUTPOST Or $l_i_MapID = $GC_I_MAP_ID_OUTPOST_EVENT Then Return False
+	If Map_GetInstanceInfo("IsLoading") Then Return False
+	Return MapExists($g_m_RouteTable, $l_i_MapID)
+EndFunc   ;==>MapRetry_InGuildHall
+
+; What the client looked like at a failure: 0 and 1 are healthy, any other status code is a lost connection.
+Func MapRetry_Status()
+	If Not ProcessExists($g_i_GWProcessId) Then Return "game closed"
+	Return "status code " & Core_GetStatusCode() & ", map " & Map_GetMapID()
+EndFunc   ;==>MapRetry_Status
+
+; Waits before the next attempt. False if trying again makes no sense: client lost, or the user wants the bot to stop.
+Func MapRetry_Wait($a_s_What, $a_i_Attempt)
+	AddOns_Out("[INFO] Retry " & $a_i_Attempt & "/" & $GC_I_MAPRETRY_ATTEMPTS & ": " & $a_s_What & " (" & MapRetry_Status() & ")")
+	Local $l_h_Timer = TimerInit()
+	Do
+		If $g_b_ForcePauseRequested Or Not AddOns_GWRunning() Then Return False
+		Sleep(100)
+	Until TimerDiff($l_h_Timer) >= $GC_I_MAPRETRY_DELAY
+	Return True
+EndFunc   ;==>MapRetry_Wait
+
+; Runs a Pathing_Go... function, again if needed. The map must stay the same between attempts.
+Func MapRetry_Walk($a_s_Func, $a_i_MapID, $a_s_Target)
+	$g_b_MapRetry_GaveUp = False
+	If Call($a_s_Func, $a_i_MapID) Then Return True
+	If Not MapRetry_Enabled() Then Return False
+
+	Local $l_i_StartMap = Map_GetMapID()
+	For $i = 1 To $GC_I_MAPRETRY_ATTEMPTS
+		If Not MapRetry_Wait("walk to " & $a_s_Target, $i) Then Return False
+		If Map_GetMapID() <> $l_i_StartMap Then Return False
+		If Call($a_s_Func, $a_i_MapID) Then
+			AddOns_Out("[INFO] Retry worked: reached " & $a_s_Target)
+			Return True
+		EndIf
+	Next
+	$g_b_MapRetry_GaveUp = True
+	Return False
+EndFunc   ;==>MapRetry_Walk
+
+; Called when the quest dialog loaded nothing within its timeout.
+Func MapRetry_EnterQuest()
+	If Not MapRetry_Enabled() Then Return False
+
+	For $i = 1 To $GC_I_MAPRETRY_ATTEMPTS
+		If Not MapRetry_Wait("enter the quest", $i) Then Return False
+		If Map_GetMapID() <> $GC_I_MAP_ID_EXPLORABLE Then
+			If Map_GetInstanceInfo("IsLoading") Then ContinueLoop
+			If Not Pathing_GoHerald($GC_I_MAP_ID_OUTPOST) Then ContinueLoop
+			If Not AddOns_DialogLoad(0x84) Then ContinueLoop
+		ElseIf Map_GetInstanceInfo("IsLoading") Then
+			ContinueLoop
+		EndIf
+		AddOns_Out("[INFO] Retry worked: entered the quest")
+		Return True
+	Next
+	Return False
+EndFunc   ;==>MapRetry_EnterQuest
+#EndRegion MapRetry
 
 #Region FightPreparation
 ; #FUNCTION# ====================================================================================================================
@@ -2436,8 +2516,11 @@ EndFunc
 Func Quest18()
     AddOns_PurgeHook()
 
+    $g_b_MapRetry_GaveUp = False
     If Not HeartbeatStep("Inventory", "Inventory") Then
         If Quest18_ForcePauseReturn() Then Return True
+        ; Connected but not moving after every attempt: restart the game instead of trying forever.
+        If $g_b_MapRetry_GaveUp And $g_b_Heartbeat Then FailHeartbeat("Inventory → Merchant not reachable")
         Return SetError(1, 0, False)
     EndIf
     If Quest18_ForcePauseReturn() Then Return True
@@ -3432,6 +3515,7 @@ Func FailHeartbeat($a_s_Where)
 	$g_b_BotInitialized = False
     $g_b_Heartbeat = False
 
+    AddOns_Out("[INFO] Client at failure: " & MapRetry_Status())
     AddOns_Out("[ERR] Heartbeat failure at: " & $a_s_Where)
 	GUI_SetBotState($GC_I_BOTSTATE_ERROR)
     DisableWinEventHook()
