@@ -1915,8 +1915,8 @@ End Sub
     except (OSError,subprocess.TimeoutExpired):pass
 
 
-COLUMNS=('check','account','character','farm','status','command','render','ontop','pause','resume','trade','stop','launch','buycons','automatic','manual','storage','res_scrolls','cons')
-CAPTIONS=('Select','Account','Character','Farm','Bot Status','Command','Disable Rendering','Always on Top','Pause','Resume','Trade','Stop','Launch','Buy Cons','Automatically Craft','Manually Craft','Put in Storage','Res Scrolls','Cons')
+COLUMNS=('check','account','character','farm','status','command','render','pause','resume','trade','stop','launch','automatic')
+CAPTIONS=('Select','Account','Character','Farm','Bot Status','Command','Disable Rendering','Pause','Resume','Trade','Stop','Launch','Automatically Craft')
 FLEXIBLE=('character','status','command')
 # Farm routines the bot can run. The bot reads each character's farm from Config\farms.ini.
 FARMS=('Ministerial','Fiber','Vaettir','Kournans','ConsCrafter')
@@ -2279,8 +2279,8 @@ class FarmOptionsDialog(QDialog):
         """The standalone ConsCrafter's Market panel: checked consumables are crafted one at a time, top first."""
         craft=self.options['ConsCrafter'];page=QWidget();layout=QVBoxLayout(page)
         note=QLabel('Crafts at Embark Beach: the checked consumables one at a time, top first (drag to reorder), each until '
-                    'its profit per 250 stack falls below the minimum, a trader runs out, or its limit is reached. Pause, Trade Mode '
-                    'and Buy Cons finish the current step, craft what was bought and store everything first. Jadeite Summoning '
+                    'its profit per 250 stack falls below the minimum, a trader runs out, or its limit is reached. Pause and Trade '
+                    'Mode finish the current step, craft what was bought and store everything first. Jadeite Summoning '
                     'Stones also need Jadeite Shards and Monstrous Eyes from Argus, 1 platinum and 1 skill point each; they are '
                     'crafted by Alaris in The Deep (a Passage Scroll to the Deep is bought from Magi Ket for each trip).')
         note.setWordWrap(True);layout.addWidget(note)
@@ -2885,7 +2885,7 @@ class InventoryQueue:
 
     TAKE_SECONDS=60
     def unanswered(self,job):
-        """How long the bot has let the job file lie. One that is alive but busy (Buy Cons) keeps touching it (Inv_AbortTick)."""
+        """How long the bot has let the job file lie. One that is alive but busy (automatic crafting) keeps touching it (Inv_AbortTick)."""
         try:return time.time()-max(job.get('started',0),self.file(job).stat().st_mtime)
         except OSError:return 0  # taken
 
@@ -4197,8 +4197,6 @@ class Desktop(QMainWindow):
     step=engine.Hub.step
     monitor=engine.Hub.monitor
     sync_options=engine.Hub.sync_options
-    sync_storage=engine.Hub.sync_storage
-    sync_supply_counts=engine.Hub.sync_supply_counts
     report=engine.Hub.report
     command=engine.Hub.command
     stop=engine.Hub.stop
@@ -4212,7 +4210,7 @@ class Desktop(QMainWindow):
         self.setWindowTitle('Encounter Hub '+engine.VERSION);self.resize(1400,640);self.setMinimumSize(900,460)
         self.closing=False;self.restarting=False;self.busy_update=False;self.update_available=False;self.update_commit=None
         self.native=engine.Native() if sys.platform=='win32' else None
-        self.sessions={};self.retired=[];self.checked=set();self.rows={};self.row_widgets={};self.paused_accounts=set();self.buy_cons_pending=set();self.market_checked_at=0.0;self.market_mtime=None
+        self.sessions={};self.retired=[];self.checked=set();self.rows={};self.row_widgets={};self.paused_accounts=set();self.market_checked_at=0.0;self.market_mtime=None
         self.monitor_events=queue.Queue();self.requests=queue.Queue();self.monitor_stop=threading.Event();self.events=queue.Queue()
         self.data=Path(os.environ.get('LOCALAPPDATA',str(Path.home())))/'EncounterHub';self.data.mkdir(parents=True,exist_ok=True)
         self.settings_path=self.data/'settings.json'
@@ -4248,7 +4246,7 @@ class Desktop(QMainWindow):
         self.resizing_columns=False
         saved=self.settings.get('column_widths',{})
         self.custom_columns=bool(saved)
-        defaults=(60,120,200,125,210,245,150,140,82,82,82,82,82,105,155,145,125,110,75)
+        defaults=(60,120,200,125,210,245,150,82,82,82,82,82,155)
         self.resizing_columns=True
         for index,key in enumerate(COLUMNS):
             width=saved.get(key,defaults[index]) if isinstance(saved,dict) else defaults[index]
@@ -4459,20 +4457,19 @@ class Desktop(QMainWindow):
         self.notice.setText('Supply Manager settings saved to the selected bot folder.')
 
     def save_account_profile(self,name,mode,profile):
-        if mode not in ('automatic_profile','manual_profile') or profile not in PROFILES:return
+        if mode!='automatic_profile' or profile not in PROFILES:return
         record=self.account_supply_profiles.setdefault(name,{})
         record[mode]=profile
         self.save()
         self.write_supply_ini()
-        self.notice.setText(self.account_label(name)+' — '+('Automatically Craft' if mode=='automatic_profile' else 'Manually Craft')+': '+profile)
+        self.notice.setText(self.account_label(name)+' — Automatically Craft: '+profile)
 
     def write_supply_ini(self):
         import configparser
         cfg=normalize_config(self.settings.get('supply',{}))
         ini=configparser.ConfigParser(interpolation=None)
         ini['Supply']={'AutomaticEnabled':str(cfg['automatic_enabled']).lower(),
-            'BankGoldThreshold':str(cfg['bank_gold_threshold']),
-            'MinimumEctoSellPrice':str(cfg['minimum_ecto_sell_price'])}
+            'BankGoldThreshold':str(cfg['bank_gold_threshold'])}
         ini['Fiber']={'CraftScrolls':str(cfg['fiber_craft_scrolls']).lower(),
             'Threshold':str(cfg['fiber_scroll_threshold']),
             'GoldReserve':str(cfg['fiber_gold_reserve'])}
@@ -4496,8 +4493,7 @@ class Desktop(QMainWindow):
             profiles=self.account_supply_profiles.get(key,{})
             for character in names:
                 ini['Character:'+character]={
-                    'AutomaticProfile':profiles.get('automatic_profile') if profiles.get('automatic_profile') in PROFILES else 'Res Scrolls',
-                    'ManualProfile':profiles.get('manual_profile') if profiles.get('manual_profile') in PROFILES else 'Res Scrolls'}
+                    'AutomaticProfile':profiles.get('automatic_profile') if profiles.get('automatic_profile') in PROFILES else 'Res Scrolls'}
         folder=self.supply_config_folder()
         temp=folder/'supply.ini.tmp'
         with temp.open('w',encoding='utf-8') as handle:ini.write(handle)
@@ -4508,41 +4504,17 @@ class Desktop(QMainWindow):
         import re
         return re.sub(r'[^A-Za-z0-9 _-]','_',name)
 
-    def request_supply_purchase(self,name):
+    def update_farm_lock(self,name):
+        """The farm is fixed while that account's bot is running."""
+        farm=self.row_widgets.get(name,{}).get('farm')
+        if farm is None:return
         session=self.sessions.get(name)
-        if not session or session['stopping'] or session['process'].poll() is not None:
-            self.notice.setText('Launch '+self.account_label(name)+' before using Buy Cons.')
-            return
-        folder=self.supply_config_folder()
-        key=self.supply_file_key(self.session_character(name))
-        request=folder/('supply.manual.'+key+'.request')
-        running=folder/('supply.manual.'+key+'.running')
-        if request.exists() or running.exists():
-            self.notice.setText('A Buy Cons request is already pending for '+self.account_label(name)+'.')
-            return
-        temporary=request.with_suffix(request.suffix+'.tmp')
-        temporary.write_text('manual',encoding='ascii')
-        os.replace(temporary,request)
-        self.buy_cons_pending.add(name)
-        self.update_buycons_button(name)
-        self.notice.setText('Buy Cons priority request sent for '+self.session_character(name)+'. The bot will interrupt at its next safe checkpoint and travel to Embark.')
-
-    def update_buycons_button(self,name):
-        widgets=self.row_widgets.get(name,{})
-        button=widgets.get('buycons')
-        if button is None:return
-        session=self.sessions.get(name)
-        active=bool(session and not session['stopping'] and session['process'].poll() is None)
-        enabled=active and name not in self.buy_cons_pending
-        button.setEnabled(enabled)
-        button.setText('Queued' if name in self.buy_cons_pending else 'Buy Cons')
-        # The farm is fixed while that account's bot is running.
-        if 'farm' in widgets:widgets['farm'].setEnabled(not active)
+        farm.setEnabled(not (session and not session['stopping'] and session['process'].poll() is None))
 
     def minimum_column(self,index):
         if COLUMNS[index]=='character':return 150
         if COLUMNS[index] in ('status','command'):return 100
-        if COLUMNS[index] in ('automatic','manual'):return 145
+        if COLUMNS[index]=='automatic':return 145
         if COLUMNS[index]=='account':return 110
         if COLUMNS[index]=='farm':return 120
         return max(60,self.fontMetrics().horizontalAdvance(CAPTIONS[index])+24)
@@ -4707,7 +4679,7 @@ class Desktop(QMainWindow):
             s=self.sessions[name];s['stopping']=True
             self.requests.put(('stop',name,s,None))
             self.tree.set(name,'status','Stopping bot first...')
-            self.paused_accounts.discard(name);self.update_buycons_button(name)
+            self.paused_accounts.discard(name);self.update_farm_lock(name)
         label=lambda n:self.tree.set(n,'character') or self.account_label(n)
         return 200,{'stopping':[label(n) for n in stopping],'not_running':[label(n) for n in names if n not in running]}
 
@@ -4748,7 +4720,7 @@ class Desktop(QMainWindow):
         except Exception as exc:self.remote_job={};self.notice.setText('Remote follow-up failed: '+str(exc))
 
     # ----- Remote window: another PC shows this hub and drives it (EncounterHub.exe --remote) ------------------------
-    REMOTE_ROW_ACTIONS=('pause','resume','trade','stop','launch','buycons')
+    REMOTE_ROW_ACTIONS=('pause','resume','trade','stop','launch')
     REMOTE_COMMANDS=('Pause','Force Pause','Resume','Trade Mode','Open Lockboxes')
 
     def remote_state(self):
@@ -4760,15 +4732,14 @@ class Desktop(QMainWindow):
             widgets=self.row_widgets.get(key,{})
             row={'key':key,'label':self.account_label(key),'running':self.account_busy(key),'checked':key in self.checked,
                  'character_text':self.tree.set(key,'character')}
-            for column in ('status','command','storage','res_scrolls','cons'):row[column]=self.tree.set(key,column)
-            for column in ('character','farm','automatic','manual'):
+            for column in ('status','command'):row[column]=self.tree.set(key,column)
+            for column in ('character','farm','automatic'):
                 combo=widgets.get(column)
                 if combo is not None:
                     row[column]={'value':combo.currentText(),'items':[combo.itemText(i) for i in range(combo.count())],
                                  'enabled':combo.isEnabled(),'tip':combo.toolTip()}
-            for column in ('render','ontop'):
-                box=widgets.get(column)
-                if box is not None:row[column]={'checked':box.isChecked(),'enabled':box.isEnabled()}
+            box=widgets.get('render')
+            if box is not None:row['render']={'checked':box.isChecked(),'enabled':box.isEnabled()}
             for column in self.REMOTE_ROW_ACTIONS:
                 button=widgets.get(column)
                 if button is not None:row[column]={'text':button.text(),'enabled':button.isEnabled()}
@@ -4793,7 +4764,7 @@ class Desktop(QMainWindow):
     def remote_set_combo(self,key,column,value):
         """Pick a row dropdown value as if clicked here; the dropdown's own handler saves it."""
         combo=self.row_widgets.get(key,{}).get(column)
-        if column not in ('character','farm','automatic','manual') or combo is None or combo.findText(str(value))<0:return False
+        if column not in ('character','farm','automatic') or combo is None or combo.findText(str(value))<0:return False
         if not combo.isEnabled():
             self.notice.setText(self.account_label(key)+': that setting is locked while the bot runs.');return False
         combo.setCurrentText(str(value));return True
@@ -4850,7 +4821,7 @@ class Desktop(QMainWindow):
             if not is_row(name) or key not in self.REMOTE_ROW_ACTIONS:return False
             self.row_action(name,key);return True
         def checkbox(name,key,checked):
-            if not is_row(name) or key not in ('render','ontop'):return False
+            if not is_row(name) or key!='render':return False
             self.checkbox(name,key,bool(checked));return True
         def saved(function,*kinds):
             def run(*args):
@@ -5340,7 +5311,7 @@ class Desktop(QMainWindow):
     def add_row(self,name):
         if name in self.rows:return
         row=self.table.rowCount();self.table.insertRow(row);self.rows[name]=row
-        self.tree.set(name,'status','Ready');self.tree.set(name,'storage','—');self.tree.set(name,'res_scrolls','—');self.tree.set(name,'cons','—')
+        self.tree.set(name,'status','Ready')
         record=self.account_record(name)
         widgets={}
         account=QLineEdit(record.get('label') or name);account.setFrame(False);account.setToolTip('Account name (click to rename)')
@@ -5352,29 +5323,27 @@ class Desktop(QMainWindow):
         farm=QComboBox();farm.addItems(FARMS);farm.setCurrentText(record['farm'])
         farm.currentTextChanged.connect(lambda value,k=name:self.change_farm(k,value))
         self.table.setCellWidget(row,COLUMNS.index('farm'),farm);widgets['farm']=farm
-        for key in ('check','render','ontop'):
+        for key in ('check','render'):
             checkbox=QCheckBox();holder=QWidget();layout=QHBoxLayout(holder);layout.setContentsMargins(4,0,4,0);layout.setAlignment(Qt.AlignmentFlag.AlignCenter);layout.addWidget(checkbox)
             self.table.setCellWidget(row,COLUMNS.index(key),holder);widgets[key]=checkbox
             checkbox.setChecked(name in self.checked if key=='check' else False);checkbox.setEnabled(key=='check')
             checkbox.clicked.connect(lambda checked,k=key,n=name:self.checkbox(n,k,checked))
-        for key in ('pause','resume','trade','stop','launch','buycons'):
-            button=QPushButton('Buy Cons' if key=='buycons' else key.title());button.setMinimumWidth(58);self.table.setCellWidget(row,COLUMNS.index(key),button);widgets[key]=button
+        for key in ('pause','resume','trade','stop','launch'):
+            button=QPushButton(key.title());button.setMinimumWidth(58);self.table.setCellWidget(row,COLUMNS.index(key),button);widgets[key]=button
             button.clicked.connect(lambda checked=False,k=key,n=name:self.row_action(n,k))
         profiles=self.account_supply_profiles.get(name,{})
-        for key,setting in (('automatic','automatic_profile'),('manual','manual_profile')):
-            combo=QComboBox();combo.addItems(PROFILES)
-            combo.setCurrentText(profiles.get(setting,'Res Scrolls') if profiles.get(setting,'Res Scrolls') in PROFILES else 'Res Scrolls')
-            combo.currentTextChanged.connect(lambda value,n=name,k=setting:self.save_account_profile(n,k,value))
-            self.table.setCellWidget(row,COLUMNS.index(key),combo);widgets[key]=combo
+        combo=QComboBox();combo.addItems(PROFILES)
+        combo.setCurrentText(profiles.get('automatic_profile') if profiles.get('automatic_profile') in PROFILES else 'Res Scrolls')
+        combo.currentTextChanged.connect(lambda value,n=name:self.save_account_profile(n,'automatic_profile',value))
+        self.table.setCellWidget(row,COLUMNS.index('automatic'),combo);widgets['automatic']=combo
         self.row_widgets[name]=widgets
         self.refresh_character(name)
-        self.update_buycons_button(name)
+        self.update_farm_lock(name)
 
     def row_action(self,name,key):
         if key=='launch':self.launch([name])
-        elif key=='buycons':self.request_supply_purchase(name)
         elif key=='stop':
-            self.paused_accounts.discard(name);self.update_buycons_button(name);self.stop([name])
+            self.paused_accounts.discard(name);self.update_farm_lock(name);self.stop([name])
         elif key=='pause':
             button=self.row_widgets.get(name,{}).get('pause')
             self.command('Force Pause' if button and button.text()=='Force pause now' else 'Pause',[name])
@@ -5409,7 +5378,7 @@ class Desktop(QMainWindow):
         record=self.broker.call('launch',exe=str(self.exe.resolve()),character=character)
         fresh=self.session(RemoteProcess(self.broker,record['identifier'],record['pid']),'select',character)
         s.clear();s.update(fresh)
-        self.tree.set(name,'pid',record['pid']);self.tree.set(name,'command','');self.update_buycons_button(name)
+        self.tree.set(name,'pid',record['pid']);self.tree.set(name,'command','');self.update_farm_lock(name)
 
     def reconnect(self):
         for record in self.broker.call('snapshot'):
@@ -5430,14 +5399,14 @@ class Desktop(QMainWindow):
                     self.refresh_character(name);self.save()
             self.sessions[name]=self.session(RemoteProcess(self.broker,record['identifier'],record['pid']),'wait',character)
             self.sessions[name]['deadline']=time.monotonic()+300
-            self.update_buycons_button(name)
+            self.update_farm_lock(name)
             self.tree.set(name,'status','Reconnected to active owned session');self.tree.set(name,'pid',record['pid'])
 
     def launch(self,names=None):
         # Qt clicked passes a bool: interpret it as bulk launch.
         if isinstance(names,bool):names=None
         for name in self.selected() if names is None else names:
-            self.paused_accounts.discard(name);self.update_buycons_button(name)
+            self.paused_accounts.discard(name);self.update_farm_lock(name)
             s=self.sessions.get(name)
             if s and (s['stopping'] or s['process'].members()):continue
             farm=self.account_record(name)['farm'];character=self.row_character(name)
@@ -5447,15 +5416,15 @@ class Desktop(QMainWindow):
                 self.write_farms_ini()
                 record=self.broker.call('launch',exe=str(self.exe.resolve()),character=character)
                 self.sessions[name]=self.session(RemoteProcess(self.broker,record['identifier'],record['pid']),'select',character)
-                self.update_buycons_button(name)
-                self.tree.set(name,'status','Opening bot...');self.tree.set(name,'storage','—');self.tree.set(name,'res_scrolls','—');self.tree.set(name,'cons','—');self.tree.set(name,'command','');self.tree.set(name,'pid',record['pid'])
+                self.update_farm_lock(name)
+                self.tree.set(name,'status','Opening bot...');self.tree.set(name,'command','');self.tree.set(name,'pid',record['pid'])
             except OSError as exc:self.tree.set(name,'status',str(exc))
 
     def stop(self,names=None):
         if isinstance(names,bool):names=None
         targets=self.selected() if names is None else names
         for name in targets:
-            self.paused_accounts.discard(name);self.update_buycons_button(name)
+            self.paused_accounts.discard(name);self.update_farm_lock(name)
         return engine.Hub.stop(self,names)
 
     def refresh_market_prices(self):
@@ -5484,10 +5453,11 @@ class Desktop(QMainWindow):
             while True:
                 name,column,value=self.monitor_events.get_nowait()
                 if name not in self.rows:continue
-                if column in ('render','ontop'):
+                if column in ('ontop','_ontop_enabled'):continue  # the bot window's own checkbox; not shown here
+                if column=='render':
                     widget=self.row_widgets[name][column]
                     with QSignalBlocker(widget):widget.setChecked(value=='1')
-                elif column in ('_render_enabled','_ontop_enabled'):self.row_widgets[name][column[1:-8]].setEnabled(bool(value))
+                elif column=='_render_enabled':self.row_widgets[name]['render'].setEnabled(bool(value))
                 else:
                     self.tree.set(name,column,value)
                     if column=='command':
@@ -5499,14 +5469,8 @@ class Desktop(QMainWindow):
                                 pause_button.setText('Pause')
                         if value in ('Paused','In Trade Mode','Opening lockboxes'):self.paused_accounts.add(name)  # not farming: a job must not start that
                         elif value in ('Running','Resumed','Command timed out'):self.paused_accounts.discard(name)
-                        self.update_buycons_button(name)
+                        self.update_farm_lock(name)
         except queue.Empty:pass
-        for name in tuple(self.buy_cons_pending):
-            key=self.supply_file_key(self.session_character(name));folder=self.exe.parent/'Config'
-            if not (folder/('supply.manual.'+key+'.request')).exists() and not (folder/('supply.manual.'+key+'.running')).exists():
-                self.buy_cons_pending.discard(name)
-                self.update_buycons_button(name)
-                self.notice.setText('Manual supply routine finished for '+self.session_character(name)+'.')
         try:
             while True:
                 kind,value=self.events.get_nowait()
@@ -5823,7 +5787,7 @@ class RemoteDesktop(QMainWindow):
         header=self.table.horizontalHeader();header.setMinimumSectionSize(60)
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive);header.setStretchLastSection(False)
         saved=config.get('column_widths',{});self.custom_columns=bool(saved);self.resizing_columns=True
-        defaults=(60,120,200,125,210,245,150,140,82,82,82,82,82,105,155,145,125,110,75)
+        defaults=(60,120,200,125,210,245,150,82,82,82,82,82,155)
         for index,key in enumerate(COLUMNS):
             width=saved.get(key,defaults[index]) if isinstance(saved,dict) else defaults[index]
             header.resizeSection(index,max(self.minimum_column(index),int(width)))
@@ -5935,32 +5899,32 @@ class RemoteDesktop(QMainWindow):
         account=QLineEdit(data.get('label') or key);account.setFrame(False);account.setToolTip('Account name (click to rename)')
         account.editingFinished.connect(lambda k=key,w=account:self.rename(k,w.text()))
         self.table.setCellWidget(row,COLUMNS.index('account'),account);widgets['account']=account
-        for column in ('character','farm','automatic','manual'):
+        for column in ('character','farm','automatic'):
             combo=QComboBox();combo.currentTextChanged.connect(lambda value,k=key,c=column:self.combo_changed(k,c,value))
             self.table.setCellWidget(row,COLUMNS.index(column),combo);widgets[column]=combo
-        for column in ('check','render','ontop'):
+        for column in ('check','render'):
             checkbox=QCheckBox();holder=QWidget();layout=QHBoxLayout(holder);layout.setContentsMargins(4,0,4,0)
             layout.setAlignment(Qt.AlignmentFlag.AlignCenter);layout.addWidget(checkbox)
             self.table.setCellWidget(row,COLUMNS.index(column),holder);widgets[column]=checkbox
             checkbox.clicked.connect(lambda checked,c=column,k=key:self.checkbox(k,c,checked))
         widgets['check'].setChecked(key in self.checked)
         for column in Desktop.REMOTE_ROW_ACTIONS:
-            button=QPushButton('Buy Cons' if column=='buycons' else column.title());button.setMinimumWidth(58)
+            button=QPushButton(column.title());button.setMinimumWidth(58)
             self.table.setCellWidget(row,COLUMNS.index(column),button);widgets[column]=button
             button.clicked.connect(lambda checked=False,c=column,k=key:self.row_action(k,c))
-        for column in ('status','command','storage','res_scrolls','cons'):self.table.setItem(row,COLUMNS.index(column),QTableWidgetItem(''))
+        for column in ('status','command'):self.table.setItem(row,COLUMNS.index(column),QTableWidgetItem(''))
         self.row_widgets[key]=widgets
 
     def update_row(self,data):
         key=data['key'];widgets=self.row_widgets.get(key)
         if widgets is None:return
         row=self.rows[key]
-        for column in ('status','command','storage','res_scrolls','cons'):
+        for column in ('status','command'):
             item=self.table.item(row,COLUMNS.index(column))
             if item and item.text()!=str(data.get(column,'')):item.setText(str(data.get(column,'')));item.setToolTip(item.text() if column in ('status','command') else '')
         account=widgets['account']
         if not account.hasFocus() and account.text()!=data.get('label'):account.setText(data.get('label') or key)
-        for column in ('character','farm','automatic','manual'):
+        for column in ('character','farm','automatic'):
             combo=widgets[column];info=data.get(column) or {}
             if combo.view().isVisible():continue  # the user has this list open
             items=info.get('items') or ([data['character_text']] if column=='character' and data.get('character_text') else [])
@@ -5968,10 +5932,9 @@ class RemoteDesktop(QMainWindow):
                 if [combo.itemText(i) for i in range(combo.count())]!=items:combo.clear();combo.addItems(items)
                 if info.get('value') is not None and combo.currentText()!=info['value']:combo.setCurrentText(info['value'])
             self.enable(combo,info.get('enabled',False));combo.setToolTip(info.get('tip',''))
-        for column in ('render','ontop'):
-            box=widgets[column];info=data.get(column) or {}
-            with QSignalBlocker(box):box.setChecked(bool(info.get('checked')))
-            self.enable(box,info.get('enabled',False))
+        box=widgets['render'];info=data.get('render') or {}
+        with QSignalBlocker(box):box.setChecked(bool(info.get('checked')))
+        self.enable(box,info.get('enabled',False))
         for column in Desktop.REMOTE_ROW_ACTIONS:
             button=widgets[column];info=data.get(column) or {}
             if info.get('text') and button.text()!=info['text']:button.setText(info['text'])

@@ -24,18 +24,6 @@ EndFunc
 Func Supply_CharacterFileKey()
     Return StringRegExpReplace(Supply_CharacterName(), "[^A-Za-z0-9 _-]", "_")
 EndFunc
-Func Supply_RequestPath()
-    Return @ScriptDir & "\Config\supply.manual." & Supply_CharacterFileKey() & ".request"
-EndFunc
-Func Supply_RunningPath()
-    Return @ScriptDir & "\Config\supply.manual." & Supply_CharacterFileKey() & ".running"
-EndFunc
-Func Supply_ManualRequestPending()
-    Return FileExists(Supply_RequestPath())
-EndFunc
-; Known Embark Beach NPC positions (same coordinates used by gw-suite and BotsHub).
-; Name decoding is asynchronous and can time out, so these positions are used to
-; walk to the NPC first and as a fallback when the name lookup comes back empty.
 Func Supply_NPCCoords($name, ByRef $x, ByRef $y)
     Switch $name
         Case "Shad" ; basic material trader
@@ -417,31 +405,6 @@ EndFunc
 Func Supply_TraderBuy()
     ; Core_Enqueue has no return value; success is confirmed by the inventory count.
     Core_Enqueue($g_p_TraderBuy,4)
-    Return True
-EndFunc
-Func Supply_ManualConsetOK()
-    If Not Supply_Talk("Shad") Then Return False
-    Local $dust=Supply_QuoteBuy($GC_I_MODELID_DUST),$feathers=Supply_QuoteBuy($GC_I_MODELID_FEATHERS)
-    Local $bones=Supply_QuoteBuy($GC_I_MODELID_BONES),$iron=Supply_QuoteBuy($GC_I_MODELID_IRON)
-    If $dust<=0 Or $feathers<=0 Or $bones<=0 Or $iron<=0 Then Return False
-    Local $items=Item_GetInventoryArray(),$ectoID=0
-    For $i=0 To UBound($items,$UBOUND_ROWS)-1
-        If $items[$i][$GC_I_INVENTORY_MODELID]=$GC_I_MODELID_GLOB_OF_ECTOPLASM Then
-            $ectoID=$items[$i][$GC_I_INVENTORY_ITEMID]
-            ExitLoop
-        EndIf
-    Next
-    If $ectoID=0 Then
-        AddOns_Out("[SUPPLY] No ectos to sell; crafting Full Conset from carried and bank gold")
-        Return True
-    EndIf
-    If Not Supply_Talk("Argus") Then Return False
-    Local $ecto=Supply_QuoteSell($ectoID)
-    Supply_PublishPrices($bones,0,$dust,$feathers,$iron,$ecto)
-    Local $cost=10*$dust+5*$feathers+5*$bones+10*$iron+750
-    ; Buy Cons exists to turn surplus gold into consumables and keep farming, so it crafts even at a "loss";
-    ; the estimate is only logged. (The ConsCrafter farm has its own profit gate.)
-    AddOns_Out("[SUPPLY] Full Conset estimate "&$cost&"g vs ecto "&$ecto&"g; crafting regardless of profit")
     Return True
 EndFunc
 ; ---------------------------------------------------------------------------------------------
@@ -1145,7 +1108,8 @@ Func Supply_CleanInventory()
     If $stored<>"" Then AddOns_Out("[SUPPLY] Stored in storage: "&StringTrimRight($stored,2))
     If $left<>"" Then AddOns_Out("[SUPPLY] Could not store (storage full?): "&StringTrimRight($left,2))
 EndFunc
-Func Supply_Run($manual)
+; Automatic replenishment: spends the gold above the trigger on the account's profile.
+Func Supply_Run()
     If $g_b_SupplyBusy Then Return False
     $g_b_SupplyBusy=True
     Local $oldState=$g_i_BotState
@@ -1160,35 +1124,16 @@ Func Supply_Run($manual)
     EndIf
     Sleep(1000)
     Local $profileSection="Character:"&Supply_CharacterName()
-    Local $profile=IniRead(Supply_ConfigPath(),$profileSection,$manual ? "ManualProfile" : "AutomaticProfile","Res Scrolls")
-    
-    If $manual Then
-        Local $min=Number(IniRead(Supply_ConfigPath(),"Supply","MinimumEctoSellPrice","0"))
-        If $profile<>"Full Conset" Or Supply_ManualConsetOK() Then
-            If Supply_SellEctos($min) Then
-                If Not Supply_Produce($profile) Then $l_b_SupplySuccess=False
-                ; Sales can be blocked when carried and bank gold are both full; buying
-                ; materials frees room, so try the remaining ectos once more.
-                If Supply_Count($GC_I_MODELID_GLOB_OF_ECTOPLASM)>0 Then Supply_SellEctos($min)
-            Else
-                $l_b_SupplySuccess=False
-                AddOns_Out("[SUPPLY] Routine stopped: required merchant interaction failed")
-            EndIf
-        Else
-            $l_b_SupplySuccess=False
-            AddOns_Out("[SUPPLY] Routine stopped: Full Conset price check failed or required NPC was unavailable")
-        EndIf
+    Local $profile=IniRead(Supply_ConfigPath(),$profileSection,"AutomaticProfile","Res Scrolls")
+    Local $threshold=Supply_GoldThreshold()
+    Local $total=Supply_TotalGold()
+    If $total>=$threshold Then
+        AddOns_Out("[SUPPLY] Gold "&$total&"g (bank + carried) reached the "&$threshold&"g trigger; running "&$profile)
+        Supply_KeepGold()
+        If Not Supply_Produce($profile) Then $l_b_SupplySuccess=False
     Else
-        Local $threshold=Supply_GoldThreshold()
-        Local $total=Supply_TotalGold()
-        If $total>=$threshold Then
-            AddOns_Out("[SUPPLY] Gold "&$total&"g (bank + carried) reached the "&$threshold&"g trigger; running "&$profile)
-            Supply_KeepGold()
-            If Not Supply_Produce($profile) Then $l_b_SupplySuccess=False
-        Else
-            $l_b_SupplySuccess=False
-            AddOns_Out("[SUPPLY] Automatic production skipped: gold "&$total&"g (bank + carried) is below threshold "&$threshold&"g")
-        EndIf
+        $l_b_SupplySuccess=False
+        AddOns_Out("[SUPPLY] Automatic production skipped: gold "&$total&"g (bank + carried) is below threshold "&$threshold&"g")
     EndIf
     ; Leave the bags clean before farming resumes, whether or not production succeeded.
     Supply_CleanInventory()
@@ -1201,23 +1146,12 @@ Func Supply_Run($manual)
     $g_b_SupplyBusy=False
     Return $l_b_SupplySuccess
 EndFunc
-Func Supply_CheckManualRequest()
-    If $g_b_SupplyBusy Then Return False
-    Local $request=Supply_RequestPath(),$running=Supply_RunningPath()
-    If Not FileExists($request) Then Return False
-    ; Atomic rename lets the Hub know the routine has started and prevents duplicate pickup.
-    If Not FileMove($request,$running,1) Then Return False
-    Supply_Run(True)
-    FileDelete($running)
-    Return True
-EndFunc
 Func Supply_CheckRequests()
     If $g_b_SupplyBusy Then Return
-    If Supply_CheckManualRequest() Then Return
     If StringLower(IniRead(Supply_ConfigPath(),"Supply","AutomaticEnabled","false"))="true" _
-    And Supply_TotalGold()>=Supply_GoldThreshold() Then Supply_Run(False)
+    And Supply_TotalGold()>=Supply_GoldThreshold() Then Supply_Run()
 EndFunc
-; The global Buy Cons trigger compares bank + carried gold with the hub's gold threshold.
+; The automatic trigger compares bank + carried gold with the hub's gold threshold.
 Func Supply_TotalGold()
     Return Item_GetInventoryInfo("GoldCharacter")+Item_GetInventoryInfo("GoldStorage")
 EndFunc
@@ -1253,7 +1187,7 @@ EndFunc
 	ended) for the traders to restock and runs again; otherwise it goes idle after the run. With FarmWhileWaiting on
 	it farms Ministerial until then, with the same character; the Ministerial run in progress is finished first.
 	The next run's time is kept in Log\craftnext_<character>.ini for the hub, and for a bot relaunched by an inventory job.
-	A pause (Pause, Force Pause, Trade Mode, Buy Cons) works like ConsCrafter's Stop: the current step finishes,
+	A pause (Pause, Force Pause, Trade Mode) works like ConsCrafter's Stop: the current step finishes,
 	what was bought is crafted, everything is stored, then the bot pauses.
 
 	Config\supply.ini (written by Encounter Hub):
@@ -1329,7 +1263,7 @@ EndFunc
 
 ; A pause of any kind ends crafting the way ConsCrafter's Stop button does.
 Func Craft_Stopping()
-	$g_b_SupplyStop = $g_b_PauseRequested Or $g_b_ForcePauseRequested Or Supply_ManualRequestPending()
+	$g_b_SupplyStop = $g_b_PauseRequested Or $g_b_ForcePauseRequested
 	Return $g_b_SupplyStop
 EndFunc
 
@@ -1375,7 +1309,7 @@ Func Craft_Main()
 		If Not Craft_SettingOn("CheckHourly", True) Then
 			$g_h_Craft_NextRun = 0
 		ElseIf TimerDiff($g_h_Craft_NextRun) < $g_i_Craft_WaitMs Then
-			; Short naps so Pause, Trade Mode and Buy Cons are picked up within a second.
+			; Short naps so Pause and Trade Mode are picked up within a second.
 			Local $l_h_Nap = TimerInit()
 			While TimerDiff($l_h_Nap) < 15000 And TimerDiff($g_h_Craft_NextRun) < $g_i_Craft_WaitMs
 				If Craft_Stopping() Then Return True

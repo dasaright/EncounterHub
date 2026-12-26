@@ -51,8 +51,6 @@ DEFAULT_CONFIG = {
     "automatic_enabled": False,
     "bank_gold_threshold": 800000,
     "automatic_profile": "Res Scrolls",
-    "manual_profile": "Res Scrolls",
-    "minimum_ecto_sell_price": 0,
     "ecto_price": 0,
     "ectos_per_armbrace": 35.0,
     # Trader prices are entered as the price for one purchase batch of 10.
@@ -99,12 +97,10 @@ def normalize_config(config=None):
             elif key in config:
                 result[key] = config[key]
     result["bank_gold_threshold"] = max(0, int(result["bank_gold_threshold"]))
-    result["minimum_ecto_sell_price"] = max(0, int(result["minimum_ecto_sell_price"]))
     result["ecto_price"] = max(0, int(result["ecto_price"]))
     result["ectos_per_armbrace"] = max(0.01, float(result["ectos_per_armbrace"]))
-    for key in ("automatic_profile", "manual_profile"):
-        if result[key] not in PROFILES:
-            result[key] = "Res Scrolls"
+    if result["automatic_profile"] not in PROFILES:
+        result["automatic_profile"] = "Res Scrolls"
     result["automatic_enabled"] = bool(result["automatic_enabled"])
     result["market_updated"] = str(result["market_updated"] or "")
     result["market_source"] = str(result["market_source"] or "")
@@ -223,20 +219,8 @@ def armbrace_equivalent(gold_cost, ecto_price, ectos_per_armbrace):
     return gold_cost / (ecto_price * ectos_per_armbrace)
 
 
-def meets_manual_conset_value_limit(config):
-    """Whether a Full Conset costs at most 80% of one ecto. Informational only: Buy Cons crafts regardless."""
-    cfg = normalize_config(config)
-    if cfg["ecto_price"] <= 0:
-        return False
-    return full_conset_cost(cfg) <= cfg["ecto_price"] * 0.80
-
-
-def may_sell_ectoplasm(current_sell_price, minimum_sell_price):
-    return int(current_sell_price) > 0 and int(current_sell_price) >= int(minimum_sell_price)
-
-
 def automatic_replenishment_due(total_gold, threshold):
-    """The global Buy Cons trigger: bank + carried gold at or above the hub threshold."""
+    """The automatic replenishment trigger: bank + carried gold at or above the hub threshold."""
     return int(total_gold) >= int(threshold)
 
 
@@ -274,8 +258,8 @@ if QDialog is not None:
             root = QVBoxLayout(self)
 
             intro = QLabel(
-                "Configure the global Buy Cons settings that every farm works around, plus market prices. "
-                "Choose each account's automatic and manual crafting profiles on the main Hub."
+                "Automatic replenishment for every farm except ConsCrafter, plus market prices. "
+                "Choose what each account crafts under Automatically Craft on the main Hub."
             )
             intro.setWordWrap(True)
             root.addWidget(intro)
@@ -286,16 +270,11 @@ if QDialog is not None:
             self.bank_threshold.setRange(0, 2_000_000_000)
             self.bank_threshold.setGroupSeparatorShown(True)
             self.bank_threshold.setValue(self.config["bank_gold_threshold"])
-            self.min_ecto = QSpinBox()
-            self.min_ecto.setRange(0, 2_000_000_000)
-            self.min_ecto.setGroupSeparatorShown(True)
-            self.min_ecto.setValue(self.config["minimum_ecto_sell_price"])
             self.auto_enabled = QComboBox()
             self.auto_enabled.addItem("Disabled", False)
             self.auto_enabled.addItem("Enabled", True)
             self.auto_enabled.setCurrentIndex(1 if self.config["automatic_enabled"] else 0)
             form.addRow("Gold trigger (bank + carried)", self.bank_threshold)
-            form.addRow("Minimum ectoplasm sale price", self.min_ecto)
             form.addRow("Automatic replenishment", self.auto_enabled)
             root.addWidget(settings_box)
 
@@ -346,7 +325,7 @@ if QDialog is not None:
             root.addWidget(costs_box)
 
             self.status = QLabel(
-                "When enabled, every farm checks bank + carried gold after each run; at the trigger it pauses, "
+                "When enabled, every farm except ConsCrafter checks bank + carried gold after each run; at the trigger it pauses, "
                 "runs the account's Automatically Craft profile until the gold is spent, then resumes. "
                 "Fiber Res Scroll crafting is set in Farm Options."
             )
@@ -372,7 +351,6 @@ if QDialog is not None:
             return normalize_config({
                 "automatic_enabled": self.auto_enabled.currentData(),
                 "bank_gold_threshold": self.bank_threshold.value(),
-                "minimum_ecto_sell_price": self.min_ecto.value(),
                 "ecto_price": self.ecto_price.value(),
                 "ectos_per_armbrace": self.arm_rate.value(),
                 "material_prices_per_10": {
@@ -410,8 +388,8 @@ if QDialog is not None:
             if ecto <= 0:
                 verdict = "Enter an ecto price to compare the Full Conset cost with an ecto."
             else:
-                verdict = (f"Full Conset costs {total / ecto:.0%} of an ecto. Buy Cons crafts the selected consumables "
-                           "regardless of profit, to turn surplus gold into consumables.")
+                verdict = (f"Full Conset costs {total / ecto:.0%} of an ecto. Automatic replenishment crafts "
+                           "the chosen consumables regardless of profit, to turn surplus gold into consumables.")
             self.economy_label.setText(verdict)
 
         def save_settings(self):

@@ -5664,7 +5664,7 @@ Func Inv_HoldTick()
 		If Not StringInStr(FileRead(Inv_JobPath()), "after" & @TAB & "hold") Then Return
 		$g_b_InvHeld = True
 	EndIf
-	If $g_i_BotState = $GC_I_BOTSTATE_IDLE And Not $g_b_ResumeRequested And Not Supply_ManualRequestPending() Then
+	If $g_i_BotState = $GC_I_BOTSTATE_IDLE And Not $g_b_ResumeRequested Then
 		If FileExists(Inv_JobPath()) And AddOns_GWRunning() Then Inv_RunJobAtStart()
 		If Not AddOns_GWRunning() Then $g_b_Heartbeat = False ; the main loop starts the game again
 		If $g_b_InvHeld Or Not $g_b_Heartbeat Then Return

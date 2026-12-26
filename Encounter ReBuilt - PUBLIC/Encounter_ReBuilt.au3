@@ -2496,10 +2496,6 @@ EndFunc   ;==>CalculateFoeCount
 ; Related........: AddOns_GetIsDead, Party_GetPartyContextInfo
 ; ===============================================================================================================================
 Func CanContinue()
-    If Supply_ManualRequestPending() Then
-        $g_b_ForcePauseRequested=True
-        $g_b_PauseRequested=False
-    EndIf
     If $g_b_ForcePauseRequested Then Return False
     Local $l_b_IsDead = AddOns_GetIsDead($g_p_Player)
     If @error Then Return False
@@ -2532,11 +2528,6 @@ EndFunc   ;==>CanContinue
 ;                  HeartbeatStep, HeartbeatTravel, PickUpLoot, PrepareToFight, RunToStairs, Spike, WaitForFoes
 ; ===============================================================================================================================
 Func Quest18_ForcePauseReturn()
-    If Supply_ManualRequestPending() Then
-        If Not $g_b_ForcePauseRequested Then AddOns_Out("[SUPPLY] Priority Buy Cons request detected; interrupting the current run")
-        $g_b_ForcePauseRequested=True
-        $g_b_PauseRequested=False
-    EndIf
     If Not $g_b_ForcePauseRequested Then Return False
     ; Force pause is an immediate stop, not a request to travel or finish the run.
     ; The main loop will settle in IDLE after the current heartbeat/action returns.
@@ -2781,10 +2772,6 @@ Func OpenLockboxes()
     EndIf
 
     While True
-        If Supply_ManualRequestPending() Then
-            OpenLockboxCleanup()
-            Return True
-        EndIf
         Local $l_i_InvItemCount = AddOns_GetInventoryItemCountbyModelID($GC_I_MODELID_IMPERIAL_GUARD_LOCKBOX)
         If $l_i_InvItemCount <= 0 Then
             Local $l_i_StgItemCount = AddOns_GetStorageItemCountbyModelID($GC_I_MODELID_IMPERIAL_GUARD_LOCKBOX)
@@ -2814,10 +2801,6 @@ Func OpenLockboxes()
             Local $l_i_Qty = $l_av2_InvArray[$i][$GC_I_INVENTORY_QUANTITY]
 
             For $j = 1 To $l_i_Qty
-                If Supply_ManualRequestPending() Then
-                    OpenLockboxCleanup()
-                    Return True
-                EndIf
                 If Not GUI_BotIsOpening() Or $g_b_ResumeRequested Then
                     OpenLockboxCleanup()
                     Return True
@@ -3125,7 +3108,6 @@ Func AutoTrade()
 
     Do
 		If Not IsAlive("AutoTrade") Then Return SetError(1, 0, False)
-        If Supply_ManualRequestPending() Then Return TradeCleanup($l_m_TradeSet)
         If Not GUI_BotIsTrading() Or $g_b_ResumeRequested Then Return TradeCleanup($l_m_TradeSet)
         Inv_SyncTraders() ; traders registered during the session
         Sleep(250)
@@ -3139,10 +3121,6 @@ Func AutoTrade()
 
     While $l_i_ItemsOffered < 7
 		If Not IsAlive("AutoTrade") Then Return SetError(1, 0, False)
-        If Supply_ManualRequestPending() Then
-            Trade_CancelTrade()
-            Return TradeCleanup($l_m_TradeSet)
-        EndIf
         If Not GUI_BotIsTrading() Or $g_b_ResumeRequested Then
             Trade_CancelTrade()
             Return TradeCleanup($l_m_TradeSet)
@@ -3944,13 +3922,6 @@ Func Main()
         ; Stored items Discord asked to delete go at the first outpost visit.
         StoreNotify_ProcessDeletes()
 
-        ; A manual Buy Cons request has absolute priority over auto-trade leave and other routines.
-        If Supply_CheckManualRequest() Then
-            $g_b_ForcePauseRequested=False
-            $g_b_PauseRequested=False
-            ContinueLoop
-        EndIf
-
         If $g_b_AutoTradeLeave Then
 			$g_b_AutoTradeLeave = False
             LeaveTradeSpot()
@@ -3972,12 +3943,6 @@ Func Main()
 					Case Else
 						Quest18()
 				EndSwitch
-                ; Manual supply requests outrank normal pause handling and automatic supply checks.
-                If Supply_CheckManualRequest() Then
-                    $g_b_ForcePauseRequested=False
-                    $g_b_PauseRequested=False
-                    ContinueLoop
-                EndIf
 				If $g_b_ForcePauseRequested Then
 					$g_b_ForcePauseRequested = False
 					$g_b_PauseRequested = False
@@ -3986,12 +3951,8 @@ Func Main()
 					ContinueLoop
 				EndIf
 				GUI_UpdateStatistics()
-				; ConsCrafter spends gold on materials by design, so the automatic Buy Cons gold trigger stays off for it.
-				If Farm_Chosen() = "ConsCrafter" Then
-					Supply_CheckManualRequest()
-				Else
-					Supply_CheckRequests()
-				EndIf
+				; ConsCrafter spends gold on materials by design, so the automatic gold trigger stays off for it.
+				If Farm_Chosen() <> "ConsCrafter" Then Supply_CheckRequests()
 				If $g_b_PauseRequested Then
 				    $g_b_PauseRequested = False
 				    GUI_SetBotState($GC_I_BOTSTATE_IDLE)
@@ -4000,7 +3961,6 @@ Func Main()
 
             Case $GC_I_BOTSTATE_OPEN
                 OpenLockboxes()
-                If Supply_CheckManualRequest() Then ContinueLoop
                 If $g_b_ResumeRequested Then
                     $g_b_ResumeRequested = False
                     GUI_SetBotState($GC_I_BOTSTATE_RUN)
@@ -4010,7 +3970,6 @@ Func Main()
 
             Case $GC_I_BOTSTATE_TRADE
                 AutoTrade()
-                If Supply_CheckManualRequest() Then ContinueLoop
                 If $g_b_ResumeRequested Then
                     $g_b_ResumeRequested = False
                     GUI_SetBotState($GC_I_BOTSTATE_RUN)
@@ -4020,7 +3979,6 @@ Func Main()
 
             Case $GC_I_BOTSTATE_IDLE
 				; Idle
-                Supply_CheckManualRequest()
                 If $g_b_ResumeRequested Then
                     $g_b_ResumeRequested = False
                     GUI_SetBotState($GC_I_BOTSTATE_RUN)
