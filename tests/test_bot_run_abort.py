@@ -140,6 +140,15 @@ Say($g_b_Heartbeat & FileExists(Inv_JobPath()))
     def test_buying_consumables_is_not_broken_off(self):
         self.assertEqual(self.run_bot('$g_b_SupplyBusy = True\nJob("farm")\nSay(Inv_RunSleep(1500))\n'), ['False'])
 
+    def test_a_busy_bot_shows_that_it_is_coming(self):
+        self.assertEqual(self.run_bot('''
+$g_b_SupplyBusy = True
+Job("farm")
+FileSetTime(Inv_JobPath(), "20200101000000")
+Sleep(1200)
+Say(StringLeft(FileGetTime(Inv_JobPath(), 0, 1), 4) > 2020)
+'''), ['True'])
+
     def test_stopping_on_the_way_to_the_quest_does_not_close_the_game(self):
         self.assertEqual(self.run_bot('''
 $Entered = False
@@ -160,6 +169,13 @@ class RunLoopTests(unittest.TestCase):
             for i, line in enumerate(lines[:-2]):
                 if line.startswith('AddOns_MoveTo('):
                     self.assertEqual(lines[i + 1], 'If $g_b_InvRunAborted Then Return', (name, line))
+
+    def test_every_job_leaves_the_explorable_area_first(self):
+        code = func(ADDONS, 'Inv_RunJobAtStart')
+        leave = code.index('Map_GetInstanceInfo("IsExplorable")')
+        self.assertLess(leave, code.index('AddOns_RndTravel($GC_I_MAP_ID_OUTPOST)'))
+        for job in ('Inv_RunScan(', 'Inv_RunDelete(', 'Inv_RunMove(', 'Inv_RunReceive(', 'Inv_RunTrade(', 'Inv_Snapshot('):
+            self.assertLess(leave, code.index(job))
 
     def test_the_main_loop_takes_the_job_before_anything_else(self):
         loop = func(MAIN, 'Main').split('While True', 1)[1]
