@@ -362,6 +362,32 @@ class Inventory(unittest.TestCase):
         kind=next(iter(stock['b','B']));left=supply_manager.request_stock(inventory,reserved={('b','B',*kind[:3]):300})['Slice of Pumpkin Pie'];self.assertEqual(count(left)['b','B'],3)
         hidden={('a',28436,0,'')};self.assertEqual(set(supply_manager.request_stock(inventory,hidden)['Slice of Pumpkin Pie']),{('b','B')})
         self.assertEqual(supply_manager.trading_characters([{'who':'Mule'},{'who':'@storage'},{'who':'A'}],'A'),['A','Mule']);self.assertEqual(supply_manager.trading_characters([{'who':'@storage'}],'A'),['A'])
+    def test_an_amount_comes_from_the_fewest_characters_and_trades(self):
+        sm=supply_manager;chest=sm.INVENTORY_STORAGE;bases={'a':'A','b':'B'};pick=lambda places,n,used=None:sm.spread_amount({w:[250]*c for w,c in places.items()},n*250,bases,used)
+        places={('a','A'):2,('a',chest):3,('a','Mule'):8,('b','B'):5,('b','Pack'):4}
+        self.assertEqual(sum(pick(places,5).values()),1250);self.assertEqual(len({w[0] for w in pick(places,5)}),1)
+        self.assertEqual(pick(places,8),{('a','Mule'):2000});self.assertEqual({w[1] for w in pick(places,11)},{'Mule',chest})  # the chest goes along with any character
+        self.assertEqual(pick(places,4,{('b','Pack'):2}),{('b','Pack'):1000})  # trades something else anyway
+        self.assertEqual(pick(places,99),{w:c*250 for w,c in places.items()})
+        # Two characters either way: 7 + 5 stacks are two trades, 8 + 4 would be three.
+        self.assertEqual(sorted(pick({('a','A'):8,('b','B'):8},12).values()),[1250,1750])
+        self.assertEqual(sm.spread_amount({('a','A'):[250,43],('b','B'):[30]},280,bases),{('a','A'):280})
+    def test_a_picked_amount_is_never_worse_than_trying_everything(self):
+        import itertools,random
+        sm=supply_manager;rnd=random.Random(5);bases={'a':'A','b':'B'};tried=0
+        def cost(taken,used):
+            load=sm.trade_load([(*w,-(-q//250)) for w,q in taken.items()],bases);trades=lambda n:-(-n//sm.TRADE_SLOTS)
+            return sum(w not in used for w in load),sum(trades(used.get(w,0)+n)-trades(used.get(w,0)) for w,n in load.items())
+        while tried<40:
+            places={(a,w):rnd.choice((0,1,2,8)) for a in 'ab' for w in (sm.INVENTORY_STORAGE,bases[a],'Mule')};places={w:n for w,n in places.items() if n}
+            options=list(itertools.product(*[range(n+1) for n in places.values()]))
+            if len(options)>2500 or sum(places.values())<2:continue
+            tried+=1;n=rnd.randint(1,sum(places.values())-1);used=rnd.choice(({},{('a','Mule'):3}));taken=sm.spread_amount({w:[250]*c for w,c in places.items()},n*250,bases,used)
+            self.assertEqual(sum(taken.values()),n*250)
+            self.assertEqual(cost(taken,used),min(cost({w:x*250 for w,x in zip(places,o) if x},used) for o in options if sum(o)==n),(places,n,used))
+    def test_stacks_are_for_white_consumables_gems_tomes_and_materials(self):
+        item=lambda category,rarity='White',stackable=True:{'category':category,'rarity':rarity,'stackable':stackable,'model':1}
+        self.assertEqual([supply_manager.by_stacks(i) for i in (item('Consumables'),item('Consumables','Gold'),item('DoA Gems','Gold'),item('Tomes'),item('Materials'),item(''),item('Materials',stackable=False))],[True,False,True,True,True,False,False])
     def test_turtle_stones_are_counted_one_by_one(self):
         sm=supply_manager;row=lambda n,slot,name='Jadeite Summoning Stone',model=30966:self.line(model,9,n,name=name,flags=0x80001,slot=slot);name='Jadeite Summoning Stone'
         files={'inv_A___storage.tsv':self.snapshot('@storage','2026-12-23 10:00:00',row(50,1),row(8,2),row(249,3,'Golden Egg',22752)),'inv_A__A.tsv':self.snapshot('A','2026-12-23 10:00:00',row(3,1))}
