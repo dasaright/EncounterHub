@@ -3651,6 +3651,9 @@ class InventoryPane(QWidget):
         for label,value in (('Everything','all'),('Names','names'),('Mods','mods')):self.scope.addItem(label,value)
         filters.addWidget(self.scope)
         self.account=QComboBox();self.account.setMinimumWidth(130);filters.addWidget(self.account)
+        self.expand_button=QPushButton('Expand All');self.expand_button.setToolTip('Open every row of this list');self.expand_button.clicked.connect(lambda:self.open_all(True))
+        self.collapse_button=QPushButton('Collapse All');self.collapse_button.setToolTip('Close every row of this list');self.collapse_button.clicked.connect(lambda:self.open_all(False))
+        filters.addWidget(self.expand_button);filters.addWidget(self.collapse_button)
         commands=QHBoxLayout();stored.addLayout(commands)
         self.trade_button=QPushButton('Trade');self.trade_button.setToolTip('Put the ticked items into the Trade pane');self.trade_button.clicked.connect(self.trade_checked)
         self.delete_button=QPushButton('Delete');self.delete_button.setToolTip('Destroy the ticked items in the game (asks first)');self.delete_button.clicked.connect(self.delete_checked)
@@ -4018,6 +4021,16 @@ class InventoryPane(QWidget):
         if item.data(0,self.CATEGORY):return item.data(0,self.CATEGORY)
         places=self.places_of(item)
         return (places[0][0],places[0][3]['model'],places[0][3]['extra'],places[0][3]['code']) if places else None
+
+    def open_all(self,on):
+        """Expand All / Collapse All of the Stored list; it stays that way when the list is drawn again."""
+        def keys(row):
+            found={self.row_key(row)} if row.childCount() else set()
+            for i in range(row.childCount()):found|=keys(row.child(i))
+            return found
+        tree=self.stored;self.expanded=keys(tree.invisibleRootItem())-{None} if on else set()
+        with QSignalBlocker(tree):tree.expandAll() if on else tree.collapseAll()  # one redraw of the amount fields, not one per row
+        self.mark_checked()
 
     def refresh_stored(self):
         self.debounce.stop();self.show_free();account=self.account.currentData()
