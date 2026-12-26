@@ -614,6 +614,7 @@ Func Inventory($a_b_CleanUpInventory = False)
 		EndIf
 	EndIf
 
+	If $g_b_InvRunAborted Then Return True
 	GoldCheck($l_i_MapID_Inventory)
 
 	If Not MapRetry_Walk("Pathing_GoMerchant", $l_i_MapID_Inventory, "Merchant") Then Return SetError(3, 0, False)
@@ -623,13 +624,16 @@ Func Inventory($a_b_CleanUpInventory = False)
 	AddOns_Out("[INFO] Identifying items in inventory")
 	AddOns_IdentifyInventory($l_ab_Bags[0], $l_ab_Bags[1], $l_ab_Bags[2], $l_ab_Bags[3])
 
+	If $g_b_InvRunAborted Then Return True
 	AddOns_Out("[INFO] Selling items in inventory")
 	AddOns_SellInventory($l_ab_Bags[0], $l_ab_Bags[1], $l_ab_Bags[2], $l_ab_Bags[3])
 
+	If $g_b_InvRunAborted Then Return True
 	DepositItems($l_ab_Bags[0], $l_ab_Bags[1], $l_ab_Bags[2], $l_ab_Bags[3])
 
 	GUI_UpdateStatistics()
 
+	If $g_b_InvRunAborted Then Return True
 	Other_PingSleep(500)
 
 	If $a_b_CleanUpInventory Then
@@ -998,53 +1002,54 @@ Func PrepareToFight()
 	Skill_UseHeroSkill(2, 6) ; Earth Ele - "Fall Back!"
 	CommandStartingPositions()
 	AddOns_MoveTo(-6232, -5392)
+	If $g_b_InvRunAborted Then Return
 	Ui_SetHeroBehavior(5, 1) ; SoS - Fight
 
 	; First Trapper spot
 	Skill_UseHeroSkill(3, 7) ; Trapper - Serpent's Quickness
-	Sleep(500)
+	If Inv_RunSleep(500) Then Return
 	Skill_UseHeroSkill(3, 3) ; Trapper - Dust Trap
 	Skill_UseHeroSkill(5, 1) ; SoS - SoS
 	Skill_UseHeroSkill(6, 1, $GC_I_HERO_ID_3) ; BiP Resto - BiP - Trapper
-	Sleep(2500)
+	If Inv_RunSleep(2500) Then Return
 	Skill_UseHeroSkill(3, 1) ; Trapper - Spike Trap
 	Skill_UseHeroSkill(5, 6) ; SoS - Agony
 	Skill_UseHeroSkill(6, 1, $GC_I_HERO_ID_5) ; BiP Resto - BiP - SoS
-	Sleep(2500)
+	If Inv_RunSleep(2500) Then Return
 	Skill_UseHeroSkill(3, 2) ; Trapper - Flame Trap
 	Skill_UseHeroSkill(6, 7) ; BiP Resto - Kaolai
-	Sleep(2500)
+	If Inv_RunSleep(2500) Then Return
 	Skill_UseHeroSkill(3, 6) ; Trapper - Destruction
 	Skill_UseHeroSkill(5, 8) ; SoS - Rejuvenation
-	Sleep(1250)
+	If Inv_RunSleep(1250) Then Return
 
 	$l_h_Timeout = TimerInit()
 	While (AddOns_GetIsCasting($g_p_Hero_3) Or AddOns_GetIsQueued(3)) And TimerDiff($l_h_Timeout) < 3000
-		Sleep(100)
+		If Inv_RunSleep(100) Then Return
 	WEnd
 
 	; Second Trapper spot
 	Ui_CommandHero(1, -6517, -5129) ; Fire Ele - Move to corner for initial burst
 	Ui_CommandHero(3, -6311, -5635) ; Trapper - Move to 2nd spot for traps
-	Sleep(1500)
+	If Inv_RunSleep(1500) Then Return
 
 	$l_h_Timeout = TimerInit()
 	While AddOns_GetIsMoving($g_p_Hero_3) And TimerDiff($l_h_Timeout) < 3000
-		Sleep(100)
+		If Inv_RunSleep(100) Then Return
 	WEnd
 
 	Skill_UseHeroSkill(3, 4) ; Trapper - Barbed Trap
-	Sleep(2500)
+	If Inv_RunSleep(2500) Then Return
 	Skill_UseHeroSkill(3, 5) ; Trapper - Piercing Trap
 	Skill_UseHeroSkill(7, 5) ; ST Rit - Boon of Creation
-	Sleep(2500)
+	If Inv_RunSleep(2500) Then Return
 	Skill_UseHeroSkill(3, 1) ; Trapper - Spike Trap
 	Skill_UseHeroSkill(7, 4) ; ST Rit - Displacement
-	Sleep(2500)
+	If Inv_RunSleep(2500) Then Return
 
 	$l_h_Timeout = TimerInit()
 	While (AddOns_GetIsCasting($g_p_Hero_3) Or AddOns_GetIsQueued(3)) And TimerDiff($l_h_Timeout) < 3000
-		Sleep(100)
+		If Inv_RunSleep(100) Then Return
 	WEnd
 
 	; Third Trapper spot
@@ -1052,40 +1057,40 @@ Func PrepareToFight()
 	Ui_CommandHero(3, -6503, -5937) ; Trapper - Move to 3rd spot for traps
 	Skill_UseHeroSkill(6, 2) ; BiP Resto - Recovery
 	Skill_UseHeroSkill(7, 1) ; ST Rit - Soul Twisting
-	Sleep(1500)
+	If Inv_RunSleep(1500) Then Return
 
 	$l_h_Timeout = TimerInit()
 	While AddOns_GetIsMoving($g_p_Hero_3) And TimerDiff($l_h_Timeout) < 3000
-		Sleep(100)
+		If Inv_RunSleep(100) Then Return
 	WEnd
 
 	Skill_UseHeroSkill(3, 2) ; Trapper - Flame Trap
 	Skill_UseHeroSkill(6, 8) ; BiP Resto - Life
 	Skill_UseHeroSkill(7, 2) ; ST Rit - Shelter
-	Sleep(2500)
+	If Inv_RunSleep(2500) Then Return
 	Skill_UseHeroSkill(3, 3) ; Trapper - Dust Trap
 	Skill_UseHeroSkill(7, 3) ; ST Rit - Union
-	Sleep(1250)
+	If Inv_RunSleep(1250) Then Return
 	Skill_UseHeroSkill(5, 2, $GC_I_MIKU_ID) ; SoS - Splinter Weapon - Miku
 	Skill_UseHeroSkill(6, 1, $GC_I_HERO_ID_5) ; BiP Resto - BiP - SoS
-	Sleep(1500)
+	If Inv_RunSleep(1500) Then Return
 	Skill_UseHeroSkill(1, 6) ; Fire Ele - Fire Attunement
 	Skill_UseHeroSkill(2, 8) ; Earth Ele - Earth Attunement
 	Skill_UseHeroSkill(7, 6) ; ST Rit - Earthbind
 
 	$l_h_Timeout = TimerInit()
 	While (AddOns_GetIsCasting($g_p_Hero_3) Or AddOns_GetIsQueued(3)) And TimerDiff($l_h_Timeout) < 3000
-		Sleep(100)
+		If Inv_RunSleep(100) Then Return
 	WEnd
 
 	; Back to Second Trapper spot
 	Ui_CommandHero(3, -6311, -5635)
 	Ui_CommandHero(6, -5795, -4942)
-	Sleep(1000)
+	If Inv_RunSleep(1000) Then Return
 
 	$l_h_Timeout = TimerInit()
 	While AddOns_GetIsMoving($g_p_Hero_3) And TimerDiff($l_h_Timeout) < 3000
-		Sleep(100)
+		If Inv_RunSleep(100) Then Return
 	WEnd
 
 	AddOns_UseSkillEx(1) ; Player - Dwarven Stability
@@ -1094,10 +1099,11 @@ Func PrepareToFight()
 	Skill_UseHeroSkill(5, 7) ; SoS - Recuperation
 	Skill_UseHeroSkill(6, 1, $GC_I_HERO_ID_3) ; BiP Resto - BiP - Trapper
 	Skill_UseHeroSkill(7, 7) ; ST Rit - Armor of Unfeeling
-	Sleep(1500)
+	If Inv_RunSleep(1500) Then Return
 	Ui_CommandHero(5, -5984, -5524)
 	AddOns_UseSkillEx(7) ; Player - Honor
 	AddOns_MoveTo(-6306, -5260)
+	If $g_b_InvRunAborted Then Return
 	Skill_UseHeroSkill(1, 8, 198) ; Fire Ele - Meteorshower , 199
 	Skill_UseHeroSkill(3, 1) ; Trapper - Spike Trap
 	Skill_UseHeroSkill(5, 2, $GC_I_PLAYER_ID) ; SoS - Splinter Weapon - Miku
@@ -1108,12 +1114,12 @@ Func PrepareToFight()
 	$l_h_Timeout = TimerInit()
 
 	Do
-		Sleep (100)
+		If Inv_RunSleep(100) Then Return
 	Until TimerDiff($l_h_Timeout) > 7500 Or Agent_GetAgentInfo(63, "Allegiance") = 0x3
 
 	AddOns_UseSkillEx(2) ; Player - 100B
 	AddOns_UseSkillEx(3) ; Player - "To the Limit!"
-	Sleep(100)
+	If Inv_RunSleep(100) Then Return
 	AddOns_UseSkillEx(4, AddOns_GetNearestAgent_EnemyLiving_NoSM($g_p_Player))
 EndFunc   ;==>PrepareToFight
 #EndRegion FightPreparation
@@ -1753,12 +1759,14 @@ Func RunToStairs()
 	Skill_UseHeroSkill(4, 1) ; Prot Mesmer - Martyr
 
 	AddOns_MoveTo(-4658, -757, "Speedboost")
+	If $g_b_InvRunAborted Then Return
 	Map_Move(-3135, 628, 0)
 
 	Ui_CommandHero(5, -766, -3262)
 	Ui_CommandHero(7, -766, -3262)
 
 	AddOns_MoveTo(-3135, 628, "Speedboost")
+	If $g_b_InvRunAborted Then Return
 
 	$l_h_Timeout = TimerInit()
 	While True
@@ -1776,6 +1784,7 @@ Func RunToStairs()
 	EndIf
 
 	AddOns_MoveTo(-2127, -1224, "Speedboost")
+	If $g_b_InvRunAborted Then Return
 	Map_Move(-878, -1854, 0)
 
 	Ui_CommandHero(4, -5606, -2916)	; Move Prot Mesmer into Party Healing Range
@@ -1784,6 +1793,7 @@ Func RunToStairs()
 	Ui_CommandHero(7, -1665, -6015) ; Move ST into PlaceSpirits() position
 
 	AddOns_MoveTo(-878, -1854, "Speedboost")
+	If $g_b_InvRunAborted Then Return
 
 	$l_h_Timeout = TimerInit()
 	While True
@@ -1794,12 +1804,14 @@ Func RunToStairs()
 	WEnd
 
 	AddOns_MoveTo(-766, -3262, "Speedboost")
+	If $g_b_InvRunAborted Then Return
 	Map_Move(-687, -3780, 0)
 
 	Skill_UseHeroSkill(6, 7) ; BiP Resto - Kaolai
 	Skill_UseHeroSkill(7, 8, $GC_I_PLAYER_ID) ; ST Rit - Inspirational Speech - Player
 
 	AddOns_MoveTo(-687, -3780)
+	If $g_b_InvRunAborted Then Return
 EndFunc   ;==>RunToStairs
 #EndRegion Journey
 
@@ -1951,7 +1963,9 @@ Func WaitForFoes()
         Sleep(500)
     Until AddOns_GetNumberOfAgent_EnemyLiving_NoSM($g_p_Player, 1000) >= 4 _
     Or AddOns_GetIsDead($g_p_Player) _
+    Or $g_b_InvRunAborted _
     Or TimerDiff($l_h_Start) >= 30000
+	If $g_b_InvRunAborted Then Return
 
 	AdlibRegister("PlaceSpirits", 500)
 
@@ -1973,6 +1987,7 @@ Func WaitForFoes()
     Local $l_f_PlayerHP, $l_b_MartyrUsed = False, $l_i_Counter_Martyr = 0
 
     Do
+		If $g_b_InvRunAborted Then ExitLoop
 		StayAlive(True)
 
         If Not $l_b_MartyrUsed Then
@@ -2126,7 +2141,7 @@ Func Spike()
 		$l_b_TargetDead = AddOns_GetIsDead($l_p_TargetFoe)
         If $l_b_TargetDead Then ExitLoop
         Sleep(250)
-    Until $g_b_SpikeSuccess Or TimerDiff($l_h_Timeout) >= 5000
+    Until $g_b_SpikeSuccess Or $g_b_InvRunAborted Or TimerDiff($l_h_Timeout) >= 5000
 
 	If $l_b_TargetDead And CanContinue() Then
 		$g_b_SpikeSuccess = True
@@ -2335,6 +2350,7 @@ Func PickUpLoot($a_i_PickUpRange = 1000, $a_b_WaitForRevive = False)
     WEnd
 
     For $i = 1 To $l_ap_ItemAgents[0]
+		If $g_b_InvRunAborted Then Return
 		If Not $l_b_MartyrUsed And Agent_GetAgentPtr($GC_I_HERO_ID_4) <> 0 Then
 			$l_b_MartyrUsed = True
 			Skill_UseHeroSkill(4, 1)
@@ -2357,7 +2373,7 @@ Func PickUpLoot($a_i_PickUpRange = 1000, $a_b_WaitForRevive = False)
 
             If $a_b_WaitForRevive Then
                 $l_h_Timeout = TimerInit()
-                While AddOns_GetIsDead($g_p_Player) And TimerDiff($l_h_Timeout) < 90000 And Not Party_GetPartyContextInfo("IsDefeated")
+                While AddOns_GetIsDead($g_p_Player) And TimerDiff($l_h_Timeout) < 90000 And Not $g_b_InvRunAborted And Not Party_GetPartyContextInfo("IsDefeated")
                     Sleep(500)
                 WEnd
             EndIf
@@ -2606,6 +2622,8 @@ Func Quest18()
 				AddOns_Out("[WARN] Spike unsuccessful")
 			EndIf
         EndIf
+
+        If $g_b_InvRunAborted Then Return True ; neither a run nor a failure, and the next stop is not Kaineng
 
         $g_i_Count_Runs += 1
 
@@ -3604,7 +3622,9 @@ EndFunc
 ; Related........: EnterQuest, FailHeartbeat, IsAlive
 ; ===============================================================================================================================
 Func HeartbeatEnterQuest()
-    If Not EnterQuest() Then Return FailHeartbeat("EnterQuest → Failed to enter quest area")
+    Local $l_b_Entered = EnterQuest()
+    If Not $l_b_Entered And $g_b_ForcePauseRequested And AddOns_GWRunning() Then Return False ; told to stop on the way: nothing failed
+    If Not $l_b_Entered Then Return FailHeartbeat("EnterQuest → Failed to enter quest area")
     If Not IsAlive("EnterQuest (Post)") Then Return False
     Return True
 EndFunc
@@ -3870,6 +3890,7 @@ Func Main()
 	Local $l_b_JobIdle = Inv_RunJobAtStart()
 	$g_b_Heartbeat = AddOns_GWRunning() ; without the party setup nothing else tells the main loop that the game is there
 	Craft_RestoreWait()
+	AdlibRegister("Inv_AbortTick", 500)
 	If Not $l_b_JobIdle Then
 		AddOns_Out("[INFO] Preparing party setup")
 		HeartbeatStep(Farm_SetupFunc(), Farm_SetupFunc())
@@ -3889,6 +3910,9 @@ Func Main()
             RestartGW()
             ContinueLoop
         EndIf
+
+        ; A player waits for a trade: that comes before everything else.
+        If Inv_RunWaitingJob() Then ContinueLoop
 
         ; The next step of organizing, or the way back from it.
         Inv_HoldTick()

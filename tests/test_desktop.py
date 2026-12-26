@@ -679,6 +679,45 @@ class QtDesktop(unittest.TestCase):
         third['errors']=['X was not found where the last scan saw it'];fourth=jobs.add('trade','D',partner='Pal',district=[0,0,1],items=[],batch='b');jobs.finish(third,'partial','')
         self.assertEqual(jobs.jobs[-1]['state'],'queued')
 
+    def test_all_accounts_of_a_player_trade_stop_at_once(self):
+        w=self.window;jobs=w.inventory_jobs;w.rows={**w.rows,**{k:w.rows['Character One'] for k in 'ABCD'}};started=[];w.tree.set=lambda *a:''
+        jobs.watch=lambda job:None;jobs.start=lambda job:(started.append((job['account'],job['kind'])),job.update(state='starting',base=job['account']))
+        def tick():jobs.next_tick=0;jobs.tick();done=started[:];started.clear();return done
+        trade=dict(partner='Pal',district=[0,0,1],items=[],batch='x')
+        jobs.add('scan','D');jobs.add('scan','A');jobs.add('delete','C',items=[]);jobs.jobs[2]['state']='running'
+        for account in 'ABC':jobs.add('trade',account,**trade)
+        self.assertEqual(tick(),[('A','trade'),('B','trade'),('D','scan')])  # a player does not wait for scans; C is busy
+        jobs.jobs[2]['state']='done';jobs.jobs[3]['state']='running';self.assertEqual(tick(),[('C','trade')])
+        for job in jobs.jobs:job['state']='done'
+        jobs.add('move','A',items=[]);jobs.add('trade','A',**trade);self.assertEqual([s[1] for s in tick()],['move'])  # what else was asked of the account before stays first
+
+    def test_a_farming_bot_leaves_its_run_for_a_player_without_a_restart(self):
+        w=self.window;key='Character One';jobs,scan,tick,requests=self.inventory_job(True);self.assertEqual(requests[0][0],'restart')
+        self.assertNotIn('\nnow\t',jobs.file(scan).read_text());jobs.finish(scan,'done','x');requests.clear()  # a scan still restarts the bot: the old one must not take the job
+        trade=dict(partner='Pal',district=[0,0,1],items=[],batch='x')
+        for details in (('trade',trade),('collect',dict(partner='Pal',district=[0,0,1],items=[],request=True))):
+            jobs.add(details[0],key,**details[1]);tick();job=jobs.unfinished()[0];path=jobs.file(job)
+            self.assertEqual((job['state'],job['after'],requests),('starting','farm',[]));self.assertIn('\nnow\t1',path.read_text())
+            path.unlink();(w.exe.parent/'Log').mkdir(exist_ok=True);status=w.exe.parent/'Log'/'invjob_Character One.status'
+            status.write_text('id\t'+job['id']+'\nstate\trunning\ntext\twaits\n');tick();self.assertEqual((job['state'],job['text']),('running','waits'))
+            status.write_text('id\t'+job['id']+'\nstate\tdone\ntext\tTraded\n');tick();self.assertEqual((job['state'],requests),('done',[]))
+        # A paused bot does it from where it stands and is paused again. One that does not react is restarted, as before.
+        w.paused_accounts.add(key);jobs.add('trade',key,**trade);tick();job=jobs.unfinished()[0];self.assertEqual((job['after'],requests),('pause',[]))
+        job['started']-=jobs.TAKE_SECONDS+1;tick();self.assertEqual(requests,[]);job['started']-=jobs.LEAVE_SECONDS;tick()
+        self.assertEqual([r[:2] for r in requests],[('restart',key)]);self.assertNotIn('\nnow\t',jobs.file(job).read_text());self.assertEqual(job['state'],'starting')
+
+    def test_a_failed_trade_calls_the_waiting_accounts_off(self):
+        w=self.window;jobs=w.inventory_jobs;config=w.exe.parent/'Config';config.mkdir(exist_ok=True)
+        for account in ('Character One','B','C'):jobs.add('trade',account,partner='Pal',district=[0,0,1],items=[],batch='x')
+        first,second,third=jobs.jobs;first.update(state='running',base='Character One');second.update(state='running',base='B');third.update(state='starting',base='C')
+        jobs.file(third).write_text('job');w.sessions['Character One']={'process':FakeOwnedProcess(None),'stopping':False}
+        (w.exe.parent/'Log').mkdir(exist_ok=True)
+        (w.exe.parent/'Log'/'invjob_Character One.status').write_text('id\t'+first['id']+'\nstate\trunning\ntext\tgave up\nerror\tPal did not complete the trade with Character One\n')
+        jobs.watch(first);self.assertEqual(first['state'],'running')  # it still walks back to its farming character
+        self.assertEqual(jobs.file(second,'.cancel').read_text(),second['id']);self.assertFalse(jobs.file(third).exists())
+        self.assertEqual((third['state'],third['text']),('cancelled','Cleared: Pal did not complete the trade'))
+        jobs.finish(second,'cancelled','Traded 0 of 1 items to Pal');self.assertEqual(second['text'],'Cleared: Pal did not complete the trade')
+
     def test_registered_traders_change_at_once_and_in_order(self):
         from qt_app import RegisteredTradersDialog
         calls=[];dialog=RegisteredTradersDialog(None,['Taco'],[],[('a','Account 1')],'a',lambda names,desk,done:calls.append((names,desk,done)))

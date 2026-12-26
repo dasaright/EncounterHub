@@ -2763,9 +2763,10 @@ class InventoryQueue:
         for job in active:
             if job['state'] not in INVENTORY_FINAL:self.watch(job)  # its partner may just have ended it
         # "Take this" by whisper and deleting involve one account only: they start at once, next to whatever other accounts are doing.
+        # Trades to a player too: all accounts stop now and wait in the temple, where the bots take turns by themselves (Inv_TakeTurn).
         busy={job['account'] for job in active if job['state'] not in INVENTORY_FINAL}
         for job in [job for job in self.jobs if job['state']=='queued' and self.at_once(job)]:
-            if job['account'] not in busy and not (job['kind']=='delete' and self.comes_after(job)):busy.add(job['account']);self.start(job)
+            if job['account'] not in busy and not ((job['kind']=='delete' or self.for_player(job)) and self.comes_after(job)):busy.add(job['account']);self.start(job)
         if self.desktop.layout_run.running():self.side_by_side(busy,active);return
         # Both sides of a trade between two bots run at the same time; everything else runs alone.
         first=next((job for job in active if not self.at_once(job)),None) or next((job for job in self.jobs if job['state']=='queued' and not self.at_once(job)),None)
@@ -2789,11 +2790,13 @@ class InventoryQueue:
                 blocked|=accounts
             elif not job.get('pair'):blocked|=accounts
 
-    def at_once(self,job):return job['kind']=='delete' or job['kind']=='collect' and bool(job.get('request'))
+    def for_player(self,job):return job['kind']=='trade' and bool(job.get('batch'))
+    def at_once(self,job):return job['kind']=='delete' or job['kind']=='collect' and bool(job.get('request')) or self.for_player(job)
 
     def comes_after(self,job):
-        """Something else was queued for the same account before it, or its bot is just selling for the organizer."""
-        return job['account'] in self.desktop.layout_run.selling() or any(other['account']==job['account'] and other['state']=='queued' for other in self.jobs[:self.jobs.index(job)])
+        """Something else was queued for the same account before it, or its bot is just selling for the organizer. A player does not wait for scans."""
+        return job['account'] in self.desktop.layout_run.selling() or any(other['account']==job['account'] and other['state']=='queued' and not (other['kind']=='scan' and self.for_player(job))
+            for other in self.jobs[:self.jobs.index(job)])
 
     def group(self,first):return [job for job in self.jobs if job is first or job.get('pair') and job.get('pair')==first.get('pair')]
 
@@ -2823,20 +2826,26 @@ class InventoryQueue:
         except OSError:pass  # the job file names its own trader
         held=desktop.layout_run.entry(key);direct=desktop.layout_run.waiting(key);job.pop('direct',None)
         if held is not None and not running:held['opened']=True
+        job['now']=running and not direct and (self.for_player(job) or job['kind']=='collect' and bool(job.get('request')))
         job.update(base=base,started=time.time(),after='hold' if held is not None else job.pop('back_to',None) or ('pause' if running and key in desktop.paused_accounts else 'farm' if running else 'stop'))
         self.discard(self.file(job,'.cancel'));self.discard(self.file(job,'.status','Log'))
-        path=self.file(job);temp=path.with_suffix('.tmp')
-        try:
-            path.parent.mkdir(exist_ok=True);temp.write_bytes(inventory_job_text(job).encode('utf-8'));os.replace(temp,path)
+        path=self.file(job)
+        try:self.write(job)
         except OSError as exc:self.finish(job,'failed','Could not write the job file: '+str(exc));return
         if direct:  # the bot is in the game and looks for the file
             job['direct']=True;self.show(job,'Next step','starting');return
         if held is not None:held['held']=False
+        if job['now']:  # somebody is waiting: the bot drops its run and travels, the game stays open
+            job['direct']=True;self.show(job,'Leaving the run for Great Temple of Balthazar','starting');return
         if running:
             self.show(job,'Stopping the current run','starting');desktop.requests.put(('restart',key,session,path));return
         self.show(job,'Starting the game','starting');desktop.launch([key])
         if not desktop.account_busy(key):
             self.finish(job,'failed','The bot did not start: '+desktop.tree.set(key,'status'))
+
+    def write(self,job):
+        path=self.file(job);temp=path.with_suffix('.tmp');path.parent.mkdir(exist_ok=True)
+        temp.write_bytes(inventory_job_text(job).encode('utf-8'));os.replace(temp,path)
 
     def session_gone(self,job):
         session=self.desktop.sessions.get(job['account'])
@@ -2858,6 +2867,7 @@ class InventoryQueue:
         if status.get('id')==job['id']:
             job['errors']=status['errors'][-8:]
             job['reported']=True
+            self.clear_batch(job)
             if status.get('state') in INVENTORY_FINAL:self.finish(job,status['state'],status.get('text',''));return
             # Stopped and launched again by hand: the new bot knows nothing of a job the old one had begun.
             pid=getattr((self.desktop.sessions.get(job['account']) or {}).get('process'),'pid',None)
@@ -2867,13 +2877,19 @@ class InventoryQueue:
             if age>self.QUIET_SECONDS:self.finish(job,'failed','The bot stopped reporting. Last step: '+status.get('text',''));return
             if not job.get('cancelling'):self.show(job,status.get('text',''),'running')
             return
-        if job.get('direct') and time.time()-job.get('started',0)>self.TAKE_SECONDS and self.file(job).exists() and not self.session_gone(job):
+        if job.get('direct') and time.time()-job.get('started',0)>(self.LEAVE_SECONDS if job.get('now') else self.TAKE_SECONDS) and self.file(job).exists() and not self.session_gone(job):
+            if job.get('now'):  # taken back first, so that the bot does not begin just before it is stopped
+                if not self.discard(self.file(job)):return
+                job['now']=False
+                try:self.write(job)
+                except OSError as exc:self.finish(job,'failed','Could not write the job file: '+str(exc));return
             job.pop('direct');job['started']=time.time();self.desktop.layout_run.keep(job['account'],False);self.show(job,'Restarting the bot for this step','starting')  # it went on farming, or is stuck
             self.desktop.requests.put(('restart',job['account'],self.desktop.sessions[job['account']],self.file(job)));return
         if self.closed(job):self.finish(job,'failed','The bot closed before it could begin')
         elif time.time()-job.get('started',0)>self.START_SECONDS:self.finish(job,'failed','The game did not get ready within 15 minutes')
 
     TAKE_SECONDS=20
+    LEAVE_SECONDS=60  # out of the middle of a run, or of something that cannot be broken off
     PAIR_SECONDS=60
     def finish(self,job,state,text):
         self.gone.pop(job['id'],None)
@@ -2882,10 +2898,8 @@ class InventoryQueue:
             if other['state']=='queued':self.show(other,'The other bot did not get ready','cancelled')
             else:other['release_at']=time.time()+self.PAIR_SECONDS  # time to count and store the last items
         if job.get('base'):self.discard(self.file(job));self.discard(self.file(job,'.cancel'))
-        # The player did not come or did not finish: the other accounts need not go and wait for the same trade.
-        if job.get('batch') and state!='done' and any('did not complete the trade' in error for error in job['errors']):
-            for other in self.jobs:
-                if other is not job and other.get('batch')==job['batch'] and other['state']=='queued':self.show(other,'Cleared: '+str(job.get('partner'))+' did not complete the trade','cancelled')
+        if state!='done':self.clear_batch(job)
+        if job.get('cleared') and state=='cancelled':text=job['cleared']
         self.show(job,text or state,state);self.save()
         session=self.desktop.sessions.get(job['account'])
         if job.get('after')=='hold':self.desktop.layout_run.keep(job['account'],bool(job.get('reported') or job.get('direct')) and not self.session_gone(job));return
@@ -2895,6 +2909,15 @@ class InventoryQueue:
         # The hub opened this bot only for the job.
         if job.get('after')=='stop' and session and not session['stopping'] and session['process'].poll() is None:
             session['stopping']=True;self.desktop.requests.put(('stop',job['account'],session,None))
+
+    def clear_batch(self,job):
+        """The player did not come or did not finish: the other accounts need not wait for the same trade."""
+        if not job.get('batch') or not any('did not complete the trade' in error for error in job['errors']):return
+        text='Cleared: '+str(job.get('partner'))+' did not complete the trade'
+        for other in self.unfinished():
+            if other is job or other.get('batch')!=job['batch'] or other.get('cancelling'):continue
+            if other['state']=='queued':self.show(other,text,'cancelled')
+            else:other['cleared']=text;self.cancel(other['id'])
 
     def cancel(self,identifier):
         job=next((job for job in self.unfinished() if job['id']==identifier),None)
@@ -3082,7 +3105,7 @@ class TradeDesk:
             if entry['reply'].exists() and now<entry['until']:continue
             self.waiting.remove(entry)
             for account,items in entry['jobs'].items():
-                self.desktop.inventory_jobs.add('trade' if items else 'collect',account,partner=entry['trader'],district=list(self.DISTRICT),items=items,request=True,**({'batch':str(entry['reply'])+str(entry['until'])} if items else {}))
+                self.desktop.inventory_jobs.add('trade' if items else 'collect',account,partner=entry['trader'],district=list(self.DISTRICT),items=items,request=True,**({'batch':entry['batch']} if items else {}))
         if self.waiting:return  # one answer at a time
         key=self.desktop.trade_desk()
         for path in sorted((self.desktop.exe.parent/'Log').glob('tradereq_*.tsv'),key=lambda p:p.name):
@@ -3100,7 +3123,10 @@ class TradeDesk:
             self.desktop.notice.setText('Trade request from '+cells[0]+': '+cells[2]+' → '+answer)
             for account in [account for account,items in jobs.items() if not items and account!=key]:  # another bot whispers the answer: no need to wait for it
                 del jobs[account];self.desktop.inventory_jobs.add('collect',account,partner=cells[1],district=list(self.DISTRICT),items=[],request=True)
-            self.waiting.append({'trader':cells[1],'jobs':jobs,'reply':reply,'until':now+self.REPLY_SECONDS});return
+            batch=os.urandom(6).hex()
+            for account in [account for account,items in jobs.items() if items and account!=key]:
+                self.desktop.inventory_jobs.add('trade',account,partner=cells[1],district=list(self.DISTRICT),items=jobs.pop(account),request=True,batch=batch)
+            self.waiting.append({'trader':cells[1],'jobs':jobs,'reply':reply,'until':now+self.REPLY_SECONDS,'batch':batch});return
 
     def answer(self,trader,text):
         """What to whisper back, and the items to trade per account."""
@@ -3132,8 +3158,8 @@ class TradeDesk:
             item={'who':who,'model':model,'extra':extra,'quantity':count*request_unit(without_year(full)),'code':code,'name':full}
             jobs.setdefault(account,[]).append({**item,'stacks':stacked_here(inventory,account,who,item)})
         characters=[who for account,items in jobs.items() for who in trading_characters(items,bases[account])]
-        minutes=1+3*len(desktop.inventory_jobs.unfinished())  # stopping, switching and travelling took 62 seconds live
-        return 'Meet '+self.PLACE+' and trade '+', then '.join(characters)+' in about '+str(minutes)+' minute'+('' if minutes==1 else 's'),jobs
+        minutes=1+3*max(len(desktop.inventory_jobs.unfinished(account)) for account in jobs)  # stopping, switching and travelling took 62 seconds live
+        return 'Meet '+self.PLACE+' and trade '+(', then ' if len(jobs)==1 else ', ').join(characters)+(', whoever is there first,' if len(jobs)>1 else '')+' in about '+str(minutes)+' minute'+('' if minutes==1 else 's'),jobs
 
 
     def named_accounts(self,name):
@@ -4941,7 +4967,7 @@ class Desktop(QMainWindow):
             accounts.setdefault(key,[]).append({**{k:item[k] for k in ('who','model','extra','quantity','code','name')},'stacks':stacked_here(inventory,key,item['who'],item)})
         batch=os.urandom(6).hex()
         queued=[self.inventory_jobs.add('trade',key,partner=partner,district=district,items=rows,batch=batch,**({'once':True} if once else {})) for key,rows in accounts.items()]
-        return {'queued':queued,'message':'Trading to '+partner+' from '+str(len(queued))+' account(s), one at a time.'}
+        return {'queued':queued,'message':'Trading to '+partner+' from '+str(len(queued))+' account(s). They stop now and wait in Great Temple of Balthazar for their turn.'}
 
     def inventory_delete(self,items):
         """Queue one delete job per account, only for items the last snapshot really shows there."""

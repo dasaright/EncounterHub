@@ -103,6 +103,7 @@ Func Kournans_Main()
     Ui_SetDifficulty(False)
     If Not Kournans_GoToCommandPost() Then Return SetError(3, 0, False)
     Local $l_b_Result = Kournans_Run()
+    If $g_b_InvRunAborted Then Return True
     If Map_GetMapID() = $GC_I_KOURNANS_EXPLORABLE Then
         Kournans_ResignAndReturn()
     ElseIf Map_GetMapID() = $GC_I_KOURNANS_COMMAND_POST Then
@@ -303,6 +304,7 @@ Func Kournans_MoveToCoordinates($a_f_X, $a_f_Y)
     Map_Move($a_f_X, $a_f_Y, 0)
 
     Do
+        If $g_b_InvRunAborted Then Return False
         If Map_GetMapID() <> $GC_I_KOURNANS_EXPLORABLE Then
             AddOns_Out("[KOURNANS] Movement interrupted by a map transition")
             Return False

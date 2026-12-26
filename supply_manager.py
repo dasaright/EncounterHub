@@ -964,6 +964,8 @@ def inventory_job_text(job):
     lines = [("id", job["id"]), ("kind", job["kind"]), ("after", job["after"])]
     if job["kind"] in ("trade", "receive", "collect"):
         lines += [("partner", job["partner"]), ("district", *job["district"])]
+    if job.get("now"):  # a running bot leaves its run for this job
+        lines += [("now", 1)]
     if job.get("once"):  # not a registered trader: only this very character, and no friend entry
         lines += [("once", 1)]
     if any(i.get("op") for i in job.get("items", ())):  # a step of the layout: never customized items
