@@ -691,11 +691,10 @@ class QtDesktop(unittest.TestCase):
         for job in jobs.jobs:job['state']='done'
         jobs.add('move','A',items=[]);jobs.add('trade','A',**trade);self.assertEqual([s[1] for s in tick()],['move'])  # what else was asked of the account before stays first
 
-    def test_a_farming_bot_leaves_its_run_for_a_player_without_a_restart(self):
-        w=self.window;key='Character One';jobs,scan,tick,requests=self.inventory_job(True);self.assertEqual(requests[0][0],'restart')
-        self.assertNotIn('\nnow\t',jobs.file(scan).read_text());jobs.finish(scan,'done','x');requests.clear()  # a scan still restarts the bot: the old one must not take the job
+    def test_a_farming_bot_leaves_its_run_for_every_job_without_a_restart(self):
+        w=self.window;key='Character One';jobs,scan,tick,requests=self.inventory_job(True);self.assertIn('\nnow\t1',jobs.file(scan).read_text());jobs.finish(scan,'done','x')
         trade=dict(partner='Pal',district=[0,0,1],items=[],batch='x')
-        for details in (('trade',trade),('collect',dict(partner='Pal',district=[0,0,1],items=[],request=True))):
+        for details in (('trade',trade),('collect',dict(partner='Pal',district=[0,0,1],items=[],request=True)),('delete',dict(items=[])),('move',dict(items=[])),('hold',{}),('receive',dict(partner='Pal',district=[0,0,1],items=[]))):
             jobs.add(details[0],key,**details[1]);tick();job=jobs.unfinished()[0];path=jobs.file(job)
             self.assertEqual((job['state'],job['after'],requests),('starting','farm',[]));self.assertIn('\nnow\t1',path.read_text())
             path.unlink();(w.exe.parent/'Log').mkdir(exist_ok=True);status=w.exe.parent/'Log'/'invjob_Character One.status'
@@ -703,7 +702,7 @@ class QtDesktop(unittest.TestCase):
             status.write_text('id\t'+job['id']+'\nstate\tdone\ntext\tTraded\n');tick();self.assertEqual((job['state'],requests),('done',[]))
         # A paused bot does it from where it stands and is paused again. One that does not react is restarted, as before.
         w.paused_accounts.add(key);jobs.add('trade',key,**trade);tick();job=jobs.unfinished()[0];self.assertEqual((job['after'],requests),('pause',[]))
-        job['started']-=jobs.TAKE_SECONDS+1;tick();self.assertEqual(requests,[]);job['started']-=jobs.LEAVE_SECONDS;tick()
+        job['started']-=jobs.TAKE_SECONDS+1;tick();self.assertEqual(requests,[]);old=time.time()-jobs.TAKE_SECONDS-1;os.utime(jobs.file(job),(old,old));tick()  # a bot that is only busy touches the file
         self.assertEqual([r[:2] for r in requests],[('restart',key)]);self.assertNotIn('\nnow\t',jobs.file(job).read_text());self.assertEqual(job['state'],'starting')
 
     def test_a_failed_trade_calls_the_waiting_accounts_off(self):
@@ -784,13 +783,13 @@ class QtDesktop(unittest.TestCase):
 
     def test_inventory_job_interrupts_a_farming_bot_and_lets_it_go_on(self):
         jobs,job,tick,requests=self.inventory_job(True);path=self.window.exe.parent/'Config'/'invjob_Character One.tsv'
-        self.assertEqual([r[0] for r in requests],['restart']);self.assertIn('after\tfarm',path.read_text())
+        self.assertEqual(requests,[]);self.assertIn('after\tfarm',path.read_text())
         session=self.window.sessions['Character One'];session.update(stopping=True,auto_restart=True);tick();self.assertEqual(job['state'],'starting')
         session.update(stopping=False,auto_restart=False,auto_restart_at=1);tick();self.assertEqual(job['state'],'starting')
         session['auto_restart_at']=None;path.unlink();self.bot_says(job,'running','Reading Mule Two');tick()
         self.assertEqual((job['state'],job['text']),('running','Reading Mule Two'))
         self.bot_says(job,'done','Scanned 3 characters');tick()
-        self.assertEqual(job['state'],'done');self.assertEqual(len(requests),1);self.assertFalse(session['stopping'])
+        self.assertEqual(job['state'],'done');self.assertEqual(requests,[]);self.assertFalse(session['stopping'])
         from qt_app import InventoryQueue
         self.assertEqual(InventoryQueue(self.window).jobs[0]['state'],'done')
 
@@ -892,13 +891,13 @@ class QtDesktop(unittest.TestCase):
         run.tick();self.assertEqual(len(requests),2);self.assertEqual([(j['account'],j['state']) for j in jobs.jobs],[('One','queued'),('Two','queued'),('Three','starting')])
         jobs.add('delete','One',items=[]);tick();self.assertEqual(jobs.jobs[-1]['state'],'queued');jobs.jobs.pop()
         requests.clear();w.paused_accounts.add('One');run.tick();tick();self.assertEqual([j['state'] for j in jobs.jobs],['starting','queued','starting'])
-        run.entry('Two')['selling']-=run.SELL_SECONDS+1;run.tick();tick();self.assertEqual([r[:2] for r in requests],[('restart','Two')])  # it never paused: as before
+        run.entry('Two')['selling']-=run.SELL_SECONDS+1;run.tick();tick();self.assertEqual((requests,jobs.unfinished('Two')[0]['state']),([],'starting'))  # it never paused: it drops the run
         self.assertEqual(run.data['text'],'Taking inventory of every character')
         bot('One');bot('Two');tick();tick();bot('Three');tick();self.assertTrue(all(run.waiting(k) for k in keys));self.assertEqual(shown['One','status'],'Organizing: waiting for the next step')
         with patch.object(w,'crafting_accounts',lambda:set(keys)):self.assertEqual(w.organizing_crafters(),{'One','Two'})  # Three was closed
         requests.clear();goal={'places':{k:{} for k in keys},'kinds':{},'mains':{}};run.data.update(goal=goal,scan=False);ids=[jobs.add('move',k,items=[]) for k in keys];run.data['jobs']=run.halt(ids);self.assertEqual(run.data['jobs'],ids)
         tick();self.assertEqual((requests,{j['state'] for j in jobs.unfinished()}),([],{'starting'}))  # all at once, no relaunch
-        stuck=next(j for j in jobs.unfinished() if j['account']=='Two');bot('One');stuck['started']-=jobs.TAKE_SECONDS+1;tick()
+        stuck=next(j for j in jobs.unfinished() if j['account']=='Two');bot('One');stuck['started']-=jobs.TAKE_SECONDS+1;os.utime(jobs.file(stuck),(1,1));tick()
         self.assertEqual([r[:2] for r in requests],[('restart','Two')]);self.assertFalse(run.waiting('Two'))  # it did not take the step
         bot('Two');bot('Three');tick();requests.clear()
         # One trade at a time for each account.
@@ -906,7 +905,7 @@ class QtDesktop(unittest.TestCase):
         tick();self.assertEqual([(j['account'],j['state']) for j in jobs.unfinished()],[('Two','starting'),('One','starting'),('Three','queued'),('One','queued')])
         # Accounts that are free do not wait for a trade that cannot start yet, and the busiest accounts go first.
         order=[];free=set('ABCDE');pairs=[('A','B'),('A','C'),('C','D'),('A','E')]
-        with patch.object(jobs,'jobs',[]),patch.object(jobs,'start',lambda job:(order.append(job['account']),job.update(state='running'))),patch.object(run,'waiting',lambda key:True):
+        with patch.object(jobs,'jobs',[]),patch.object(jobs,'start',lambda job:(order.append(job['account']),job.update(state='running'))),patch.object(run,'waiting',lambda key:True),patch.object(w,'account_busy',lambda key:True):
             for a,b in pairs:jobs.add('receive',b,pair=a+b);jobs.add('trade',a,pair=a+b)
             jobs.side_by_side({'B'},[]);self.assertEqual(order,['C','A']);order.clear()
             for job in jobs.jobs:
@@ -918,14 +917,14 @@ class QtDesktop(unittest.TestCase):
             jobs.jobs[0]['state']=jobs.jobs[1]['state']='done';jobs.side_by_side(set(),[]);self.assertEqual(sorted(order),['C','D'])
         run.stop();run.data['jobs']=[];run.tick();self.assertEqual((requests,set(run.data['accounts'])),([],set(keys)))  # still at work
         for job in jobs.unfinished():jobs.cancel(job['id'])
-        run.tick();self.assertEqual(sorted(r[:2] for r in requests),[('restart','One'),('restart','Two'),('stop','Three')]);self.assertFalse(run.data['accounts'])
+        run.tick();self.assertEqual(sorted(r[:2] for r in requests),[('command','One'),('command','Two'),('stop','Three')]);self.assertFalse(run.data['accounts']);self.assertEqual({r[3] for r in requests if r[0]=='command'},{'Resume'})
         # Continue right after Stop: the bots are still on their way back to farming.
         w.sessions.update(One=session()|{'stopping':True,'auto_restart':True},Two=session()|{'auto_restart_at':1.0},Three=session()|{'stopping':True});run.data.update(goal=goal,scan=False);run.hold()
         self.assertEqual({k:e['was'] for k,e in run.data['accounts'].items()},{'One':'farm','Two':'farm','Three':'stop'});run.data['accounts'].clear()
         # Stop while a bot still finishes its run: it farms again once it has paused.
         run.data.update(state='running',goal=goal);w.sessions.update(One=session()|{'pending':'Pause'},Two=session());w.sessions.pop('Three');w.paused_accounts=set();run.hold();self.assertEqual((run.entry('One')['was'],run.selling()),('pause',{'One','Two'}))
         run.stop();requests.clear();run.tick();self.assertEqual([(*r[:2],r[3]) for r in requests],[('command','Two','Pause')]);requests.clear();w.paused_accounts|={'One','Two'};run.tick()
-        self.assertEqual(([r[:2] for r in requests],run.data['accounts']),([('restart','Two')],{}));requests.clear();run.data.pop('sold',None);w.sessions['Three']=session()
+        self.assertEqual(([r[:2] for r in requests],run.data['accounts']),([('command','Two')],{}));requests.clear();run.data.pop('sold',None);w.sessions['Three']=session()
         # What was sold is gone: the bots look again before anything is planned.
         run.data.update(state='running',goal=goal,jobs=[]);w.sessions.update(One=session(),Two=session());w.paused_accounts=set();run.hold();run.tick();w.paused_accounts|={'One','Two','Three'};run.tick()
         self.assertEqual({(j['kind'],j['account']) for j in jobs.unfinished()},{('hold',k) for k in keys});self.assertTrue(run.waiting('One'))

@@ -1315,7 +1315,14 @@ EndFunc
 
 Func Craft_ToEmbark()
 	If Craft_AtEmbarkUS() Then Return True
-	If Not Map_TravelTo($GC_I_SUPPLY_EMBARK, $GC_I_DISTRICT_LANGUAGE_ENGLISH, $GC_I_DISTRICT_REGION_AMERICA, 0, True) Then Return FailHeartbeat("Travel to Embark Beach timed out")
+	Local $l_b_There = Map_TravelTo($GC_I_SUPPLY_EMBARK, $GC_I_DISTRICT_LANGUAGE_ENGLISH, $GC_I_DISTRICT_REGION_AMERICA, 0, True)
+	For $i = 1 To $GC_I_MAPRETRY_ATTEMPTS
+		If $l_b_There Or Not MapRetry_Enabled() Then ExitLoop
+		If Not MapRetry_Wait("travel to Embark Beach", $i) Then ExitLoop
+		$l_b_There = Map_TravelTo($GC_I_SUPPLY_EMBARK, $GC_I_DISTRICT_LANGUAGE_ENGLISH, $GC_I_DISTRICT_REGION_AMERICA, 0, True)
+	Next
+	If Not $l_b_There And $g_b_ForcePauseRequested And AddOns_GWRunning() Then Return False
+	If Not $l_b_There Then Return FailHeartbeat("Travel to Embark Beach timed out")
 	Sleep(1000)
 	Return IsAlive("Travel to Embark Beach")
 EndFunc

@@ -43,6 +43,9 @@ Func Walk()
 	If $DieAfterWalk = $Walks Then $Status = 7
 	Return $Walks > $WalkFails
 EndFunc
+Func AddOns_RndTravel($m)
+	Return Walk()
+EndFunc
 Func Pathing_GoMerchant($m)
 	Return Walk()
 EndFunc
@@ -97,6 +100,14 @@ class MapRetryTests(unittest.TestCase):
         out = self.run_bot('$WalkFails = 99\n$DieAfterWalk = 1', self.MERCHANT)
         self.assertIn('ret=0 walks=1 dialogs=0 gaveup=0', out)
         self.assertIn('status code 7', out)
+
+    def test_a_map_that_loads_slowly_is_asked_for_again(self):
+        travel = 'Report(MapRetry_Travel(194))'
+        self.assertIn('ret=1 walks=1 ', self.run_bot('', travel))
+        self.assertIn('ret=1 walks=3 ', self.run_bot('$WalkFails = 2', travel))
+        self.assertIn('ret=0 walks=4 ', self.run_bot('$WalkFails = 99', travel))
+        self.assertIn('ret=0 walks=1 ', self.run_bot('$WalkFails = 99\n$g_b_ForcePauseRequested = True', travel))
+        self.assertIn('ret=0 walks=1 ', self.run_bot('$WalkFails = 99\n$DieAfterWalk = 1', travel))
 
     def test_stop_request_ends_retries(self):
         self.assertIn('ret=0 walks=1 dialogs=0 gaveup=0',

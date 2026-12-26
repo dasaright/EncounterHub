@@ -5539,8 +5539,14 @@ Func Inv_RunJobAtStart()
 	If Not Inv_TakeJob() Then Return False
 	Local $l_s_Base = Supply_CharacterName(), $l_s_State
 	Inv_Status($g_s_InvJobKind = "scan" ? "Starting the scan" : $g_s_InvJobKind = "delete" ? "Starting to delete" : $g_s_InvJobKind = "move" ? "Starting to move items" : $g_s_InvJobKind = "hold" ? "Waiting for the other accounts" : "Starting the trade")
-	; Out of the middle of a run: first to an outpost, which is where this job begins anyway.
-	If ($g_s_InvJobKind = "trade" Or $g_s_InvJobKind = "collect") And Map_GetInstanceInfo("IsExplorable") Then Inv_GoTemple()
+	; Out of the middle of a run: first to an outpost, for a trade to the one where it takes place.
+	If Map_GetInstanceInfo("IsExplorable") Then
+		If $g_s_InvJobPartner <> "" Then
+			Inv_GoTemple()
+		Else
+			AddOns_RndTravel($GC_I_MAP_ID_OUTPOST)
+		EndIf
+	EndIf
 	If $g_s_InvJobKind = "hold" Then ; the hub wants to know what is left after selling
 		If Map_GetInstanceInfo("IsOutpost") And Inv_Loaded() Then Inv_Snapshot()
 		$l_s_State = "done"
@@ -5578,11 +5584,11 @@ Func Inv_RunJobAtStart()
 	Return True
 EndFunc   ;==>Inv_RunJobAtStart
 
-; ----- A player is waiting: the run is dropped on the spot, the game stays open -----
+; ----- The hub has a job: the run is dropped on the spot, bot and game stay open -----
 Global $g_b_InvRunAborted = False ; every loop of a run ends as soon as this is set
 Global $g_b_InvAbortForced = False ; the force pause is ours, not the user's
 
-; The hub has a job that does not wait for the end of the run.
+; A job that does not wait for the end of the run. (One without the mark is for the bot that starts next.)
 Func Inv_JobNow()
 	If Not FileExists(Inv_JobPath()) Then Return False
 	Return StringInStr(FileRead(Inv_JobPath()), @LF & "now" & @TAB & "1") > 0
@@ -5591,9 +5597,14 @@ EndFunc   ;==>Inv_JobNow
 ; Runs twice a second next to whatever the bot is doing (AdlibRegister). It only raises the flags: travelling waits until the
 ; run has let go, because skills used on agents of a map that is gone can crash the game.
 Func Inv_AbortTick()
-	If $g_b_InvRunAborted Or Not $g_b_BotInitialized Or $g_b_SupplyBusy Then Return
+	Static $s_h_Seen = 0
 	If Not Inv_JobNow() Then Return
-	AddOns_Out("[INFO] A player is waiting: leaving the run")
+	If $s_h_Seen = 0 Or TimerDiff($s_h_Seen) > 5000 Then ; tells the hub that this bot is alive and will come
+		$s_h_Seen = TimerInit()
+		FileSetTime(Inv_JobPath(), "")
+	EndIf
+	If $g_b_InvRunAborted Or Not $g_b_BotInitialized Or $g_b_SupplyBusy Then Return
+	AddOns_Out("[INFO] The hub needs this bot: leaving the run")
 	$g_b_InvRunAborted = True
 	If Not $g_b_ForcePauseRequested Then
 		$g_b_ForcePauseRequested = True

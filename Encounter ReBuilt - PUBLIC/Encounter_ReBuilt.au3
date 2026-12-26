@@ -901,6 +901,20 @@ Func MapRetry_Walk($a_s_Func, $a_i_MapID, $a_s_Target)
 	Return False
 EndFunc   ;==>MapRetry_Walk
 
+; A map that did not load in time is asked for again before the game is restarted.
+Func MapRetry_Travel($a_i_MapID)
+	If AddOns_RndTravel($a_i_MapID) Then Return True
+	If Not MapRetry_Enabled() Then Return False
+	For $i = 1 To $GC_I_MAPRETRY_ATTEMPTS
+		If Not MapRetry_Wait("travel to map " & $a_i_MapID, $i) Then Return False
+		If AddOns_RndTravel($a_i_MapID) Then
+			AddOns_Out("[INFO] Retry worked: travelled")
+			Return True
+		EndIf
+	Next
+	Return False
+EndFunc   ;==>MapRetry_Travel
+
 ; Called when the quest dialog loaded nothing within its timeout.
 Func MapRetry_EnterQuest()
 	If Not MapRetry_Enabled() Then Return False
@@ -3602,9 +3616,10 @@ EndFunc
 ; ===============================================================================================================================
 Func HeartbeatTravel($a_i_MapID)
 	GUICtrlSetState($g_i_CtrlID_CBX_Rendering, $GUI_DISABLE)
-	Local $l_b_TravelRet = AddOns_RndTravel($a_i_MapID)
+	Local $l_b_TravelRet = MapRetry_Travel($a_i_MapID)
 	GUICtrlSetState($g_i_CtrlID_CBX_Rendering, $GUI_ENABLE)
 
+    If Not $l_b_TravelRet And $g_b_ForcePauseRequested And AddOns_GWRunning() Then Return False ; told to stop on the way: nothing failed
     If Not $l_b_TravelRet Then Return FailHeartbeat("RndTravel → Timeout")
     If Not IsAlive("RndTravel (Post)") Then Return False
     Return True
@@ -3911,7 +3926,7 @@ Func Main()
             ContinueLoop
         EndIf
 
-        ; A player waits for a trade: that comes before everything else.
+        ; A job from the hub comes before everything else.
         If Inv_RunWaitingJob() Then ContinueLoop
 
         ; The next step of organizing, or the way back from it.

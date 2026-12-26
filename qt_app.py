@@ -2700,7 +2700,7 @@ RARITY_COLORS={'Blue':'#8fb8ff','Purple':'#c792ea','Gold':'#f2c94c','Green':'#6f
 
 
 class InventoryQueue:
-    """Scans and trades, one account at a time: each stops that account's run, starts its bot with a job file, follows the
+    """Scans and trades, one account at a time: each makes that account's bot drop its run for a job file (or starts the bot), follows the
     bot's status file, and leaves the account as it was (farming, paused or closed). Survives a hub restart."""
     START_SECONDS=900
     QUIET_SECONDS=600
@@ -2783,7 +2783,7 @@ class InventoryQueue:
         for job in sorted(waiting,key=lambda job:-sum(ahead[other['account']] for other in self.group(job)) if job.get('pair') else -1000):
             if job['state']!='queued' or open_jobs&set(job.get('behind') or ()):continue  # started with its partner, or needs the room another trade makes
             group=[other for other in self.group(job) if other['state']=='queued'];accounts={other['account'] for other in group}
-            launches=sum(not self.desktop.layout_run.waiting(account) for account in accounts)
+            launches=sum(not self.desktop.account_busy(account) for account in accounts)
             if not accounts&blocked and not (starting and launches and starting+launches>self.RELAUNCHES):
                 starting+=launches
                 for other in group:self.start(other)
@@ -2824,21 +2824,16 @@ class InventoryQueue:
         if base not in desktop.account_characters.get(key,[]):self.finish(job,'failed','No character of this account can start its bot');return
         try:desktop.write_traders()
         except OSError:pass  # the job file names its own trader
-        held=desktop.layout_run.entry(key);direct=desktop.layout_run.waiting(key);job.pop('direct',None)
+        held=desktop.layout_run.entry(key);direct=desktop.layout_run.waiting(key)
         if held is not None and not running:held['opened']=True
-        job['now']=running and not direct and (self.for_player(job) or job['kind']=='collect' and bool(job.get('request')))
+        job['now']=job['direct']=running  # the bot drops what it does for the job; bot and game stay open
         job.update(base=base,started=time.time(),after='hold' if held is not None else job.pop('back_to',None) or ('pause' if running and key in desktop.paused_accounts else 'farm' if running else 'stop'))
         self.discard(self.file(job,'.cancel'));self.discard(self.file(job,'.status','Log'))
-        path=self.file(job)
         try:self.write(job)
         except OSError as exc:self.finish(job,'failed','Could not write the job file: '+str(exc));return
-        if direct:  # the bot is in the game and looks for the file
-            job['direct']=True;self.show(job,'Next step','starting');return
+        if direct:self.show(job,'Next step','starting');return
         if held is not None:held['held']=False
-        if job['now']:  # somebody is waiting: the bot drops its run and travels, the game stays open
-            job['direct']=True;self.show(job,'Leaving the run for Great Temple of Balthazar','starting');return
-        if running:
-            self.show(job,'Stopping the current run','starting');desktop.requests.put(('restart',key,session,path));return
+        if running:self.show(job,'Leaving the run for Great Temple of Balthazar' if job.get('partner') else 'Leaving the run','starting');return
         self.show(job,'Starting the game','starting');desktop.launch([key])
         if not desktop.account_busy(key):
             self.finish(job,'failed','The bot did not start: '+desktop.tree.set(key,'status'))
@@ -2877,19 +2872,23 @@ class InventoryQueue:
             if age>self.QUIET_SECONDS:self.finish(job,'failed','The bot stopped reporting. Last step: '+status.get('text',''));return
             if not job.get('cancelling'):self.show(job,status.get('text',''),'running')
             return
-        if job.get('direct') and time.time()-job.get('started',0)>(self.LEAVE_SECONDS if job.get('now') else self.TAKE_SECONDS) and self.file(job).exists() and not self.session_gone(job):
-            if job.get('now'):  # taken back first, so that the bot does not begin just before it is stopped
-                if not self.discard(self.file(job)):return
-                job['now']=False
-                try:self.write(job)
-                except OSError as exc:self.finish(job,'failed','Could not write the job file: '+str(exc));return
-            job.pop('direct');job['started']=time.time();self.desktop.layout_run.keep(job['account'],False);self.show(job,'Restarting the bot for this step','starting')  # it went on farming, or is stuck
+        if job.get('direct') and self.unanswered(job)>self.TAKE_SECONDS and not self.session_gone(job):
+            # Taken back first, so that the bot does not begin just before it is stopped.
+            if not self.discard(self.file(job)):return
+            job['now']=False
+            try:self.write(job)
+            except OSError as exc:self.finish(job,'failed','Could not write the job file: '+str(exc));return
+            job.pop('direct');job['started']=time.time();self.desktop.layout_run.keep(job['account'],False);self.show(job,'The bot does not answer: restarting it','starting')
             self.desktop.requests.put(('restart',job['account'],self.desktop.sessions[job['account']],self.file(job)));return
         if self.closed(job):self.finish(job,'failed','The bot closed before it could begin')
         elif time.time()-job.get('started',0)>self.START_SECONDS:self.finish(job,'failed','The game did not get ready within 15 minutes')
 
-    TAKE_SECONDS=20
-    LEAVE_SECONDS=60  # out of the middle of a run, or of something that cannot be broken off
+    TAKE_SECONDS=60
+    def unanswered(self,job):
+        """How long the bot has let the job file lie. One that is alive but busy (Buy Cons) keeps touching it (Inv_AbortTick)."""
+        try:return time.time()-max(job.get('started',0),self.file(job).stat().st_mtime)
+        except OSError:return 0  # taken
+
     PAIR_SECONDS=60
     def finish(self,job,state,text):
         self.gone.pop(job['id'],None)
@@ -3030,7 +3029,7 @@ class LayoutRun:
             del self.data['accounts'][key];self.save();session=desktop.sessions.get(key)
             if session is None or session['stopping'] or session['process'].poll() is not None:continue
             if entry['was']=='stop' and entry.get('opened'):session['stopping']=True;desktop.requests.put(('stop',key,session,None))
-            elif entry['was']=='farm' and entry.get('held'):desktop.paused_accounts.discard(key);desktop.requests.put(('restart',key,session,None))
+            elif entry['was']=='farm' and entry.get('held'):desktop.paused_accounts.discard(key);desktop.requests.put(('command',key,session,'Resume'))
 
     AUTO_SECONDS=1800;AUTO_SLOTS=3  # between two automatic runs; fewer slots are not worth stopping a bot
     next_look=0.0;last_auto=None
