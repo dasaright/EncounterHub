@@ -11,7 +11,7 @@
 	Superior Vigor, 3x Attunement; Sword/Axe/Spear of Enchanting (+5 energy) + shield +45^ench / +10 vs Earth).
 
 	Shared with the Fiber farm (FiberFarm.au3): Farm_UseSkill, salvaging, rare-weapon storage, inventory
-	clean-up, and the global Buy Cons gold trigger after every run.
+	clean-up, and the automatic gold trigger after every run.
 
 	Config\supply.ini [Vaettir] (optional): PickUpMapPieces=false, PickUpMesmerTomes=false
 	Written by the hub (Farm Options): EventItemsOnly, SalvageLoot, KeepGlacialStones, PickUpMapPieces,

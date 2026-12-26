@@ -83,16 +83,11 @@ class QtDesktop(unittest.TestCase):
         self.assertEqual(target.read_bytes(),base64.b64decode(APP_ICON_DATA))
         self.assertEqual(target.read_bytes(),(Path(__file__).resolve().parents[1]/'assets/taco-dagger.ico').read_bytes())
 
-    def test_desktop_exposes_supply_count_sync_hook(self):
-        import app_main as engine
-        self.assertIs(self.window.sync_supply_counts.__func__,engine.Hub.sync_supply_counts)
-
     def test_native_columns_and_action_buttons(self):
         from qt_app import COLUMNS
-        self.assertEqual(self.window.table.columnCount(),19)
-        self.assertEqual(self.window.table.horizontalHeaderItem(17).text(),'Res Scrolls')
-        self.assertEqual(self.window.table.horizontalHeaderItem(18).text(),'Cons')
-        self.assertEqual(COLUMNS,('check','account','character','farm','status','command','render','ontop','pause','resume','trade','stop','launch','buycons','automatic','manual','storage','res_scrolls','cons'))
+        self.assertEqual(self.window.table.columnCount(),13)
+        self.assertEqual(self.window.table.horizontalHeaderItem(12).text(),'Automatically Craft')
+        self.assertEqual(COLUMNS,('check','account','character','farm','status','command','render','pause','resume','trade','stop','launch','automatic'))
         self.assertEqual(self.window.row_widgets['Character One']['farm'].currentText(),'Ministerial')
         self.assertEqual(self.window.tree.set('Character One','character'),'Character One')
         self.window.command=Mock();self.window.launch=Mock();self.window.stop=Mock()
@@ -100,15 +95,13 @@ class QtDesktop(unittest.TestCase):
         self.window.command.reset_mock();self.window.row_widgets['Character One']['trade'].click()
         self.window.command.assert_called_once_with('Trade Mode',['Character One'])
         self.window.row_widgets['Character One']['launch'].click();self.window.launch.assert_called_once_with(['Character One'])
-        self.assertFalse(self.window.row_widgets['Character One']['buycons'].isEnabled())
         self.assertEqual(self.window.row_widgets['Character One']['automatic'].currentText(),'Res Scrolls')
-        self.assertEqual(self.window.row_widgets['Character One']['manual'].currentText(),'Res Scrolls')
         self.assertEqual(self.window.checked,set())
     def test_columns_resize_without_overlay_misalignment(self):
         w=self.window;before=w.table.columnWidth(1)
         w.resize(1700,640);self.app.processEvents();self.app.processEvents()
         w.resize(1700,640);self.app.processEvents();w.fit_columns();self.app.processEvents()
-        for key in ('pause','resume','trade','stop','launch','buycons'):
+        for key in ('pause','resume','trade','stop','launch'):
             widget=w.row_widgets['Character One'][key]
             self.assertGreaterEqual(widget.width(),58)
         w.resize(900,460);self.app.processEvents()
@@ -136,25 +129,26 @@ class QtDesktop(unittest.TestCase):
     def test_account_profiles_are_saved_per_character_and_written_to_bot_ini(self):
         w=self.window
         w.row_widgets['Character One']['automatic'].setCurrentText('Grail of Might')
-        w.row_widgets['Character One']['manual'].setCurrentText('Armor of Salvation')
         self.assertEqual(w.account_supply_profiles['Character One']['automatic_profile'],'Grail of Might')
-        self.assertEqual(w.account_supply_profiles['Character One']['manual_profile'],'Armor of Salvation')
         import configparser
         ini=configparser.ConfigParser()
         ini.read(w.exe.parent/'Config'/'supply.ini')
         self.assertEqual(ini['Character:Character One']['AutomaticProfile'],'Grail of Might')
-        self.assertEqual(ini['Character:Character One']['ManualProfile'],'Armor of Salvation')
+        self.assertNotIn('ManualProfile',ini['Character:Character One'])
 
-    def test_buy_cons_is_available_during_active_session_and_queues_character_request(self):
+    def test_removed_columns_are_ignored_when_a_bot_still_reports_them(self):
         w=self.window;name='Character One'
-        w.sessions[name]=w.session(FakeOwnedProcess(None),'run')
-        w.update_buycons_button(name)
-        self.assertTrue(w.row_widgets[name]['buycons'].isEnabled())
-        w.request_supply_purchase(name)
-        request=w.exe.parent/'Config'/('supply.manual.'+w.supply_file_key(name)+'.request')
-        self.assertTrue(request.exists())
-        self.assertIn(name,w.buy_cons_pending)
-        self.assertFalse(w.row_widgets[name]['buycons'].isEnabled())
+        for column,value in (('ontop','1'),('_ontop_enabled',True),('_render_enabled',True),('render','1')):w.monitor_events.put((name,column,value))
+        w.tick()
+        self.assertTrue(w.row_widgets[name]['render'].isChecked())
+        self.assertFalse(w.row_action(name,'buycons'))
+
+    def test_the_farm_is_locked_while_the_bot_runs(self):
+        w=self.window;name='Character One'
+        w.sessions[name]=w.session(FakeOwnedProcess(None),'run');w.update_farm_lock(name)
+        self.assertFalse(w.row_widgets[name]['farm'].isEnabled())
+        w.sessions.clear();w.update_farm_lock(name)
+        self.assertTrue(w.row_widgets[name]['farm'].isEnabled())
 
     def test_fiber_farm_plays_the_accounts_ranger_from_the_character_manager(self):
         import configparser
@@ -1462,21 +1456,3 @@ class RecoveryStart(unittest.TestCase):
         self.assertIn('disabled',recover_start(native,'Char',session,[12],{'Start':34},now=100))
         self.assertNotIn('recovery_attempted',session)
 
-class StorageCounter(unittest.TestCase):
-    def test_count_label_is_chosen_instead_of_per_run(self):
-        from app_main import storage_counter_control
-        native=Mock();native.kind.return_value='Static'
-        native.text.side_effect=lambda h:{1:'– Put in Storage',2:'120',3:'2'}[h]
-        native.u.GetDlgCtrlID.side_effect=lambda h:{1:100,2:101,3:102}[h]
-        native.rect.side_effect=lambda h:{1:(21,350,140,370),2:(173,350,325,370),3:(325,350,477,370)}[h]
-        self.assertEqual(storage_counter_control(native,[1,3,2]),2)
-    def test_geometry_fallback_chooses_leftmost_count(self):
-        from app_main import storage_counter_control
-        native=Mock();native.kind.return_value='Static';native.u.GetDlgCtrlID.return_value=0
-        native.text.side_effect=lambda h:{1:'– Put in Storage',2:'1,234',3:'3.2'}[h]
-        native.rect.side_effect=lambda h:{1:(21,350,140,370),2:(173,350,325,370),3:(325,350,477,370)}[h]
-        self.assertEqual(storage_counter_control(native,[1,2,3]),2)
-    def test_missing_stat_is_not_reported_as_zero(self):
-        from app_main import storage_counter_control
-        native=Mock();native.kind.return_value='Static';native.text.return_value='Other statistic'
-        self.assertIsNone(storage_counter_control(native,[1]))

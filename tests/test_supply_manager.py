@@ -7,8 +7,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import supply_manager
 from supply_manager import (
     RECIPES, recipe_cost, production_costs, full_conset_cost,
-    ecto_equivalent, armbrace_equivalent, meets_manual_conset_value_limit,
-    may_sell_ectoplasm, automatic_replenishment_due,
+    ecto_equivalent, armbrace_equivalent,
+    automatic_replenishment_due,
     choose_full_conset_component, may_buy_more_materials,
     material_batches, normalize_config,
 )
@@ -51,22 +51,6 @@ class SupplyPricingTests(unittest.TestCase):
         self.assertEqual(armbrace_equivalent(14000, 7000, 35), 2 / 35)
         self.assertIsNone(ecto_equivalent(100, 0))
 
-    def test_manual_conset_economic_ceiling_is_80_percent_of_one_ecto(self):
-        config = {
-            "ecto_price": 100000,
-            "material_prices_per_10": {
-                "bones": 0, "plant_fibers": 0, "dust": 0, "feathers": 0, "iron": 0,
-            },
-        }
-        self.assertTrue(meets_manual_conset_value_limit(config))
-        config["material_prices_per_10"]["iron"] = 8000
-        self.assertFalse(meets_manual_conset_value_limit(config))
-
-    def test_minimum_ecto_sale_price(self):
-        self.assertTrue(may_sell_ectoplasm(7000, 7000))
-        self.assertFalse(may_sell_ectoplasm(6999, 7000))
-        self.assertFalse(may_sell_ectoplasm(0, 0))
-
     def test_bank_threshold(self):
         self.assertFalse(automatic_replenishment_due(799999, 800000))
         self.assertTrue(automatic_replenishment_due(800000, 800000))
@@ -85,9 +69,10 @@ class SupplyPricingTests(unittest.TestCase):
             material_batches(-1)
 
     def test_config_normalization_preserves_new_defaults(self):
-        config = normalize_config({"bank_gold_threshold": "800000", "manual_profile": "invalid"})
+        config = normalize_config({"bank_gold_threshold": "800000", "automatic_profile": "invalid", "manual_profile": "Res Scrolls"})
         self.assertEqual(config["bank_gold_threshold"], 800000)
-        self.assertEqual(config["manual_profile"], "Res Scrolls")
+        self.assertEqual(config["automatic_profile"], "Res Scrolls")
+        self.assertNotIn("manual_profile", config)
         self.assertEqual(config["ectos_per_armbrace"], 35.0)
 
 class Inventory(unittest.TestCase):

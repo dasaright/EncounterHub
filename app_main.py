@@ -13,7 +13,7 @@ import time
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
-VERSION = '2.19.0'
+VERSION = '2.20.0'
 
 
 def command_action(command, buttons):
@@ -257,35 +257,6 @@ def recover_start(native,name,session,children,buttons,now=None):
         session.update(recovery_attempted=True,phase='recovering',deadline=now+120)
         return 'Recovery Start sent; checking for startup (up to 2 minutes)'
     return 'Needs attention; Start is disabled or unresponsive'
-
-
-def storage_counter_control(native,children):
-    for anchor in children:
-        if native.kind(anchor)!='Static' or 'put in storage' not in native.text(anchor).lower():continue
-        anchor_id=native.u.GetDlgCtrlID(anchor)
-        rect=native.rect(anchor)
-        candidates=[]
-        for control in children:
-            if control==anchor or native.kind(control)!='Static':continue
-            value=native.text(control).strip().replace(',','')
-            if not value.isdigit():continue
-            # AutoIt creates the Count label immediately after its row caption.
-            if anchor_id>0 and native.u.GetDlgCtrlID(control)==anchor_id+1:return control
-            other=native.rect(control)
-            if rect and other and other[0]>rect[0] and abs(other[1]-rect[1])<=3:
-                candidates.append((other[0],control))
-        if candidates:return min(candidates)[1]
-    return None
-
-
-def stat_counter_control(native,children,caption):
-    """Find a hidden bot telemetry label's adjacent value control."""
-    for anchor in children:
-        if native.kind(anchor)=='Static' and native.text(anchor).strip().casefold()==caption.casefold():
-            anchor_id=native.u.GetDlgCtrlID(anchor)
-            for control in children:
-                if control!=anchor and native.kind(control)=='Static' and native.u.GetDlgCtrlID(control)==anchor_id+1:return control
-    return None
 
 
 class JobProcess:
@@ -696,35 +667,6 @@ class Hub:
             if actual is not None:self.report(name,key,'1' if actual else '0')
             self.report(name,'_'+key+'_enabled',enabled and actual is not None and key not in s.get('option_requests',{}))
 
-    def sync_storage(self,name,s):
-        if time.monotonic()<s.get('next_storage',0):return
-        s['next_storage']=time.monotonic()+2
-        window=s.get('window')
-        if not window or not self.native.u.IsWindow(window):
-            window=self.native.window(s['process'].pid)
-        if not window:return
-        control=s.get('storage_control')
-        if not control or not self.native.u.IsWindow(control):
-            control=storage_counter_control(self.native,self.native.children(window))
-            s['storage_control']=control
-        if control:
-            value=self.native.text(control).strip().replace(',','')
-            if value.isdigit():self.report(name,'storage',str(int(value)))
-
-    def sync_supply_counts(self,name,s):
-        if time.monotonic()<s.get('next_supply_counts',0):return
-        s['next_supply_counts']=time.monotonic()+2
-        window=s.get('window')
-        if not window or not self.native.u.IsWindow(window):return
-        children=self.native.children(window)
-        if not isinstance(children,(list,tuple)):return
-        for key,caption in (('res_scrolls','Res Scrolls'),('cons','Cons')):
-            control=s.get(key+'_control')
-            if not control or not self.native.u.IsWindow(control):control=stat_counter_control(self.native,children,caption);s[key+'_control']=control
-            if control:
-                value=self.native.text(control).strip().replace(',','')
-                if re.fullmatch(r'\d+',value):self.report(name,key,str(int(value)))
-
     def step(self,name,s):
         # Rows may be accounts; the bot window and its character list use the session's character.
         character=s.get('character',name)
@@ -756,8 +698,6 @@ class Hub:
             elif s.get('shown_state'):self.report(name,'command','')
             s['shown_state']=None
             return
-        self.sync_storage(name,s)
-        self.sync_supply_counts(name,s)
         sync_activity=getattr(self,'sync_activity',None)
         if sync_activity:sync_activity(name,s)
         # A running bot with no command needs only a cheap process liveness check.

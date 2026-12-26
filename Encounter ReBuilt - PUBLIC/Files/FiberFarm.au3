@@ -8,10 +8,10 @@
 	  - Once the stored fiber (bags + storage + material storage) reaches [Fiber] Threshold in
 	    Config\supply.ini (default 6500), it travels to Embark Beach, buys the bones that are missing
 	    to match the fiber (stored bones are used first), crafts Scrolls of Resurrection at Alcus
-	    Nailbiter with the same trader/crafter routines as the Buy Cons supply run, stores everything
+	    Nailbiter with the same trader/crafter routines as the automatic supply run, stores everything
 	    and resumes. Bones are bought and crafted in rounds sized to the free bag slots, so they never
 	    need storage space.
-	  - The global Buy Cons gold trigger (Supply_CheckRequests) runs after every fiber run, exactly as
+	  - The automatic gold trigger (Supply_CheckRequests) runs after every fiber run, exactly as
 	    it does after every Ministerial run.
 
 	Config\farms.ini (written by Encounter Hub):
@@ -222,7 +222,7 @@ Func Fiber_Main()
 	AddOns_PurgeHook()
 
 	If Map_GetMapID() <> $GC_I_FIBER_OUTPOST Then
-		; e.g. after a Buy Cons supply run or a scroll trip
+		; e.g. after a supply run or a scroll trip
 		If Not HeartbeatStep("Fiber_Setup", "Fiber_Setup") Then
 			If Quest18_ForcePauseReturn() Then Return True
 			Return SetError(1, 0, False)
@@ -748,7 +748,7 @@ Func Fiber_CraftScrolls()
 		If $l_i_Crafted < $l_i_Round Then ExitLoop
 	WEnd
 
-	; 3. Bank scrolls and leftover materials (same clean-up as the Buy Cons routine).
+	; 3. Bank scrolls and leftover materials (same clean-up as the supply routine).
 	Supply_CleanInventory()
 	Supply_KeepGold()
 	$g_i_FiberScrollsCrafted += $l_i_Made
