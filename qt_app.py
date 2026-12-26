@@ -24,7 +24,7 @@ from supply_manager import SupplyDialog, normalize_config, PROFILES, MARKET_FILE
 from supply_manager import (INVENTORY_STORAGE, INVENTORY_STORAGE_NAME, inventory_file_key, build_inventory, inventory_groups,
     available_quantity, deletable_quantity, without_characters, hidden_key, plan_layout, valid_plan_options, layout_goal, LayoutState, next_layout_jobs, inventory_job_text, parse_job_status, matching_first, search_tokens,
     parse_requests, named_items, request_stock, request_unit, SINGLES, Stacks, without_year, pick_items, trading_characters, STACK, TAKE_ALL, taker_name, chest_slots, estimated_slots, free_spaces, open_space_goal, counts_stacks, with_stacks,
-    by_stacks, amount_text, amount_of_item, job_contents, stacked_here, tooltip_lines, sell_post)
+    by_stacks, amount_text, amount_of_item, pile_sizes, trade_load, spread_amount, TRADE_SLOTS, job_contents, stacked_here, tooltip_lines, sell_post)
 
 
 
@@ -3498,15 +3498,17 @@ class TradeTree(QTreeWidget):
 
 
 class AmountSpin(QSpinBox):
-    """How many of an item to take: one by one, or in full stacks with everything there is as the last step."""
+    """How many of an item to take: one by one, or in full stacks with everything there is as the last step.
+    In stacks "3" means 3 stacks; "3 items", "2 stacks + 40" or a number above the stacks there are means single items."""
     picked=Signal(int)
-    stacks=False;total=1;actual=1;at=None
+    stacks=False;total=1;actual=1;at=None;typed=''
 
     def __init__(self,parts,stacks,quantity):
-        super().__init__();self.stacks=stacks;self.total=sum(parts)
-        full=sum(part//STACK for part in parts)
+        super().__init__();self.total=sum(parts);full=self.full=sum(part//STACK for part in parts)
+        self.stacks=stacks=bool(stacks and full)  # less than one stack is counted
         self.setRange(1,full+(self.total>full*STACK) if stacks else self.total);self.setKeyboardTracking(False);self.setAutoFillBackground(True)
-        self.setToolTip('of '+amount_text(self.total,stacks));self.show_amount(quantity);self.valueChanged.connect(self.changed)
+        self.setToolTip('of '+amount_text(self.total,stacks)+('\nType 3 for 3 stacks, or "3 items"' if stacks else ''));self.show_amount(quantity);self.valueChanged.connect(self.changed)
+        self.lineEdit().textEdited.connect(lambda text:setattr(self,'typed',text));self.editingFinished.connect(self.take_typed)
 
     def amount(self,value):return self.total if value>=self.maximum() else value*STACK if self.stacks else value
 
@@ -3519,8 +3521,22 @@ class AmountSpin(QSpinBox):
 
     def textFromValue(self,value):return amount_text(self.actual if value==self.at else self.amount(value),self.stacks)
 
+    def single_items(self,text):
+        """The exact number of items a typed text asks for, or None when it means whole stacks."""
+        if not self.stacks:return None
+        both=re.fullmatch(r'\s*([\d,]+)\s*(?:stacks?)?\s*\+\s*([\d,]+)\s*',text,re.I);items=re.fullmatch(r'\s*([\d,]+)\s*(?:x|items?|pcs|pieces?)\s*',text,re.I);bare=re.fullmatch(r'\s*([\d,]+)\s*',text)
+        number=lambda digits:int(digits.replace(',','') or 0)
+        if both:return number(both[1])*STACK+number(both[2])
+        if items:return number(items[1])
+        return number(bare[1]) if bare and number(bare[1])>self.full else None
+
+    def take_typed(self):
+        typed,self.typed=self.typed,'';amount=self.single_items(typed)
+        if amount is None:return
+        self.show_amount(max(1,min(self.total,amount)));self.picked.emit(self.actual)
+
     def valueFromText(self,text):
-        if text==self.textFromValue(self.value()):return self.value()
+        if text==self.textFromValue(self.value()) or self.single_items(text) is not None:return self.value()
         digits=re.match(r'\s*([\d,]+)',text);number=int(digits[1].replace(',','') or 0) if digits else self.value()
         return max(1,min(self.maximum(),number))
 
@@ -3611,7 +3627,7 @@ class InventoryPane(QWidget):
 
     def __init__(self,host):
         super().__init__();self.host=host;self.files={};self.stamps={};self.inventory={};self.jobs=[];self.traders=[];self.desk='';self.spaces=0
-        self.waiting=False;self.loaded=False;self.accounts_shown=None;self.entries=[];self.line_keys=[];self.lines={};self.jobs_shown=None;self.expanded=set();self.amounts={}
+        self.waiting=False;self.loaded=False;self.accounts_shown=None;self.entries=[];self.line_keys=[];self.lines={};self.wants={};self.jobs_shown=None;self.expanded=set();self.amounts={};self.pools={}
         self.entry_keys=[];self.checked={};self.toggled=False;self.hidden=set();self.counts={};self.visible_keys=set();self.plan_options={};self.away=set();self.mains={};self.layout={};self.groups=[]
         layout=QVBoxLayout(self);layout.setContentsMargins(16,16,16,16);layout.setSpacing(12)
         split=QSplitter(Qt.Orientation.Horizontal);layout.addWidget(split,1)
@@ -3674,7 +3690,7 @@ class InventoryPane(QWidget):
         self.custom=QLineEdit();self.custom.setPlaceholderText('Character name for this one trade');self.custom.setMaxLength(19);self.custom.hide();trade.addWidget(self.custom)
         self.custom.setToolTip('Only this very character can take the items. It is not added to the Registered Traders or to a friend list.')
         self.trader.currentIndexChanged.connect(self.trader_chosen)
-        self.trade=TradeTree(self);self.trade.setColumnCount(3);self.trade.setHeaderLabels(('Item','Qty','From'));self.trade.setRootIsDecorated(False)
+        self.trade=TradeTree(self);self.trade.setColumnCount(3);self.trade.setHeaderLabels(('Item','Qty','From'))
         self.trade.setAlternatingRowColors(True);self.trade.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.trade.setColumnWidth(0,200);self.trade.setColumnWidth(1,140);trade.addWidget(self.trade,1)
         self.hint=QLabel('Drag items here from Stored, or tick them and press Trade.');self.hint.setWordWrap(True);self.hint.setStyleSheet('color:#8b9aab;');trade.addWidget(self.hint)
@@ -3695,6 +3711,7 @@ class InventoryPane(QWidget):
         self.debounce=QTimer(self);self.debounce.setSingleShot(True);self.debounce.setInterval(200);self.debounce.timeout.connect(self.refresh_stored)
         self.search.textChanged.connect(lambda text:self.debounce.start())
         self.scope.currentIndexChanged.connect(lambda index:self.refresh_stored());self.account.currentIndexChanged.connect(lambda index:self.refresh_stored())
+        self.planner=QTimer(self);self.planner.setSingleShot(True);self.planner.setInterval(0);self.planner.timeout.connect(self.plan_trade)  # not while the field is still at work
         self.poller=QTimer(self);self.poller.timeout.connect(self.poll);self.poller.start(2500)
 
     # ----- data -----------------------------------------------------------------------------------------------------
@@ -3844,7 +3861,7 @@ class InventoryPane(QWidget):
     def set_checked(self,rows,on):
         for row in rows:
             for key,entry in self.entries_of(row).items():
-                self.amounts.pop(key,None)
+                self.amounts.pop(key,None);self.pools.pop(key,None)
                 if on:self.checked[key]=entry
                 else:self.checked.pop(key,None)
         self.mark_checked()
@@ -3856,10 +3873,10 @@ class InventoryPane(QWidget):
     def ticked_places(self):return [(account,who,self.ticked_amount(key),item) for key,(account,who,_,item) in self.checked.items()]
 
     def show_amount(self,row,shown):
-        """A ticked row of several equal items gets a field in Qty for how many of them."""
-        entries=self.entries_of(row) if shown and not row.data(0,self.CATEGORY) else {};chosen=[key for key in entries if key in self.checked];spin=self.stored.itemWidget(row,1)
+        """A ticked row of several equal items gets a field in Qty for how many of them, also the one for all accounts together."""
+        entries=self.usable_entries(row) if shown and '/' in (row.data(0,self.CATEGORY) or '/') else {};chosen=[key for key in entries if key in self.checked];spin=self.stored.itemWidget(row,1)
         total=sum(entry[2] for entry in entries.values())
-        if not chosen or total<2 or not next(iter(entries.values()))[3]['stackable']:
+        if not chosen or total<2 or not all(entry[3]['stackable'] for entry in entries.values()):
             if spin:spin.hide();self.stored.removeItemWidget(row,1)  # Qt deletes it a moment later
             return
         quantity=sum(self.ticked_amount(key) for key in chosen)
@@ -3867,15 +3884,36 @@ class InventoryPane(QWidget):
         spin=AmountSpin([entry[2] for entry in entries.values()],by_stacks(next(iter(entries.values()))[3]),quantity)
         spin.picked.connect(lambda amount,row=row:self.pick_amount(row,amount));self.stored.setItemWidget(row,1,spin)
 
+    def usable_entries(self,row):
+        """What can be chosen from in a row: the tradable ones, unless none is."""
+        entries=self.entries_of(row);free={key:entry for key,entry in entries.items() if not entry[3]['blocked']}
+        return free or entries
+
+    def bases(self):return {key:self.mains.get(key) or (names[0] if names else '') for key,names in self.host.account_characters.items()}
+
+    @staticmethod
+    def slots_for(item,quantity):return -(-quantity//STACK) if item['stackable'] else quantity
+
+    def spread(self,held,amount,used):
+        """held: {key: (account, who, quantity, item)} -> {key: quantity} for an amount, from the fewest characters and trades."""
+        stacks=all(by_stacks(entry[3]) for entry in held.values()) and not amount%STACK and amount<=sum(entry[2]//STACK for entry in held.values())*STACK
+        most={key:entry[2]//STACK*STACK if stacks else entry[2] for key,entry in held.items()};places={};result={}
+        for account,who,quantity,item in held.values():places.setdefault((account,who),[]).extend(pile_sizes(self.inventory,account,who,item,quantity,stacks))
+        taken=spread_amount(places,amount,self.bases(),used)
+        for key,(account,who,_,_) in sorted(held.items(),key=lambda e:-most[e[0]]):
+            part=min(most[key],taken.get((account,who),0))
+            if part:result[key]=part;taken[account,who]-=part
+        return result
+
     def pick_amount(self,row,amount):
-        """Take that many from as few places as possible: those ticked already first, then the biggest pile."""
-        entries=self.entries_of(row);left=amount;everything=amount>=sum(entry[2] for entry in entries.values())
-        for key,entry in sorted(entries.items(),key=lambda e:(e[0] not in self.checked,-e[1][2])):
-            most=entry[2] if everything or not by_stacks(entry[3]) else entry[2]//STACK*STACK
-            take=min(left,most);left-=take;self.amounts.pop(key,None)
-            if not take:self.checked.pop(key,None);continue
-            self.checked[key]=entry
-            if take<entry[2]:self.amounts[key]=take
+        """Take that many from as few characters and trades as possible, counting those ticked for something else anyway."""
+        entries=self.usable_entries(row);keys=set(self.entries_of(row))
+        used=trade_load([(entry[0],entry[1],self.slots_for(entry[3],self.ticked_amount(key))) for key,entry in self.checked.items() if key not in keys],self.bases())
+        taken=self.spread(entries,amount,used)
+        for key in keys:self.checked.pop(key,None);self.amounts.pop(key,None);self.pools.pop(key,None)
+        for key,part in taken.items():
+            self.checked[key]=entries[key];self.pools[key]=entries  # the Trade pane may choose again from all of them
+            if part<entries[key][2]:self.amounts[key]=part
         self.mark_checked()
 
     def mark_checked(self):
@@ -3900,7 +3938,7 @@ class InventoryPane(QWidget):
             self.set_checked([r for r in self.stored.selectedItems() if not r.data(0,self.CATEGORY)],True);return
         self.set_checked([row],row.checkState(0)!=Qt.CheckState.Checked)
 
-    def clear_checked(self):self.checked.clear();self.amounts.clear();self.mark_checked()
+    def clear_checked(self):self.checked.clear();self.amounts.clear();self.pools.clear();self.mark_checked()
 
     def all_hidden(self):
         return bool(self.checked) and all(hidden_key(account,item) in self.hidden for account,_,_,item in self.checked.values())
@@ -3913,7 +3951,7 @@ class InventoryPane(QWidget):
         self.checked_label.setText('' if not count else f'{count:,} selected'+(f' ({unseen:,} not shown right now)' if unseen else ''))
 
     def trade_checked(self):
-        self.add_places(self.ticked_places());self.clear_checked()
+        self.add_places(self.ticked_places(),[entry for pool in {id(p):p for p in self.pools.values()}.values() for entry in pool.values()]);self.clear_checked()
 
     POST_ITEMS=150
     def post_entries(self):
@@ -4110,48 +4148,84 @@ class InventoryPane(QWidget):
 
     def add_items(self,items):self.add_places([place for tree_item in items for place in self.places_of(tree_item)])
 
-    def add_places(self,places):
+    def add_places(self,places,pool=()):
+        """Items for the trade. pool: more places the same items may come from when the amount is changed here."""
         blocked=[]
-        for account,who,quantity,item in places:
-            if item['blocked']:blocked.append(item['name']+' ('+item['blocked']+')');continue
-            key=(account,who,item['model'],item['extra'],item['code'])
-            available=available_quantity(self.inventory,account,who,item)
+        for account,who,quantity,item in (*((a,w,0,i) for a,w,_,i in pool),*places):
+            if item['blocked']:
+                if quantity:blocked.append(item['name']+' ('+item['blocked']+')')
+                continue
+            place=(account,who,item['model'],item['extra'],item['code']);available=available_quantity(self.inventory,account,who,item)
             if available<1:continue
-            line=self.lines.get(key)
-            if line:line['quantity']=min(available,line['quantity']+quantity);line['available']=available
-            else:self.lines[key]={'account':account,'who':who,'item':item,'quantity':min(quantity,available),'available':available}
-        self.show_lines()
+            want=self.wants.setdefault(place[2:] if item['stackable'] else place,{'item':item,'amount':0,'pool':{}})
+            want['pool'][place]=(account,who,available,item);want['amount']+=quantity
+        self.plan_trade()
         if blocked:self.hint.setText('Cannot be traded: '+', '.join(dict.fromkeys(blocked)))
 
+    @staticmethod
+    def held(want):return sum(entry[2] for entry in want['pool'].values())
+
+    def plan_trade(self):
+        """Choose the characters for everything in the pane together, so that the items share them where they can."""
+        for want in self.wants.values():want['amount']=min(want['amount'],self.held(want))
+        self.wants={kind:want for kind,want in self.wants.items() if want['amount']>0}
+        order=sorted(self.wants,key=lambda kind:(self.wants[kind]['amount']<self.held(self.wants[kind]),len(self.wants[kind]['pool'])));taken={}  # no choice, then least choice first
+        for _ in range(2):
+            for kind in order:
+                want=self.wants[kind]
+                used=trade_load([(place[0],place[1],self.slots_for(self.wants[other]['item'],part)) for other,parts in taken.items() if other!=kind for place,part in parts.items()],self.bases())
+                taken[kind]=self.spread(want['pool'],want['amount'],used)
+        self.lines={place:{'account':place[0],'who':place[1],'item':want['item'],'quantity':taken[kind][place],'available':entry[2]}
+                    for kind,want in self.wants.items() for place,entry in want['pool'].items() if place in taken[kind]}
+        self.show_lines()
+
+    def trade_size(self):
+        """(characters, trades) of what is in the pane."""
+        load=trade_load([(line['account'],line['who'],self.slots_for(line['item'],line['quantity'])) for line in self.lines.values()],self.bases())
+        return len(load),sum(-(-slots//TRADE_SLOTS) for slots in load.values())
+
     def show_lines(self):
-        self.trade.clear();self.line_keys=list(self.lines)
-        for index,(key,line) in enumerate(self.lines.items()):
-            row=QTreeWidgetItem([line['item']['name'],'',self.host.account_label(line['account'])+' — '+self.place_name(line['who'])])
-            row.setData(0,self.PLACES,index);row.setToolTip(0,'\n'.join([line['item']['name']]+line['item']['details']))
-            if line['item']['rarity'] in RARITY_COLORS:row.setForeground(0,QColor(RARITY_COLORS[line['item']['rarity']]))
-            self.trade.addTopLevelItem(row)
-            if line['available']>1:
-                spin=AmountSpin([line['available']],by_stacks(line['item']),line['quantity'])
-                spin.picked.connect(lambda amount,entry=line:entry.update(quantity=amount));self.trade.setItemWidget(row,1,spin)
+        opened={self.line_keys[self.trade.topLevelItem(i).data(0,self.PLACES)][0] for i in range(self.trade.topLevelItemCount()) if self.trade.topLevelItem(i).isExpanded()}
+        self.trade.clear();self.line_keys=[];plural=lambda n,word:f'{n:,} {word}'+('' if n==1 else 's')
+        def add(parent,kind,place,texts):
+            row=QTreeWidgetItem(texts);row.setData(0,self.PLACES,len(self.line_keys));self.line_keys.append((kind,place));parent.addChild(row);return row
+        for kind,want in self.wants.items():
+            item=want['item'];mine=[(place,self.lines[place]) for place in want['pool'] if place in self.lines];name=lambda line:self.host.account_label(line['account'])+' — '+self.place_name(line['who'])
+            where=name(mine[0][1]) if len(mine)==1 else plural(len(mine),'place')+' on '+plural(len({place[0] for place,_ in mine}),'account')
+            row=add(self.trade.invisibleRootItem(),kind,None,[item['name'],'',where])
+            row.setToolTip(0,'\n'.join([item['name']]+item['details']));row.setToolTip(2,'\n'.join(amount_text(line['quantity'],by_stacks(item))+'  '+name(line) for _,line in mine))
+            if item['rarity'] in RARITY_COLORS:row.setForeground(0,QColor(RARITY_COLORS[item['rarity']]))
+            for place,line in mine if len(mine)>1 else ():add(row,kind,place,['',amount_text(line['quantity'],by_stacks(item)),name(line)])
+            row.setExpanded(kind in opened)
+            if self.held(want)>1:
+                spin=AmountSpin([entry[2] for entry in want['pool'].values()],by_stacks(item),want['amount'])
+                spin.picked.connect(lambda amount,want=want:(want.update(amount=amount),self.planner.start()));self.trade.setItemWidget(row,1,spin)
             else:row.setText(1,'1')
-        self.hint.setText(str(len(self.lines))+' item(s) to trade.' if self.lines else 'Drag items here from Stored, or tick them and press Trade.')
+        characters,trades=self.trade_size()
+        self.hint.setText(f"{plural(len(self.wants),'item')} to trade: {plural(characters,'character')}, {plural(trades,'trade')}." if self.lines else 'Drag items here from Stored, or tick them and press Trade.')
 
     def check_lines(self):
         """New snapshots: drop what is gone, lower what shrank."""
         changed=False
-        for key,line in list(self.lines.items()):
-            available=available_quantity(self.inventory,line['account'],line['who'],line['item'])
-            if available==line['available']:continue
-            changed=True
-            if available<1:del self.lines[key]
-            else:line['available']=available;line['quantity']=min(line['quantity'],available)
-        if changed:self.show_lines()
+        for want in self.wants.values():
+            for place,entry in list(want['pool'].items()):
+                available=available_quantity(self.inventory,place[0],place[1],entry[3])
+                if available==entry[2]:continue
+                changed=True
+                if available<1:del want['pool'][place]
+                else:want['pool'][place]=(*entry[:2],available,entry[3])
+        if changed:self.plan_trade()
 
     def remove_selected(self):
-        for item in self.trade.selectedItems():self.lines.pop(self.line_keys[item.data(0,self.PLACES)],None)
-        self.show_lines()
+        """A whole item, or one of the places it would come from (then only that part)."""
+        for kind,place in [self.line_keys[item.data(0,self.PLACES)] for item in self.trade.selectedItems()]:
+            want=self.wants.get(kind)
+            if want is None:continue
+            if place is None:del self.wants[kind]
+            elif want['pool'].pop(place,None):want['amount']-=self.lines[place]['quantity']
+        self.plan_trade()
 
-    def clear_trade(self):self.lines.clear();self.show_lines()
+    def clear_trade(self):self.wants.clear();self.lines.clear();self.show_lines()
 
     def edit_traders(self):
         known={name for names in self.host.account_characters.values() for name in names}|{name for data in self.inventory.values() for name in data['roster']}
@@ -4165,15 +4239,17 @@ class InventoryPane(QWidget):
     def start_trade(self):
         partner=self.trader.currentData();once=partner==self.CUSTOM
         if once:partner=' '.join(self.custom.text().split())
+        if self.planner.isActive():self.planner.stop();self.plan_trade()
         if not self.lines:self.hint.setText('Drag items here from Stored first.');return
         if not partner:self.hint.setText('Type the character name for this trade.' if once else 'Choose who to trade to. Names come from Registered Traders; Custom lets you type one.');return
         if once and not CHARACTER_NAME.fullmatch(partner):self.hint.setText('"'+partner+'" is not a valid Guild Wars character name.');return
         once=once and partner.casefold() not in {name.casefold() for name in self.traders}
-        lines=list(self.lines.values());accounts=list(dict.fromkeys(line['account'] for line in lines))
+        lines=sorted(self.lines.values(),key=lambda line:line['who']);characters,trades=self.trade_size()  # the first by name takes the chest's items along (trade_load)
+        accounts=list(dict.fromkeys(line['account'] for line in lines))
         region,language=self.district.currentData();place=self.district.currentText()+' '+str(self.district_number.value())
         listing=[f"{amount_of_item(line['item']['name'],line['quantity'],by_stacks(line['item']))}  ({self.host.account_label(line['account'])}, {self.place_name(line['who'])})" for line in lines]
         if len(listing)>12:listing=listing[:12]+['… and '+str(len(listing)-12)+' more']
-        if not QtDialogs.askyesno('Start trade','Give these to '+partner+' in Great Temple of Balthazar, '+place+'?\n\n'+'\n'.join(listing)+
+        if not QtDialogs.askyesno('Start trade','Give these to '+partner+' in Great Temple of Balthazar, '+place+'?\n\n'+'\n'.join(listing)+f'\n\n{characters:,} character(s), {trades:,} trade(s) of up to {TRADE_SLOTS} slots.'+
             '\n\n'+('Only the character '+partner+' itself can pick them up; this name is not on your Registered Traders, so check the spelling.' if once else 'Any character on '+partner+'\'s account can pick them up.')+' The items are handed over as soon as they submit their side of the trade, even an empty one. '
             'If the trade is not completed within 5 minutes, it is cleared and has to be started again.\n'
             'A farming bot on '+', '.join(self.host.account_label(key) for key in accounts)+' drops its current run and goes back to farming afterwards.'):return
@@ -4181,7 +4257,7 @@ class InventoryPane(QWidget):
                 'name':line['item']['name'],'quantity':line['quantity']} for line in lines]
         def done(result,error=''):
             if isinstance(result,dict) and result.get('queued'):
-                self.lines.clear();self.show_lines()
+                self.clear_trade()
                 if self.trader.currentData()==self.CUSTOM:self.custom.clear();self.trader.setCurrentIndex(0)
             self.answered(result,error)
         self.host.inventory_request('inventory_trade',[partner,[region,language,self.district_number.value()],items]+([True] if once else []),done)

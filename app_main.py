@@ -13,7 +13,7 @@ import time
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
-VERSION = '2.20.0'
+VERSION = '2.21.0'
 
 
 def command_action(command, buttons):

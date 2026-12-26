@@ -648,9 +648,53 @@ class QtDesktop(unittest.TestCase):
         pane.trade_checked();self.assertFalse(pane.checked or pane.amounts)
         self.assertEqual({l['item']['name']:l['quantity'] for l in pane.lines.values()},{cake:250,stone:20,'Echovald Shield':1})
         spins={pane.trade.topLevelItem(i).text(0):pane.trade.itemWidget(pane.trade.topLevelItem(i),1) for i in range(3)}
-        self.assertEqual((spins[cake].text(),spins[cake].maximum(),spins[stone].maximum()),('1 stack',3,50));spins[cake].setValue(3)
-        self.assertEqual(sorted(l['quantity'] for l in pane.lines.values()),[1,20,503]);self.assertEqual(spins[cake].text(),'2 stacks + 3')
-        spins[cake].interpretText();self.assertEqual(spins[cake].text(),'2 stacks + 3')
+        self.assertEqual((spins[cake].text(),spins[cake].maximum(),spins[stone].maximum()),('1 stack',3,50));spins[cake].setValue(3);self.app.processEvents()
+        self.assertEqual(sorted(l['quantity'] for l in pane.lines.values()),[1,20,503]);spin=next(pane.trade.itemWidget(pane.trade.topLevelItem(i),1) for i in range(3) if pane.trade.topLevelItem(i).text(0)==cake)
+        self.assertEqual(spin.text(),'2 stacks + 3');spin.interpretText();self.assertEqual(spin.text(),'2 stacks + 3')
+
+    def stacks_inventory(self):
+        """Bones on two accounts, both opened up."""
+        w=self.window;self.write_snapshots(w);log=w.exe.parent/'Log'
+        keys=list(w.account_characters);second=keys[1] if len(keys)>1 else None
+        if second is None:
+            second='Second One';w.account_characters[second]=[second,'Mule Six'];w.add_row(second)
+        else:w.account_characters[second]=[second,'Mule Six']
+        def bones(who,base,count,extra=0):
+            rows=[(1,20+n,921,11,2621,250,0,0x80001,0,0,'','Bone','') for n in range(count)]+[(2,1,921,11,2621,extra,0,0x80001,0,0,'','Bone','')]*bool(extra)
+            path=log/('inv_'+base+'__'+who+'.tsv');text=''.join('\t'.join(map(str,row))+'\r\n' for row in rows).encode()
+            old=path.read_bytes() if path.exists() else (log/'inv_Character One__Mule Two.tsv').read_bytes().split(b'\r\n')[0].replace(b'Mule Two',who.encode())+b'\r\n'
+            path.write_bytes(old+text)
+        bones('Mule Two','Character One',3);bones('_storage','Character One',1,40);bones('Mule Six',second,9);bones(second,second,2)
+        return w,self.show_inventory(w),second
+
+    def test_stacks_of_an_item_are_chosen_for_all_accounts_together(self):
+        from PySide6.QtTest import QTest
+        from PySide6.QtCore import Qt
+        w,pane,second=self.stacks_inventory();pane.search.setText('bone');pane.refresh_stored()
+        row=lambda:self.stored_row(pane,'Bone');field=lambda:pane.stored.itemWidget(row(),1);picked=lambda:{p[1]:p[2] for p in pane.ticked_places()}
+        self.assertIn('/',row().data(0,pane.CATEGORY));self.assertIsNone(field());pane.set_checked([row()],True)
+        self.assertEqual((field().text(),field().maximum()),('15 stacks + 40',16));self.assertIsNone(pane.stored.itemWidget(self.stored_row(pane,'Materials'),1))
+        field().setValue(9);self.assertEqual((picked(),field().text()),({'Mule Six':2250},'9 stacks'))  # one character has them all
+        field().setValue(3);self.assertEqual(len(picked()),1);pane.refresh_stored();self.assertEqual(field().text(),'3 stacks')
+        def type_in(spin,text):spin.lineEdit().selectAll();QTest.keyClicks(spin.lineEdit(),text);QTest.keyClick(spin.lineEdit(),Qt.Key.Key_Return)
+        type_in(field(),'40 items');self.assertEqual((field().text(),sum(picked().values())),('40',40));type_in(field(),'2 + 10');self.assertEqual(sum(picked().values()),510)
+        type_in(field(),'4');self.assertEqual(sum(picked().values()),1000)
+        # The Trade pane shows one row for it and can still choose from every place.
+        pane.trade_checked();self.assertEqual(pane.trade.topLevelItemCount(),1);spin=lambda:pane.trade.itemWidget(pane.trade.topLevelItem(0),1)
+        self.assertEqual((spin().text(),spin().maximum(),len(pane.lines)),('4 stacks',16,1));self.assertIn('1 character, 1 trade.',pane.hint.text())
+        spin().setValue(12);self.app.processEvents();self.assertEqual(sum(l['quantity'] for l in pane.lines.values()),3000);self.assertIn('2 characters, 3 trades.',pane.hint.text())
+        top=pane.trade.topLevelItem(0);self.assertEqual(top.childCount(),len(pane.lines));child=top.child(0);self.assertTrue(child.text(1));before=len(pane.wants[next(iter(pane.wants))]['pool'])
+        child.setSelected(True);pane.remove_selected();self.assertEqual(len(pane.wants[next(iter(pane.wants))]['pool']),before-1);self.assertLess(sum(l['quantity'] for l in pane.lines.values()),3000)
+        spin().setValue(1);w.save_traders(['Pal']);pane.poll();pane.trader.setCurrentIndex(1)
+        with patch('qt_app.QtDialogs.askyesno',return_value=True) as ask:pane.start_trade()
+        self.assertIn('1 character(s), 1 trade(s)',ask.call_args[0][1]);self.assertEqual([[i['quantity'] for i in j['items']] for j in w.inventory_jobs.jobs],[[250]]);self.assertFalse(pane.lines or pane.wants)
+
+    def test_two_items_share_the_character(self):
+        w,pane,second=self.stacks_inventory();pane.search.setText('');pane.refresh_stored()
+        pane.set_checked([self.stored_row(pane,'Birthday Cupcake')],True);pane.trade_checked();self.assertIn('Mule Two',{l['who'] for l in pane.lines.values()})
+        bone=self.stored_row(pane,'Bone');pane.set_checked([bone],True);pane.trade_checked()
+        want=next(want for want in pane.wants.values() if want['item']['name']=='Bone');want['amount']=500;pane.plan_trade()
+        self.assertEqual({l['who'] for l in pane.lines.values() if l['item']['name']=='Bone'}-{'@storage'},{'Mule Two'})
 
     def test_custom_trader_for_one_trade(self):
         w,pane,rows=self.amounts_inventory();w.save_traders(['Taco']);pane.poll();stone='Jadeite Summoning Stone'

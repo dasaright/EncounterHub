@@ -5,6 +5,7 @@ in-game purchases and crafting are executed by the bot-side SupplyManager.au3.
 """
 from copy import deepcopy
 from functools import lru_cache
+from itertools import combinations
 import math
 import re
 
@@ -987,9 +988,12 @@ def kind_key(item):
     return "{}-{}-{}".format(item["model"], item["extra"], item["code"])
 
 
+STACKED = ("Consumables", "DoA Gems", "Tomes", "Materials")
+
+
 def counts_stacks(item):
-    """Consumables and ectos are counted in stacks as well."""
-    return item["category"] == "Consumables" or item["model"] == MODEL_ECTOPLASM
+    """These and ectos are counted in stacks as well."""
+    return item["category"] in STACKED or item["model"] == MODEL_ECTOPLASM
 
 
 def with_stacks(quantity, show=True):
@@ -998,8 +1002,8 @@ def with_stacks(quantity, show=True):
 
 
 def by_stacks(item):
-    """White consumables are picked in full stacks, everything else one by one."""
-    return bool(item["stackable"]) and item["category"] == "Consumables" and item["rarity"] == "White"
+    """White consumables, gems, tomes and materials are picked in full stacks, everything else one by one."""
+    return bool(item["stackable"]) and item["category"] in STACKED and (item["category"] != "Consumables" or item["rarity"] == "White")
 
 
 def amount_text(quantity, stacks):
@@ -1803,6 +1807,121 @@ def pick_items(wanted, bases):
         result[name] = pick_stacks(*wanted[name], bases, used)
         used |= {(account, who) for account, who, _, _ in result[name]}
     return [entry for name in wanted for entry in result[name]]
+
+
+def pile_sizes(inventory, account, who, item, quantity, stacks):
+    """The slots one place needs for its tradable copies of an item; with stacks only what makes full ones."""
+    if stacks:
+        return [STACK] * (quantity // STACK)
+    place = inventory.get(account, {}).get("places", {}).get(who) or {"rows": ()}
+    piles = []
+    for row in place["rows"]:
+        if row[2] == item["model"] and row[6] == item["extra"] and row[10] == item["code"] and not row[8] and not row[9] and not row[7] & ITEM_UNTRADABLE:
+            full, rest = divmod(max(1, row[5]), STACK)  # material storage holds more than one stack per slot
+            piles += [STACK] * full + [rest] * bool(rest)
+    if sum(piles) != quantity:
+        piles = [STACK] * (quantity // STACK) + [quantity % STACK] * bool(quantity % STACK)
+    return piles
+
+
+def trade_load(taken, bases):
+    """[(account, who, slots)] -> {(account, character): slots}. The chest's items go with the first character the bot plays
+    (AddOns.au3, Inv_JobOrder): the farming one if it trades at all, else the first by name."""
+    load, chests = {}, {}
+    for account, who, slots in taken:
+        where = chests if who == INVENTORY_STORAGE else load
+        key = account if who == INVENTORY_STORAGE else (account, who)
+        where[key] = where.get(key, 0) + slots
+    for account, slots in chests.items():
+        host = _chest_host(account, load, bases)
+        load[host] = load.get(host, 0) + slots
+    return load
+
+
+def _chest_host(account, characters, bases):
+    base, mine = bases.get(account) or "", [c for c in characters if c[0] == account]
+    return (account, base) if (account, base) in mine or not mine else min(mine)
+
+
+def spread_amount(places, amount, bases, used=None):
+    """Where to take an amount from, with as few characters and then as few 7-slot trades as possible: {(account, who): quantity}.
+
+    places: {(account, who): [size of each pile]}; bases: the character each account is logged in with;
+    used: {(account, character): slots} that trade something else anyway (trade_load), so they cost no extra character."""
+    used = dict(used or {})
+    if amount >= sum(map(sum, places.values())):
+        return {where: sum(piles) for where, piles in places.items() if piles}
+    chests = {where[0]: piles for where, piles in places.items() if where[1] == INVENTORY_STORAGE and piles}
+    bags = {where: piles for where, piles in places.items() if where[1] != INVENTORY_STORAGE and piles}
+    for account in chests:
+        bags.setdefault((account, bases.get(account) or ""), [])
+    own = {where: sum(piles) for where, piles in bags.items()}
+    chest = {account: sum(piles) for account, piles in chests.items()}
+    busy = {account for account, _ in used}
+    always = [where for where in bags if where in used]
+    candidates = sorted(where for where in bags if where not in used)
+    trades = lambda slots: -(-slots // TRADE_SLOTS)
+
+    def capacity(chosen):
+        return sum(own[w] for w in (*always, *chosen)) + sum(chest.get(a, 0) for a in busy | {w[0] for w in chosen})
+
+    def plan(chosen):
+        """(score, quantities) when exactly these characters may be used; None when they do not hold enough."""
+        surplus = capacity(chosen) - amount
+        if surplus < 0:
+            return None
+        active = {*used, *chosen}
+        # Smallest piles are left behind first, those in the chest before those in the bags.
+        load = {w: [(size, True, w) for size in bags.get(w, ())] for w in active}
+        for account in {w[0] for w in active} & set(chests):
+            load[_chest_host(account, active, bases)] += [(size, False, (account, INVENTORY_STORAGE)) for size in chests[account]]
+        for piles in load.values():
+            piles.sort()
+        while True:  # leave out what saves a whole trade, the cheapest first
+            best = None
+            for w, piles in load.items():
+                spare = (used.get(w, 0) + len(piles)) % TRADE_SLOTS or TRADE_SLOTS
+                if len(piles) >= spare:
+                    cost = sum(pile[0] for pile in piles[:spare])
+                    if cost <= surplus and (best is None or (cost, w) < best[:2]):
+                        best = (cost, w, spare)
+            if best is None:
+                break
+            surplus -= best[0]
+            del load[best[1]][:best[2]]
+        for w in sorted(load):
+            while load[w] and load[w][0][0] <= surplus:
+                surplus -= load[w].pop(0)[0]
+        quantities = {}
+        for w in sorted(load):
+            for size, _, where in load[w]:
+                part = min(surplus, size - 1)
+                surplus -= part
+                quantities[where] = quantities.get(where, 0) + size - part
+        new = [w for w in load if load[w] and w not in used]
+        count = sum(trades(used.get(w, 0) + len(piles)) - trades(used.get(w, 0)) for w, piles in load.items())
+        switches = sum(w[1] != (bases.get(w[0]) or "") for w in new)
+        return (len(new), count, len({w[0] for w in new} - busy), switches, len(quantities), sum(map(len, load.values())), sorted(quantities)), quantities
+
+    chosen = []
+    while capacity(chosen) < amount:  # the most each step: this finds the smallest number of characters
+        chosen.append(max((w for w in candidates if w not in chosen), key=lambda w: (capacity([*chosen, w]), w)))
+    best = plan(chosen)
+    if chosen and math.comb(len(candidates), len(chosen)) <= 4000:
+        found = [plan(group) for group in combinations(candidates, len(chosen))]
+        return min((p for p in found if p), key=lambda p: p[0])[1]
+    better = bool(chosen)
+    while better:  # too many combinations: exchange one character at a time while that helps
+        better = False
+        for i in range(len(chosen)):
+            for w in candidates:
+                if w in chosen:
+                    continue
+                group = [*chosen[:i], w, *chosen[i + 1:]]
+                other = plan(group)
+                if other and other[0] < best[0]:
+                    chosen, best, better = group, other, True
+    return best[1]
 
 
 def trading_characters(items, base):
