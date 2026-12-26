@@ -2413,7 +2413,7 @@ Func AddOns_MoveTo($a_f_X, $a_f_Y, $a_fn_Callback = "", $a_i_RandomSeed = 0)
     Local $l_i_Count_Stuck = 0
 
     Do
-        If AddOns_GetIsDead($l_p_Player) Then Return False
+        If AddOns_GetIsDead($l_p_Player) Or $g_b_InvRunAborted Then Return False
         If Map_MapIsLoaded() Then ExitLoop
 
         $l_af_Pos = AddOns_GetXY_($l_p_Player)
@@ -5539,6 +5539,8 @@ Func Inv_RunJobAtStart()
 	If Not Inv_TakeJob() Then Return False
 	Local $l_s_Base = Supply_CharacterName(), $l_s_State
 	Inv_Status($g_s_InvJobKind = "scan" ? "Starting the scan" : $g_s_InvJobKind = "delete" ? "Starting to delete" : $g_s_InvJobKind = "move" ? "Starting to move items" : $g_s_InvJobKind = "hold" ? "Waiting for the other accounts" : "Starting the trade")
+	; Out of the middle of a run: first to an outpost, which is where this job begins anyway.
+	If ($g_s_InvJobKind = "trade" Or $g_s_InvJobKind = "collect") And Map_GetInstanceInfo("IsExplorable") Then Inv_GoTemple()
 	If $g_s_InvJobKind = "hold" Then ; the hub wants to know what is left after selling
 		If Map_GetInstanceInfo("IsOutpost") And Inv_Loaded() Then Inv_Snapshot()
 		$l_s_State = "done"
@@ -5575,6 +5577,71 @@ Func Inv_RunJobAtStart()
 	GUI_BotStateRender()
 	Return True
 EndFunc   ;==>Inv_RunJobAtStart
+
+; ----- A player is waiting: the run is dropped on the spot, the game stays open -----
+Global $g_b_InvRunAborted = False ; every loop of a run ends as soon as this is set
+Global $g_b_InvAbortForced = False ; the force pause is ours, not the user's
+
+; The hub has a job that does not wait for the end of the run.
+Func Inv_JobNow()
+	If Not FileExists(Inv_JobPath()) Then Return False
+	Return StringInStr(FileRead(Inv_JobPath()), @LF & "now" & @TAB & "1") > 0
+EndFunc   ;==>Inv_JobNow
+
+; Runs twice a second next to whatever the bot is doing (AdlibRegister). It only raises the flags: travelling waits until the
+; run has let go, because skills used on agents of a map that is gone can crash the game.
+Func Inv_AbortTick()
+	If $g_b_InvRunAborted Or Not $g_b_BotInitialized Or $g_b_SupplyBusy Then Return
+	If Not Inv_JobNow() Then Return
+	AddOns_Out("[INFO] A player is waiting: leaving the run")
+	$g_b_InvRunAborted = True
+	If Not $g_b_ForcePauseRequested Then
+		$g_b_ForcePauseRequested = True
+		$g_b_InvAbortForced = True
+	EndIf
+EndFunc   ;==>Inv_AbortTick
+
+; For the main loop: does the job the run was dropped for, then goes back to what the bot did. False = there is none.
+Func Inv_RunWaitingJob()
+	If Not $g_b_InvRunAborted And Not Inv_JobNow() Then Return False
+	AdlibUnRegister("Inv_AbortTick")
+	If $g_b_InvAbortForced Then $g_b_ForcePauseRequested = False
+	$g_b_InvAbortForced = False
+	$g_b_InvRunAborted = False
+	$g_b_CanContinue = False ; ends what the run left ticking (PlaceSpirits); the next run sets it again
+	$g_b_Heartbeat = AddOns_GWRunning()
+	If $g_b_Heartbeat And Inv_JobNow() Then ; else it was cancelled, or the game has to start first
+		$g_b_InvHeld = False
+		$g_b_AutoTradeReady = False
+		Local $l_b_Idle = Inv_RunJobAtStart()
+		$g_b_Heartbeat = AddOns_GWRunning()
+		If Not $l_b_Idle Then
+			If $g_s_InvJobAfter = "farm" And $g_i_BotState <> $GC_I_BOTSTATE_RUN Then
+				$g_i_BotState = $GC_I_BOTSTATE_RUN
+				GUI_BotStateRender()
+			EndIf
+			If $g_b_Heartbeat Then
+				AddOns_Out("[INFO] Preparing party setup")
+				HeartbeatStep(Farm_SetupFunc(), Farm_SetupFunc())
+			EndIf
+			If $g_b_PauseRequested And $g_b_Heartbeat Then
+				$g_b_PauseRequested = False
+				GUI_SetBotState($GC_I_BOTSTATE_IDLE)
+			EndIf
+		EndIf
+	EndIf
+	AdlibRegister("Inv_AbortTick", 500)
+	Return True
+EndFunc   ;==>Inv_RunWaitingJob
+
+; Sleep for the middle of a run. True = the run was dropped.
+Func Inv_RunSleep($a_i_Ms)
+	Local $l_h_Timer = TimerInit()
+	While Not $g_b_InvRunAborted And TimerDiff($l_h_Timer) < $a_i_Ms
+		Sleep($a_i_Ms - TimerDiff($l_h_Timer) < 100 ? 10 : 100)
+	WEnd
+	Return $g_b_InvRunAborted
+EndFunc   ;==>Inv_RunSleep
 
 ; Main loop. While the hub organizes, the bot stays idle in the game: the next step's job file is taken without a relaunch.
 ; Somebody who resumes it, or asks for anything else, gets the farming character back first.
@@ -6277,6 +6344,44 @@ Func Inv_ReturnBatch(ByRef $a_av2_Batch)
 	If $l_i_Stuck > 0 Then Inv_Error($l_i_Stuck & " item(s) could not go back into the chest; " & Inv_CurrentName() & " carries them")
 EndFunc   ;==>Inv_ReturnBatch
 
+; Several accounts may have items for the same player. All of them wait in the temple; a named mutex says whose turn it is.
+; Whoever is ready first gets it and gives it back while switching characters. Windows frees it when a bot closes.
+Global $g_h_InvTurn = 0
+
+; Waits next to the player until no other bot trades with them. False = cancelled or the game is gone.
+Func Inv_TakeTurn($a_s_Who)
+	If $g_h_InvTurn <> 0 Or $g_av2_InvJobItems[0][$GC_I_INVJOB_OP] <> "" Then Return True ; two of our own bots trading need no turn
+	Local $l_av_Call = DllCall("kernel32.dll", "handle", "CreateMutexW", "ptr", 0, "bool", False, "wstr", "EncounterTrade_" & StringLower($g_s_InvJobPartner))
+	If @error Or Not $l_av_Call[0] Then Return True
+	Local $l_h_Mutex = $l_av_Call[0]
+	While True
+		$l_av_Call = DllCall("kernel32.dll", "dword", "WaitForSingleObject", "handle", $l_h_Mutex, "dword", 0)
+		If @error Or $l_av_Call[0] = 0 Or $l_av_Call[0] = 0x80 Then ; free, or its bot was closed
+			$g_h_InvTurn = $l_h_Mutex
+			Return True
+		EndIf
+		If Inv_Cancelled() Or Not AddOns_GWRunning() Then ExitLoop
+		Inv_Status($a_s_Who & " is ready in Great Temple of Balthazar, " & Inv_DistrictLabel() & ", and waits for its turn")
+		Inv_SyncTraders()
+		If Inv_TradeOpen() Then Trade_CancelTrade()
+		Local $l_i_Agent = Inv_FindPartner()
+		If $l_i_Agent <> 0 And AddOns_GetDistance($l_i_Agent, -2) > 300 Then
+			Agent_GoPlayer($l_i_Agent)
+			Sleep(750)
+		EndIf
+		Sleep(250)
+	WEnd
+	DllCall("kernel32.dll", "bool", "CloseHandle", "handle", $l_h_Mutex)
+	Return False
+EndFunc   ;==>Inv_TakeTurn
+
+Func Inv_EndTurn()
+	If $g_h_InvTurn = 0 Then Return
+	DllCall("kernel32.dll", "bool", "ReleaseMutex", "handle", $g_h_InvTurn)
+	DllCall("kernel32.dll", "bool", "CloseHandle", "handle", $g_h_InvTurn)
+	$g_h_InvTurn = 0
+EndFunc   ;==>Inv_EndTurn
+
 ; Everything one character hands over, 7 slots at a time. False = stop the whole job.
 Func Inv_TradeCharacter($a_s_Who, $a_b_Chest)
 	If Not Inv_SwitchCharacter($a_s_Who) Then
@@ -6294,10 +6399,16 @@ Func Inv_TradeCharacter($a_s_Who, $a_b_Chest)
 	While True
 		Local $l_av2_Batch = Inv_BuildBatch($a_s_Who, $a_b_Chest)
 		If UBound($l_av2_Batch) = 0 Then ExitLoop
-		Local $l_i_Result = Inv_TradeBatch($l_av2_Batch, $a_s_Who)
+		Local $l_i_Result = -1
+		If Inv_TakeTurn($a_s_Who) Then $l_i_Result = Inv_TradeBatch($l_av2_Batch, $a_s_Who)
 		If $l_i_Result <> 1 Then
+			If $l_i_Result = 0 Then
+				Inv_Error($g_s_InvJobPartner & " did not complete the trade with " & $a_s_Who)
+				Inv_Status($a_s_Who & " gave up on the trade") ; the hub calls the waiting accounts off
+				Sleep(3000)
+			EndIf
+			Inv_EndTurn()
 			If AddOns_GWRunning() Then Inv_ReturnBatch($l_av2_Batch)
-			If $l_i_Result = 0 Then Inv_Error($g_s_InvJobPartner & " did not complete the trade with " & $a_s_Who)
 			$l_b_Continue = False ; the trader is not there (or the user cancelled): no point in switching on
 			ExitLoop
 		EndIf
@@ -6306,6 +6417,7 @@ Func Inv_TradeCharacter($a_s_Who, $a_b_Chest)
 		Next
 		Inv_Status($a_s_Who & " traded " & UBound($l_av2_Batch) & " slot(s) to " & $g_s_InvJobPartner)
 	WEnd
+	Inv_EndTurn()
 	Inv_Snapshot()
 	Return $l_b_Continue
 EndFunc   ;==>Inv_TradeCharacter

@@ -204,6 +204,7 @@ Func Fiber_Zone($a_f_X, $a_f_Y, $a_i_MapID)
 	Local $l_h_Timer = TimerInit()
 	While Map_GetMapID() <> $a_i_MapID And TimerDiff($l_h_Timer) < 30000
 		Sleep(250)
+		If $g_b_InvRunAborted Then Return False
 		If Not AddOns_GetIsMoving(-2) And Map_GetMapID() <> $a_i_MapID Then Map_Move($a_f_X, $a_f_Y, 0)
 	WEnd
 	If Map_GetMapID() <> $a_i_MapID Then
@@ -265,7 +266,7 @@ Func Fiber_Main()
 EndFunc
 
 Func Fiber_ResignAndReturn()
-	If Map_GetMapID() <> $GC_I_FIBER_EXPLORABLE Then Return True
+	If $g_b_InvRunAborted Or Map_GetMapID() <> $GC_I_FIBER_EXPLORABLE Then Return True
 	Chat_SendChat("resign", "/")
 	Local $l_h_Timer = TimerInit()
 	Do
@@ -280,6 +281,7 @@ EndFunc
 ; Use a skill and wait until it was really used (it goes on recharge), then its aftercast; like gw-suite
 ; UseSkillEx. AddOns_UseSkillEx returns before the cast starts, which let later skills fire too early.
 Func Farm_UseSkill($a_i_Slot, $a_v_Target = -2, $a_i_Timeout = 3000, $a_b_Report = False)
+	If $g_b_InvRunAborted Then Return False
 	If AddOns_GetIsDead(-2) Then Return Fiber_SkillFailed($a_i_Slot, "player is dead", $a_b_Report)
 	If Not Farm_IsRecharged($a_i_Slot) Then Return Fiber_SkillFailed($a_i_Slot, "still recharging", $a_b_Report)
 	Local $l_i_SkillID = Skill_GetSkillbarInfo($a_i_Slot, "SkillID")
@@ -294,6 +296,7 @@ Func Farm_UseSkill($a_i_Slot, $a_v_Target = -2, $a_i_Timeout = 3000, $a_b_Report
 	Local $l_h_Timer = TimerInit()
 	Do
 		Sleep(50)
+		If $g_b_InvRunAborted Then Return False
 		If AddOns_GetIsDead(-2) Then Return Fiber_SkillFailed($a_i_Slot, "died while casting", $a_b_Report)
 	Until Not Farm_IsRecharged($a_i_Slot) Or TimerDiff($l_h_Timer) > $a_i_Timeout
 	If Farm_IsRecharged($a_i_Slot) Then
@@ -334,6 +337,7 @@ Func Fiber_MoveRun($a_f_X, $a_f_Y, $a_b_UseDash = False, $a_b_UseZojuns = False)
 	Fiber_SalvageOne()
 	Do
 		Other_PingSleep(200)
+		If $g_b_InvRunAborted Then Return False
 		If AddOns_GetIsDead(-2) Or Map_GetMapID() <> $GC_I_FIBER_EXPLORABLE Then Return False
 		If $a_b_UseDash And Farm_IsRecharged($GC_I_FIBER_SKILL_DASH) Then
 			Farm_UseSkill($GC_I_FIBER_SKILL_DASH)
@@ -386,7 +390,7 @@ Func Fiber_Combat()
 	Local $l_h_Deadlock = TimerInit()
 	Do
 		Sleep(100)
-	Until Farm_IsRecharged($GC_I_FIBER_SKILL_SHADOW_FORM) Or AddOns_GetIsDead(-2) Or TimerDiff($l_h_Deadlock) > 30000
+	Until Farm_IsRecharged($GC_I_FIBER_SKILL_SHADOW_FORM) Or AddOns_GetIsDead(-2) Or $g_b_InvRunAborted Or TimerDiff($l_h_Deadlock) > 30000
 	Farm_UseSkill($GC_I_FIBER_SKILL_SHADOW_FORM)
 	Farm_UseSkill($GC_I_FIBER_SKILL_WHIRLING)
 
@@ -394,7 +398,7 @@ Func Fiber_Combat()
 	Do
 		Sleep(250)
 		If AddOns_GetIsDead(-2) Then ExitLoop
-	Until AddOns_GetCurrentEnergy(-2) > 15 Or TimerDiff($l_h_Deadlock) > 5000
+	Until AddOns_GetCurrentEnergy(-2) > 15 Or $g_b_InvRunAborted Or TimerDiff($l_h_Deadlock) > 5000
 	Farm_UseSkill($GC_I_FIBER_SKILL_RADIANT)
 
 	; Wait for the balled-up moss to die, salvaging roots while waiting.
@@ -402,7 +406,7 @@ Func Fiber_Combat()
 	Do
 		If AddOns_GetIsDead(-2) Or Not IsAlive("Fiber_Combat") Then ExitLoop
 		If Not Fiber_SalvageOne(True) Then Sleep(500)
-	Until AddOns_GetNumberOfAgent_EnemyLiving_NoSM(-2, 156) = 0 Or TimerDiff($l_h_Deadlock) > 20000
+	Until AddOns_GetNumberOfAgent_EnemyLiving_NoSM(-2, 156) = 0 Or $g_b_InvRunAborted Or TimerDiff($l_h_Deadlock) > 20000
 
 	If AddOns_GetIsDead(-2) Then
 		AddOns_Out("[FIBER] Died")

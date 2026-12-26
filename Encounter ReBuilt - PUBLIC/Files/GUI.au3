@@ -1247,7 +1247,7 @@ EndFunc
 ; Related........: GUI_BotIsIdle, GUI_BotIsOpening, GUI_BotIsRunning, GUI_GetBotState
 ; ===============================================================================================================================
 Func GUI_BotIsTrading()
-    Return $g_i_BotState = $GC_I_BOTSTATE_TRADE
+    Return $g_i_BotState = $GC_I_BOTSTATE_TRADE And Not $g_b_InvRunAborted
 EndFunc
 
 ; #FUNCTION# ====================================================================================================================

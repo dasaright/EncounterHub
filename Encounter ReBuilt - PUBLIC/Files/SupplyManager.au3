@@ -1388,7 +1388,7 @@ Func Craft_Main()
 	Local $l_s_Result = Craft_Run()
 	$g_i_Count_Runs += 1
 	If @error Then $g_i_Count_Fails += 1
-	If $l_s_Result = "stop requested" Then Return True ; the main loop pauses next
+	If $l_s_Result = "stop requested" Or $g_b_InvRunAborted Then Return True ; the main loop pauses next
 
 	If Craft_SettingOn("CheckHourly", True) Then
 		Local $l_i_Wait = $GC_I_CRAFT_RECHECK_MS - TimerDiff($l_h_Start)

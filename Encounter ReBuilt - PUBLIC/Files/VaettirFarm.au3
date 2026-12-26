@@ -248,6 +248,7 @@ Func Vaettir_CombatLoop()
 
 	AddOns_Out("[VAETTIR] Killing")
 	Vaettir_Kill()
+	If $g_b_InvRunAborted Then Return -1
 	Other_PingSleep(1000)
 	If Not AddOns_GetIsDead(-2) Then
 		AddOns_Out("[VAETTIR] Looting")
@@ -264,6 +265,7 @@ Func Vaettir_CombatLoop()
 		Return -1
 	EndIf
 
+	If $g_b_InvRunAborted Then Return -1
 	Local $l_i_Success = AddOns_GetIsDead(-2) ? 0 : 1
 	AddOns_Out("[VAETTIR] Rezoning")
 	Vaettir_MoveZoning(11905, -17561)
@@ -272,7 +274,7 @@ Func Vaettir_CombatLoop()
 	Vaettir_MoveZoning(15305, -20400)
 
 	Local $l_h_Deadlock = TimerInit()
-	While AddOns_GetIsDead(-2)
+	While AddOns_GetIsDead(-2) And Not $g_b_InvRunAborted
 		Sleep(1000)
 		If Not IsAlive("Vaettir rezone") Then Return 0
 		If Party_GetPartyContextInfo("IsDefeated") Or TimerDiff($l_h_Deadlock) > 30000 Then
@@ -404,9 +406,9 @@ Func Vaettir_GiveUp($a_h_Deadlock)
 		$a_h_Deadlock = TimerInit()
 		Do ; let the foes finish us, so the party wipes and returns
 			Other_PingSleep(500)
-		Until AddOns_GetIsDead(-2) Or TimerDiff($a_h_Deadlock) > 60000 Or Not IsAlive("Vaettir give up")
+		Until AddOns_GetIsDead(-2) Or $g_b_InvRunAborted Or TimerDiff($a_h_Deadlock) > 60000 Or Not IsAlive("Vaettir give up")
 	EndIf
-	If Not AddOns_GetIsDead(-2) Then
+	If Not AddOns_GetIsDead(-2) And Not $g_b_InvRunAborted Then
 		Chat_SendChat("resign", "/")
 		Sleep(6000)
 	EndIf
@@ -415,7 +417,7 @@ EndFunc
 
 ; Move to (x,y) while staying alive vs the Vaettirs (gw-suite MoveAggro).
 Func Vaettir_MoveAggro($a_f_X, $a_f_Y, $a_i_MoveRandom = 150, $a_i_Random = 150, $a_f_HosX = 0, $a_f_HosY = 0)
-	If AddOns_GetIsDead(-2) Then Return False
+	If AddOns_GetIsDead(-2) Or $g_b_InvRunAborted Then Return False
 	Local $l_i_Blocked = 0, $l_i_HosCount = 0, $l_b_AggressiveHos = False, $l_f_Angle = 0
 	Local $l_h_Deadlock = TimerInit(), $l_h_Move = TimerInit()
 
@@ -425,7 +427,7 @@ Func Vaettir_MoveAggro($a_f_X, $a_f_Y, $a_i_MoveRandom = 150, $a_i_Random = 150,
 
 	Do
 		Other_PingSleep(250)
-		If AddOns_GetIsDead(-2) Or Not IsAlive("Vaettir_MoveAggro") Then Return False
+		If AddOns_GetIsDead(-2) Or $g_b_InvRunAborted Or Not IsAlive("Vaettir_MoveAggro") Then Return False
 		Vaettir_StayAlive()
 
 		If TimerDiff($l_h_Deadlock) > 180000 Then Return Vaettir_GiveUp($l_h_Deadlock)
@@ -476,7 +478,7 @@ EndFunc
 
 ; Move to (x,y) on the way out of Jaga (gw-suite MoveZoning).
 Func Vaettir_MoveZoning($a_f_X, $a_f_Y, $a_i_MoveRandom = 150, $a_i_Random = 150)
-	If AddOns_GetIsDead(-2) Then Return False
+	If AddOns_GetIsDead(-2) Or $g_b_InvRunAborted Then Return False
 	Local $l_i_Blocked = 0, $l_i_HosCount = 0, $l_f_Angle = 0
 	Local $l_h_Deadlock = TimerInit()
 
@@ -486,7 +488,7 @@ Func Vaettir_MoveZoning($a_f_X, $a_f_Y, $a_i_MoveRandom = 150, $a_i_Random = 150
 
 	Do
 		Other_PingSleep(500)
-		If AddOns_GetIsDead(-2) Or Not IsAlive("Vaettir_MoveZoning") Then Return False
+		If AddOns_GetIsDead(-2) Or $g_b_InvRunAborted Or Not IsAlive("Vaettir_MoveZoning") Then Return False
 		If Agent_GetCurrentTarget() <> 0 And Vaettir_TargetDistance() < 1200 Then
 			If Vaettir_EffectLeft($GC_I_SKILL_ID_SHADOW_FORM) < 2000 Then
 				Farm_UseSkill($GC_I_VAETTIR_PARADOX)
@@ -526,12 +528,12 @@ EndFunc
 
 ; Run across Bjora Marches (gw-suite MoveRunning).
 Func Vaettir_MoveRunning($a_f_X, $a_f_Y)
-	If AddOns_GetIsDead(-2) Then Return False
+	If AddOns_GetIsDead(-2) Or $g_b_InvRunAborted Then Return False
 	Map_Move($a_f_X, $a_f_Y)
 	Fiber_SalvageOne()
 	Do
 		Sleep(Random(400, 600, 1))
-		If AddOns_GetIsDead(-2) Or Not IsAlive("Vaettir_MoveRunning") Then Return False
+		If AddOns_GetIsDead(-2) Or $g_b_InvRunAborted Or Not IsAlive("Vaettir_MoveRunning") Then Return False
 		If Map_GetMapID() <> $GC_I_VAETTIR_BJORA Then Return False
 		Local $l_f_HP = AddOns_GetHP(-2), $l_f_Energy = AddOns_GetCurrentEnergy(-2)
 		Local $l_f_Distance = Vaettir_NearestEnemyDistance()
@@ -548,12 +550,12 @@ EndFunc
 
 ; Wait until every foe within 2000 that is in spellcast range is also adjacent (balled), or timeout.
 Func Vaettir_WaitForSettle($a_i_Timeout = 15000)
-	If AddOns_GetIsDead(-2) Then Return False
+	If AddOns_GetIsDead(-2) Or $g_b_InvRunAborted Then Return False
 	Local $l_ap_Foes = AddOns_GetAgentArray_EnemyLiving_NoSM(-2, 2000)
 	Local $l_h_Timer = TimerInit()
 	While TimerDiff($l_h_Timer) < $a_i_Timeout
 		Other_PingSleep(500)
-		If AddOns_GetIsDead(-2) Or Not IsAlive("Vaettir_WaitForSettle") Then Return False
+		If AddOns_GetIsDead(-2) Or $g_b_InvRunAborted Or Not IsAlive("Vaettir_WaitForSettle") Then Return False
 		Vaettir_StayAlive()
 		Fiber_SalvageOne(True)
 		Local $l_i_Adjacent = 0, $l_i_InCast = 0
@@ -572,7 +574,7 @@ Func Vaettir_WaitFor($a_i_Ms)
 	Local $l_h_Timer = TimerInit()
 	Do
 		Other_PingSleep(250)
-		If AddOns_GetIsDead(-2) Or Not IsAlive("Vaettir_WaitFor") Then Return False
+		If AddOns_GetIsDead(-2) Or $g_b_InvRunAborted Or Not IsAlive("Vaettir_WaitFor") Then Return False
 		Vaettir_StayAlive()
 	Until TimerDiff($l_h_Timer) > $a_i_Ms
 	Return True
@@ -593,13 +595,13 @@ EndFunc
 
 ; Wastrel's Demise (+ Arcane Echo) until the ball is dead (gw-suite Kill).
 Func Vaettir_Kill()
-	If AddOns_GetIsDead(-2) Then Return False
+	If AddOns_GetIsDead(-2) Or $g_b_InvRunAborted Then Return False
 	Local $l_ap_Foes = AddOns_GetAgentArray_EnemyLiving_NoSM(-2, 2000)
 	Local $l_p_Target = Vaettir_NearestEnemy()
 	Local $l_h_Deadlock = TimerInit()
 	While $l_p_Target <> 0 And Not AddOns_GetIsDead($l_p_Target)
 		Other_PingSleep(100)
-		If AddOns_GetIsDead(-2) Or Not IsAlive("Vaettir_Kill") Then Return False
+		If AddOns_GetIsDead(-2) Or $g_b_InvRunAborted Or Not IsAlive("Vaettir_Kill") Then Return False
 		Vaettir_StayAlive()
 		; Arcane Echo first, so the next Wastrel's Demise is copied
 		If Skill_GetSkillbarInfo($GC_I_VAETTIR_ECHO, "SkillID") = $GC_I_SKILL_ID_ARCANE_ECHO And Vaettir_EffectLeft($GC_I_SKILL_ID_SHADOW_FORM) > 5500 Then
