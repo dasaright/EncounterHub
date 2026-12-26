@@ -29,7 +29,7 @@ The Supply Manager window holds the automatic replenishment settings, plus marke
 
 ## Inventory and trading
 
-The **Inventory** tab lists what every character carries plus the shared chest (counted once per account). Search by name, type, requirement or mod: `Demon` finds shields with Armor +10 (vs. Demons), `Cupcake` shows how many Birthday Cupcakes each character has. A running bot logs its own character and the chest between runs; **Scan** logs in every character of the chosen account(s) in turn, which stops the current run.
+The **Inventory** tab lists what every character carries plus the shared chest (counted once per account). Search by name, type, requirement or mod: `Demon` finds shields with Armor +10 (vs. Demons), `Cupcake` shows how many Birthday Cupcakes each character has. A running bot logs its own character and the chest between runs; **Expand All** and **Collapse All** open or close every row of the list; **Scan** logs in every character of the chosen account(s) in turn, which stops the current run.
 
 Tick a stackable item, or the row that sums it up for all accounts, to choose how many stacks (consumables, gems, tomes and materials) or how many pieces you want; typing `40 items` asks for an exact number. The amount can also be changed in the Trade pane. The hub takes it from the fewest characters, and then the fewest trades of 7 slots.
 

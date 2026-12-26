@@ -689,6 +689,20 @@ class QtDesktop(unittest.TestCase):
         with patch('qt_app.QtDialogs.askyesno',return_value=True) as ask:pane.start_trade()
         self.assertIn('1 character(s), 1 trade(s)',ask.call_args[0][1]);self.assertEqual([[i['quantity'] for i in j['items']] for j in w.inventory_jobs.jobs],[[250]]);self.assertFalse(pane.lines or pane.wants)
 
+    def test_expand_all_and_collapse_all(self):
+        w,pane,second=self.stacks_inventory();tree=pane.stored
+        def rows():
+            found=[]
+            def walk(row):
+                for i in range(row.childCount()):
+                    child=row.child(i);walk(child)
+                    if child.childCount():found.append(child.isExpanded())
+            walk(tree.invisibleRootItem());return found
+        self.assertFalse(any(rows()));pane.expand_button.click();self.assertGreater(len(rows()),3);self.assertTrue(all(rows()))
+        pane.refresh_stored();self.assertTrue(all(rows()))  # new data keeps it open
+        bone=self.stored_row(pane,'Bone');pane.set_checked([bone],True);self.assertIsNotNone(tree.itemWidget(bone.child(0),1))
+        pane.collapse_button.click();self.assertFalse(any(rows()));pane.refresh_stored();self.assertFalse(any(rows()));self.assertTrue(pane.checked)
+
     def test_two_items_share_the_character(self):
         w,pane,second=self.stacks_inventory();pane.search.setText('');pane.refresh_stored()
         pane.set_checked([self.stored_row(pane,'Birthday Cupcake')],True);pane.trade_checked();self.assertIn('Mule Two',{l['who'] for l in pane.lines.values()})
