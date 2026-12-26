@@ -5459,6 +5459,7 @@ Func Inv_TakeJob()
 	$g_s_InvJobErrors = ""
 	$g_s_InvJobScanned = ""
 	$g_s_InvJobText = ""
+	ReDim $g_av2_InvParked[0][6]
 	ReDim $g_av2_InvJobItems[0][$GC_I_INVJOB_COLS]
 	For $i = 0 To UBound($l_as_Lines) - 1
 		Local $l_as_F = StringSplit($l_as_Lines[$i], @TAB, 2)
@@ -6147,6 +6148,105 @@ Func Inv_Withdraw($a_p_Item, $a_i_Quantity, ByRef $a_i_Bag, ByRef $a_i_Slot)
 	Return Item_GetItemInfoByPtr($l_p_Bag, "ItemID")
 EndFunc   ;==>Inv_Withdraw
 
+; ----- Full bags: other items wait in the chest until the trade is over -----
+Global $g_av2_InvParked[0][6] ; what it is, chest pane and slot, bag and slot it came from, exchanged with a chest item
+
+; Tells two items apart without their id. "" = the slot is empty.
+Func Inv_SlotKey($a_i_Bag, $a_i_Slot)
+	Local $l_p_Item = Item_GetItemBySlot($a_i_Bag, $a_i_Slot)
+	If $l_p_Item = 0 Then Return ""
+	Return Item_GetItemInfoByPtr($l_p_Item, "ModelID") & "|" & Item_GetItemInfoByPtr($l_p_Item, "ExtraID") & "|" & _
+		Item_GetItemInfoByPtr($l_p_Item, "Quantity") & "|" & Item_GetModStruct($l_p_Item)
+EndFunc   ;==>Inv_SlotKey
+
+; Moves a whole slot. Something in the target slot changes places with it.
+Func Inv_MoveWhole($a_i_Bag, $a_i_Slot, $a_i_ToBag, $a_i_ToSlot)
+	Local $l_s_Item = Inv_SlotKey($a_i_Bag, $a_i_Slot), $l_s_Other = Inv_SlotKey($a_i_ToBag, $a_i_ToSlot)
+	If $l_s_Item = "" Or $l_s_Item = $l_s_Other Then Return False
+	Item_MoveItem_(Item_GetItemBySlot($a_i_Bag, $a_i_Slot), $a_i_ToBag, $a_i_ToSlot)
+	Local $l_h_Timer = TimerInit()
+	Do
+		Sleep(50)
+		If Inv_SlotKey($a_i_ToBag, $a_i_ToSlot) = $l_s_Item And Inv_SlotKey($a_i_Bag, $a_i_Slot) = $l_s_Other Then Return True
+	Until TimerDiff($l_h_Timer) > 3000 + Other_GetPing() Or Not AddOns_GWRunning()
+	Return False
+EndFunc   ;==>Inv_MoveWhole
+
+; Puts one item that has nothing to do with the job into the chest. With the chest full as well it can change places with the
+; chest item in $a_i_Pane, $a_i_PaneSlot, which is then in $a_i_Bag, $a_i_Slot. False = nothing could make room.
+Func Inv_Park(ByRef $a_av2_Batch, ByRef $a_i_Bag, ByRef $a_i_Slot, $a_i_Pane = 0, $a_i_PaneSlot = 0)
+	Local $l_av2_Items = Item_GetInventoryArray(True, True, True, True), $l_i_Failed = 0
+	For $i = UBound($l_av2_Items) - 1 To 0 Step -1
+		If $l_i_Failed >= 3 Or Not AddOns_GWRunning() Then ExitLoop
+		If Inv_BatchHas($a_av2_Batch, $l_av2_Items[$i][$GC_I_INVENTORY_ITEMID]) Then ContinueLoop
+		Local $l_b_Wanted = False
+		For $j = 0 To UBound($g_av2_InvJobItems) - 1
+			If Inv_Matches($l_av2_Items[$i][$GC_I_INVENTORY_PTR], $j) Then $l_b_Wanted = True
+		Next
+		If $l_b_Wanted Then ContinueLoop
+		$a_i_Bag = $l_av2_Items[$i][$GC_I_INVENTORY_BAG]
+		$a_i_Slot = $l_av2_Items[$i][$GC_I_INVENTORY_SLOT]
+		Local $l_i_Pane = $a_i_Pane, $l_i_PaneSlot = $a_i_PaneSlot, $l_s_Key = Inv_SlotKey($a_i_Bag, $a_i_Slot), $l_b_Moved
+		If $a_i_Pane = 0 Then
+			Local $l_ai_Free = AddOns_GetEmptyStorageSlot()
+			If $l_ai_Free[0] = 0 Then Return False
+			$l_i_Pane = $l_ai_Free[0]
+			$l_i_PaneSlot = $l_ai_Free[1]
+			$l_b_Moved = Inv_MoveWhole($a_i_Bag, $a_i_Slot, $l_i_Pane, $l_i_PaneSlot)
+		Else
+			$l_b_Moved = Inv_MoveWhole($l_i_Pane, $l_i_PaneSlot, $a_i_Bag, $a_i_Slot)
+		EndIf
+		If Not $l_b_Moved Then
+			$l_i_Failed += 1
+			ContinueLoop
+		EndIf
+		Local $l_i_Row = UBound($g_av2_InvParked)
+		ReDim $g_av2_InvParked[$l_i_Row + 1][6]
+		$g_av2_InvParked[$l_i_Row][0] = $l_s_Key
+		$g_av2_InvParked[$l_i_Row][1] = $l_i_Pane
+		$g_av2_InvParked[$l_i_Row][2] = $l_i_PaneSlot
+		$g_av2_InvParked[$l_i_Row][3] = $a_i_Bag
+		$g_av2_InvParked[$l_i_Row][4] = $a_i_Slot
+		$g_av2_InvParked[$l_i_Row][5] = ($a_i_Pane <> 0)
+		If $l_i_Row = 0 Then AddOns_Out("[INFO] Inventory: the bags are full; other items wait in the chest meanwhile")
+		Return True
+	Next
+	Return False
+EndFunc   ;==>Inv_Park
+
+; Free bag slots for what a player hands over. The chest must still have room for those items afterwards.
+Func Inv_ParkFor($a_i_Slots)
+	Local $l_av2_None[0][$GC_I_INVROW_COLS], $l_i_Bag, $l_i_Slot
+	Local $l_i_Missing = $a_i_Slots - AddOns_GetEmptyInventorySlotCount()
+	If $l_i_Missing > 0 And AddOns_GetEmptyStorageSlotCount() < $l_i_Missing + $a_i_Slots Then Return False
+	For $i = 1 To $l_i_Missing
+		If Not Inv_Park($l_av2_None, $l_i_Bag, $l_i_Slot) Then Return False
+	Next
+	Return True
+EndFunc   ;==>Inv_ParkFor
+
+; Everything goes back to the bags. $a_b_Swaps: only what changed places with a chest item that was not traded after all.
+Func Inv_Unpark($a_b_Swaps = False)
+	Local $l_i_Left = 0, $l_av2_Keep[0][6]
+	For $i = UBound($g_av2_InvParked) - 1 To 0 Step -1
+		Local $l_b_Taken = Inv_SlotKey($g_av2_InvParked[$i][3], $g_av2_InvParked[$i][4]) <> "", $l_b_Back = False
+		If $a_b_Swaps And Not ($g_av2_InvParked[$i][5] And $l_b_Taken) Then
+			ReDim $l_av2_Keep[UBound($l_av2_Keep) + 1][6]
+			For $c = 0 To 5
+				$l_av2_Keep[UBound($l_av2_Keep) - 1][$c] = $g_av2_InvParked[$i][$c]
+			Next
+			ContinueLoop
+		EndIf
+		Local $l_ai_To[2] = [$g_av2_InvParked[$i][3], $g_av2_InvParked[$i][4]]
+		If $l_b_Taken And Not $a_b_Swaps Then $l_ai_To = AddOns_GetEmptyInventorySlot()
+		If AddOns_GWRunning() And $l_ai_To[0] <> 0 And Inv_SlotKey($g_av2_InvParked[$i][1], $g_av2_InvParked[$i][2]) = $g_av2_InvParked[$i][0] Then _
+			$l_b_Back = Inv_MoveWhole($g_av2_InvParked[$i][1], $g_av2_InvParked[$i][2], $l_ai_To[0], $l_ai_To[1])
+		If Not $l_b_Back Then $l_i_Left += 1
+	Next
+	$g_av2_InvParked = $l_av2_Keep
+	If $l_i_Left > 0 Then Inv_Error($l_i_Left & " bag item(s) of " & Inv_CurrentName() & " stayed in the chest")
+EndFunc   ;==>Inv_Unpark
+
 ; Collects up to 7 trade slots of what $a_s_Who still has to hand over; the chest's items join in when $a_b_Chest is set.
 Func Inv_BuildBatch($a_s_Who, $a_b_Chest)
 	Local $l_av2_Batch[0][$GC_I_INVROW_COLS]
@@ -6180,8 +6280,19 @@ Func Inv_BuildBatch($a_s_Who, $a_b_Chest)
 				If $l_i_Take > 250 Then $l_i_Take = 250
 				Local $l_i_Bag = 0, $l_i_Slot = 0
 				Local $l_i_ItemID = Inv_Withdraw($l_p_Item, $l_i_Take, $l_i_Bag, $l_i_Slot)
-				If @error = 1 Then
-					If UBound($l_av2_Batch) = 0 Then Inv_Error($a_s_Who & " has no free bag slot for the chest's items")
+				Local $l_i_Full = @error
+				If $l_i_Full = 1 And Inv_Park($l_av2_Batch, $l_i_Bag, $l_i_Slot) Then
+					$l_i_ItemID = Inv_Withdraw($l_p_Item, $l_i_Take, $l_i_Bag, $l_i_Slot)
+					$l_i_Full = @error
+				ElseIf $l_i_Full = 1 And $l_i_Take = $l_av2_Items[$i][$GC_I_INVENTORY_QUANTITY] And $l_av2_Items[$i][$GC_I_INVENTORY_BAG] >= $GC_I_INVENTORY_STORAGE1 Then
+					; No free slot anywhere: the two items change places. (Material storage takes no other items.)
+					If Inv_Park($l_av2_Batch, $l_i_Bag, $l_i_Slot, $l_av2_Items[$i][$GC_I_INVENTORY_BAG], $l_av2_Items[$i][$GC_I_INVENTORY_SLOT]) Then
+						$l_i_ItemID = Item_GetItemInfoByPtr(Item_GetItemBySlot($l_i_Bag, $l_i_Slot), "ItemID")
+						$l_i_Full = 0
+					EndIf
+				EndIf
+				If $l_i_Full = 1 Then
+					If UBound($l_av2_Batch) = 0 Then Inv_Error("Neither the bags of " & $a_s_Who & " nor the chest have room to take out the chest's items")
 					Return $l_av2_Batch
 				EndIf
 				If $l_i_ItemID = 0 Then
@@ -6419,6 +6530,7 @@ Func Inv_TradeCharacter($a_s_Who, $a_b_Chest)
 				Sleep(3000)
 			EndIf
 			Inv_EndTurn()
+			If AddOns_GWRunning() Then Inv_Unpark(True)
 			If AddOns_GWRunning() Then Inv_ReturnBatch($l_av2_Batch)
 			$l_b_Continue = False ; the trader is not there (or the user cancelled): no point in switching on
 			ExitLoop
@@ -6429,6 +6541,7 @@ Func Inv_TradeCharacter($a_s_Who, $a_b_Chest)
 		Inv_Status($a_s_Who & " traded " & UBound($l_av2_Batch) & " slot(s) to " & $g_s_InvJobPartner)
 	WEnd
 	Inv_EndTurn()
+	Inv_Unpark()
 	Inv_Snapshot()
 	Return $l_b_Continue
 EndFunc   ;==>Inv_TradeCharacter
@@ -6972,7 +7085,7 @@ Func Inv_RunReceive($a_s_Base)
 	While ($l_b_Collect Or Inv_LayoutOpen() > 0) And Not ($l_b_Collect And $g_b_InvJobHold) _
 		And TimerDiff($l_h_Idle) < (($l_b_Traded And $l_b_Collect) ? $GC_I_INV_COLLECT_IDLE_MS : $l_b_Collect ? $GC_I_INV_PLAYER_WAIT_MS : $GC_I_INV_TRADE_WAIT_MS)
 		If Inv_Cancelled() Or Not AddOns_GWRunning() Then ExitLoop
-		If AddOns_GetEmptyInventorySlotCount() < $GC_I_INV_TRADE_SLOTS Then
+		If AddOns_GetEmptyInventorySlotCount() < $GC_I_INV_TRADE_SLOTS And Not Inv_ParkFor($GC_I_INV_TRADE_SLOTS) Then
 			Inv_Error($a_s_Base & " needs 7 free bag slots to receive items")
 			ExitLoop
 		EndIf
@@ -7003,6 +7116,7 @@ Func Inv_RunReceive($a_s_Base)
 	WEnd
 	If AddOns_GWRunning() Then
 		If Inv_TradeOpen() Then Trade_CancelTrade()
+		Inv_Unpark()
 		Inv_Snapshot()
 	EndIf
 	Inv_Status("Received " & $l_i_Items & " item(s) from " & $g_s_InvJobPartner)
@@ -7051,7 +7165,9 @@ Func Inv_DeleteLine($a_i_Job)
 		Local $l_i_ItemID = $l_av2_Items[$l_i_Row][$GC_I_INVENTORY_ITEMID]
 		If $l_b_FromChest Or $l_i_Take < $l_i_Stack Then
 			$l_i_ItemID = Inv_Withdraw($l_av2_Items[$l_i_Row][$GC_I_INVENTORY_PTR], $l_i_Take, $l_i_Bag, $l_i_Slot)
-			If @error = 1 Then Return Inv_Error(Inv_CurrentName() & " has no free bag slot for " & $l_s_Name)
+			Local $l_i_Full = @error, $l_av2_None[0][$GC_I_INVROW_COLS]
+			If $l_i_Full = 1 And Inv_Park($l_av2_None, $l_i_Bag, $l_i_Slot) Then ContinueLoop ; there is a free slot now
+			If $l_i_Full = 1 Then Return Inv_Error(Inv_CurrentName() & " has no free bag slot for " & $l_s_Name)
 			If $l_i_ItemID = 0 Then Return Inv_Error("Moving " & $l_s_Name & " to the bags failed; it was not deleted")
 		EndIf
 		If Not Inv_DestroySlot($l_i_Bag, $l_i_Slot, $l_i_ItemID, $l_i_Take, $a_i_Job) Then _
@@ -7077,6 +7193,7 @@ Func Inv_RunDelete($a_s_Base)
 			If $l_s_Who = $l_as_Order[$k] Or ($l_b_Chest And $l_s_Who = $GC_S_INV_STORAGE) Then Inv_DeleteLine($j)
 		Next
 		$l_b_Chest = False
+		Inv_Unpark()
 		Inv_Snapshot()
 	Next
 	Local $l_i_Done = 0, $l_i_Part = 0
