@@ -618,7 +618,8 @@ def decode_mods(code):
             bane = b  # 0 is Undead ("of Deathbane")
         elif identifier in MOD_TEXTS:
             text = MOD_TEXTS[identifier](a, b)
-        if text and text not in mods:
+        # Two parts can add the same mod ("dual vamp": Health regeneration -1 twice); the game lists both. A damage type is one.
+        if text and not (identifier == 0x24B and text in mods):
             mods.append(text)
     if slaying:
         mods.append("Damage +" + str(slaying) + "% (vs. " + (_pick(MOD_SPECIES, bane, "species") if bane is not None else "species") + ")")

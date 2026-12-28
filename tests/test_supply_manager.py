@@ -128,6 +128,15 @@ class Inventory(unittest.TestCase):
         self.assertIn('Energy Storage: 5 (if your rank is lower. No effect in PvP.)',supply_manager.decode_mods('0A0298270006B8242A02082455043025050CA828000098260B16A8A7000000C0')['mods'])
         self.assertEqual(supply_manager.short_mod(supply_manager.decode_mods('0406A828')['mods'][0]),'soul reaping 4')
 
+    def test_a_mod_that_two_parts_add_is_listed_twice(self):
+        code='091498270002B8240F0038220100E820EB000824D701302513141824AA00082454013025000328255401302501'+'00E8200F16A8A7000000C0'
+        row=self.line(1,27,code=code,name='Vampiric Katana of Swordsmanship',rarity=2624)+'\t\t296'
+        item=supply_manager.inventory_groups(supply_manager.build_inventory({'inv_A__A.tsv':self.snapshot('A','2026-12-23 10:00:00',row)},{'A':['A']}))[0]['item']
+        self.assertEqual([''.join(text for text,_ in line) for line in supply_manager.tooltip_lines(item,296)],  # as in the game
+            ['Vampiric Katana of Swordsmanship','Slashing Dmg: 15-22 (Requires 9 Swordsmanship)','Damage +15%','Health regeneration -1',
+             'Swordsmanship +1 (19% chance while using skills)','Life Draining: 3','Health regeneration -1','Value: 296 gold'])
+        self.assertEqual(supply_manager.decode_mods('0002B824'*2)['mods'],['Slashing Damage'])
+
     def test_sell_post_is_sorted_coded_and_short(self):
         files={'inv_Main One__Main One.tsv':self.snapshot('Main One','2026-12-23 10:00:00',
             self.line(780,24,code=self.DEMON,name='Echovald Shield',rarity=2624)+'\t\t284',
