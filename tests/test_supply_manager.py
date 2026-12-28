@@ -119,6 +119,15 @@ class Inventory(unittest.TestCase):
             files={'inv_Main One__Main One.tsv':self.snapshot('Main One','2026-12-23 10:00:00',line)}
             group,=supply_manager.inventory_groups(supply_manager.build_inventory(files,{'Main One':['Main One']}))
             self.assertEqual(group['value'],value);self.assertNotIn('284',' '.join(group['item']['details'])+group['item']['search']['all'])
+    def test_of_the_profession_sets_a_rank(self):
+        ranks={'06':'Soul Reaping','11':'Strength','10':'Divine Favor','17':'Expertise','00':'Fast Casting','0C':'Energy Storage',
+               '23':'Critical Strikes','24':'Spawning Power','28':'Leadership','2C':'Mysticism'}
+        for code,name in ranks.items():
+            self.assertEqual(supply_manager.decode_mods('05'+code+'A828')['mods'],[name+': 5 (if your rank is lower. No effect in PvP.)'])
+        # The end of a real Peacock's Wrath of the Elementalist, and an axe with a lower roll.
+        self.assertIn('Energy Storage: 5 (if your rank is lower. No effect in PvP.)',supply_manager.decode_mods('0A0298270006B8242A02082455043025050CA828000098260B16A8A7000000C0')['mods'])
+        self.assertEqual(supply_manager.short_mod(supply_manager.decode_mods('0406A828')['mods'][0]),'soul reaping 4')
+
     def test_sell_post_is_sorted_coded_and_short(self):
         files={'inv_Main One__Main One.tsv':self.snapshot('Main One','2026-12-23 10:00:00',
             self.line(780,24,code=self.DEMON,name='Echovald Shield',rarity=2624)+'\t\t284',

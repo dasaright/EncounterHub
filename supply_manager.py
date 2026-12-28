@@ -582,6 +582,7 @@ MOD_TEXTS = {
     0x283: _while("Item's attribute +1", "Chance: {b}%"),
     0x285: lambda a, b: "Reduces " + _reduced(b) + " duration on you by 20%",
     0x289: lambda a, b: "Health +" + str(a),
+    0x28A: lambda a, b: _attribute(b) + ": " + str(a) + " (if your rank is lower. No effect in PvP.)",  # "of the Necromancer"
 }
 
 
@@ -845,6 +846,9 @@ def short_mod(text):
     match = re.fullmatch(r"Health (\+\d+)", main)
     if match and (condition or not note):
         return match.group(1) + " " + (condition or "hp")
+    match = re.fullmatch(r"(.+): (\d+)", main)
+    if match and note.startswith("if your rank is lower"):
+        return match.group(1).lower() + " " + match.group(2)
     match = re.fullmatch(r"Armor (\+\d+)", main)
     if match and note.startswith("vs. "):
         return match.group(1) + " " + note.replace("vs. ", "vs ").replace(" damage", "").lower()
