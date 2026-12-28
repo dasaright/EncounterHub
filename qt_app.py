@@ -3381,7 +3381,7 @@ class AssignStorageDialog(QDialog):
         self.head.setText('Stores, most important first')
         self.note.setText(f'{self.where[1]} has {self.slots(self.where)} bag slots; all accounts together hold {need:,} slots of what is assigned here.'
             +(' It is the main character of its account: with items assigned it becomes storage as well, and 7 slots stay free for trades.' if main else '')
-            +' Conset items, Res Scrolls, kits, untradable and hidden items stay where they are.')
+            +' Conset items and Res Scrolls leave the chests only when they are assigned here. Kits, commendations, untradable and hidden items stay where they are.')
 
     def show_buttons(self):
         chosen=[item.data(self.KEY) for item in self.choices.selectedItems()];marked=bool(self.list.selectedItems())
@@ -3444,7 +3444,7 @@ class OrganizeDialog(QDialog):
         for tree,widths in ((self.tree,(300,300,90,100)),(self.moves,(280,150,250,250))):
             tree.setAlternatingRowColors(True);tree.setUniformRowHeights(True);tree.setStyleSheet(CHECK_STYLE)
             for column,width in enumerate(widths):tree.setColumnWidth(column,width)
-        note=QLabel('Untick a character to leave it alone. Main characters are emptied and never filled. Free equipment pack slots take weapons; what is in the packs already stays. Kits, armor, quest items, conset items, Res Scrolls, commendations, '
+        note=QLabel('Untick a character to leave it alone. Main characters are emptied and never filled. Free equipment pack slots take weapons; what is in the packs already stays. Kits, armor, quest items, commendations, conset items and Res Scrolls (unless assigned with Assign Storage), '
                     'untradable and hidden items stay where they are, and so do the materials of an account that crafts.')
         note.setWordWrap(True);note.setStyleSheet('color:#8b9aab;');layout.addWidget(note)
         spaces=QHBoxLayout();layout.addLayout(spaces);self.spaces=QLabel('');self.spaces.setWordWrap(True);spaces.addWidget(self.spaces,1)
@@ -4268,7 +4268,7 @@ class InventoryPane(QWidget):
         listed={key for key,*_ in storage_choices(self.inventory,self.plan_options.get('custom',[]))};new=[];old=[];staying=[]
         for item in items:
             key=storage_keys(item)[0];row=[0,0,item['model'],0]
-            (staying if stays_put(row,item,'',(),()) else old if key in listed else new).append(key)
+            (staying if stays_put(row,item,'',(),(),[key]) else old if key in listed else new).append(key)
         new=list(dict.fromkeys(new));names=lambda keys:', '.join(storage_label(key) for key in dict.fromkeys(keys));text=[]
         if new:self.save_plan({**self.plan_options,'custom':self.plan_options.get('custom',[])+new});text.append('Added to Assign Storage: '+names(new)+'.')
         if old:text.append('Already on that list: '+names(old)+'.')
