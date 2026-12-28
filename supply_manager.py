@@ -1049,6 +1049,50 @@ def item_theme(item):
     return kind_key(item), item["name"], "valuables"
 
 
+# What a character can be assigned to store: single items by name, and these groups.
+WEAPON_GROUPS = {"Shield": "Shields", "Staff": "Staffs", "Sword": "Swords", "Axe": "Axes", "Bow": "Bows", "Daggers": "Daggers", "Focus Item": "Focus Items",
+                 "Hammer": "Hammers", "Scythe": "Scythes", "Spear": "Spears", "Wand": "Wands"}
+RIFT_WARDEN = "item:Miniature Rift Warden"
+
+
+def storage_keys(item):
+    """The entries of the Assign Storage list an item belongs to, the most exact one first."""
+    group = "type:" + item["type"] if item["weapon"] else item["category"] if item["category"] in ("Tomes", "DoA Gems") else ""
+    return ["item:" + item["base"]] + [group] * bool(group)
+
+
+def storage_label(key):
+    if key == RIFT_WARDEN:
+        return "Mini Rift Warden"
+    kind, _, name = key.partition(":")
+    return WEAPON_GROUPS.get(name, name) if kind == "type" else name if kind == "item" else key
+
+
+def storage_choices(inventory, custom=()):
+    """[(key, label, slots in use, added by hand)] for the Assign Storage list: consumables, tomes, gems, the miniature, weapons, then what was added."""
+    slots, consumables = {}, set()
+    for data in inventory.values():
+        for place in data["places"].values():
+            for row in place["rows"]:
+                item = describe_item(row)
+                if stays_put(row, item, "", (), ()):
+                    continue
+                keys = storage_keys(item)
+                for key in keys:
+                    slots[key] = slots.get(key, 0) + 1
+                if item["category"] == "Consumables":
+                    consumables.add(keys[0])
+    listed = sorted(consumables, key=lambda k: storage_label(k).lower()) + ["Tomes", "DoA Gems", RIFT_WARDEN] + ["type:" + kind for kind in WEAPON_GROUPS]
+    added = sorted({key for key in custom if key not in listed}, key=lambda k: storage_label(k).lower())
+    return [(key, storage_label(key), slots.get(key, 0), key in added) for key in listed + added]
+
+
+def assigned_storage(options):
+    """{(account, character): [storage keys, the most important first]}, without ignored characters."""
+    ignored = {(a, w) for a, w, on in (options or {}).get("use", []) if not on}
+    return {(a, w): keys for a, w, keys in (options or {}).get("storage", []) if keys and (a, w) not in ignored}
+
+
 def estimated_slots(rows):
     """Bag size of a character no scan has measured yet: small bags, unless a slot beyond them is in use."""
     last = {bag: max([row[1] for row in rows if row[0] == bag] or [0]) for bag in (2, 3, 4)}
@@ -1082,18 +1126,21 @@ def plan_layout(inventory, mains, options=None, hidden=(), crafters=()):
 
     mains is {account: character}: these are emptied and never filled. options may hold use ([account, who, bool]) and
     pins ({theme: [[account, who], ...]}), homes ({theme: account that should hold most of it}) and delete ([theme]).
+    storage ([account, who, [storage key, ...]]) goes before everything else: those characters get these items first, in this
+    order, whatever has to leave for it; only the space left after that is filled as usual. A main character can be assigned too.
     Free equipment pack slots of every used character take weapons; what is in the packs already stays. crafters are accounts whose bot crafts out of the chest: their materials stay.
     What does not fill a character shares the space left (overflow); what fits nowhere goes to its account's chest.
     Only works things out; nothing is moved."""
     options = options or {}
     use = {(a, w): on for a, w, on in options.get("use", [])}
     homes, doomed = options.get("homes", {}), set(options.get("delete", []))
+    assigned = assigned_storage(options)
     characters, chests, have, kinds, themes, deletions = {}, {}, {}, {}, {}, []
     for account, data in inventory.items():
         for who, place in data["places"].items():
             where, chest = (account, who), who == INVENTORY_STORAGE
             main = who == mains.get(account) and use.get(where) is not False  # an ignored main character is not emptied
-            used = use.get(where, who != mains.get(account)) if not chest else False
+            used = use.get(where, who != mains.get(account) or where in assigned) if not chest else False
             fixed = before = 0
             for row in place["rows"]:
                 if not (8 <= row[0] <= 21 if chest else 1 <= row[0] <= 4):
@@ -1105,7 +1152,7 @@ def plan_layout(inventory, mains, options=None, hidden=(), crafters=()):
                     continue
                 key = kind_key(item)
                 theme, label, family = item_theme(item)
-                kinds.setdefault(key, {"name": item["name"], "theme": theme, "stacks": counts_stacks(item), "barred": {a for a in inventory if hidden_key(a, item) in hidden or a in crafters and row[3] == 11}, "stack": STACK if item["stackable"] else 1})
+                kinds.setdefault(key, {"name": item["name"], "theme": theme, "stacks": counts_stacks(item), "barred": {a for a in inventory if hidden_key(a, item) in hidden or a in crafters and row[3] == 11}, "stack": STACK if item["stackable"] else 1, "keys": storage_keys(item), "weapon": item["weapon"]})
                 themes.setdefault(theme, {"label": label, "family": family})
                 if theme in doomed:
                     deletions.append({"kind": key, "where": where, "quantity": item["quantity"], "item": item})
@@ -1114,7 +1161,7 @@ def plan_layout(inventory, mains, options=None, hidden=(), crafters=()):
                 places[where] = places.get(where, 0) + item["quantity"]
             record = {"used": used, "main": main, "fixed": fixed, "before": before, "measured": bool(place.get("slots")), "items": {},
                       "slots": chest_slots(place) if chest else place.get("slots") or estimated_slots(place["rows"])}
-            record["room"] = max(0, record["slots"] - fixed) if used else 0
+            record["room"] = max(0, record["slots"] - fixed - TRADE_WINDOW * main) if used else 0  # a main character has to be able to trade
             record["size"] = record["room"]
             record["pack"] = 0 if chest else pack_slots(place)
             record["pack_before"] = sum(row[0] == 5 for row in place["rows"])
@@ -1137,12 +1184,12 @@ def plan_layout(inventory, mains, options=None, hidden=(), crafters=()):
             holding = holds.setdefault(where, {})
             holding[kinds[key]["theme"]] = holding.get(kinds[key]["theme"], 0) + size(key, quantity)
 
-    def fill(theme, where, pack=False):
+    def fill(theme, where, pack=False, only=None):
         """Puts as much of a theme on a character as fits: what it has already, then its own account's, then the rest."""
         character = characters[where]
         space = "pack_room" if pack else "room"
         account_has = lambda key: sum(q for (account, _), q in have[key].items() if account == where[0])
-        for key in sorted(members[theme], key=lambda k: (-have[k].get(where, 0), -account_has(k), -left[k], kinds[k]["name"], k)):
+        for key in sorted(members[theme] if only is None else only, key=lambda k: (-have[k].get(where, 0), -account_has(k), -left[k], kinds[k]["name"], k)):
             quantity = 0 if where[0] in kinds[key]["barred"] else min(left[key], character[space] * kinds[key]["stack"])
             if quantity > 0:
                 character[space] -= size(key, quantity)
@@ -1154,6 +1201,20 @@ def plan_layout(inventory, mains, options=None, hidden=(), crafters=()):
     # An item that would be left alone on an account (hidden there, or its crafting material) is not sent to it.
     takes = lambda where, theme: any(left[key] and where[0] not in kinds[key]["barred"] for key in members[theme])
     free = lambda: [w for w, c in characters.items() if c["used"] and c["size"] and c["room"] == c["size"]]
+    # Assigned storage: everybody's first choice, then everybody's second one, and so on. Exact items go before whole groups.
+    wishes = {key: [k for k, kind in kinds.items() if k in have and key in kind["keys"]] for wanted in assigned.values() for key in wanted}
+    holding = lambda key, where: sum(size(k, have[k].get(where, 0)) for k in wishes[key])
+    given = {}
+    for level in range(max(map(len, assigned.values()), default=0)):
+        turn = [(keys[level], where) for where, keys in assigned.items() if len(keys) > level and characters.get(where, {}).get("used")]
+        for key, where in sorted(turn, key=lambda t: (not t[0].startswith("item:"), -holding(*t), t)):
+            before = {k: left[k] for k in wishes[key]}
+            fill("", where, True, [k for k in wishes[key] if kinds[k]["weapon"]])
+            fill("", where, False, wishes[key])
+            given.setdefault(where, []).append((key, sum(size(k, before[k] - left[k]) for k in before)))
+    short = {key: sum(size(k, left[k]) for k in members_) for key, members_ in wishes.items()}
+    for where in given:
+        characters[where]["size"] = characters[where]["room"]  # what is left counts as a smaller empty character
     for theme, places in options.get("pins", {}).items():
         for where in map(tuple, places):
             if theme in themes and characters.get(where, {}).get("room"):
@@ -1267,13 +1328,17 @@ def plan_layout(inventory, mains, options=None, hidden=(), crafters=()):
             pair = (move["from"][0], move["to"][0])
             pairs[pair] = pairs.get(pair, 0) + size(move["kind"], move["quantity"])
     return {"characters": characters, "chests": chests, "kinds": kinds, "themes": themes, "totals": totals, "moves": moves, "deletions": deletions,
+            "assigned": given, "short": {key: slots for key, slots in short.items() if slots},
             "windows": sum(-(-slots // TRADE_SLOTS) for slots in pairs.values())}
 
 
 def valid_plan_options(options):
     """The saved edits of the layout window, checked before they are stored."""
     place = lambda p, n: isinstance(p, list) and len(p) == n and isinstance(p[0], str) and isinstance(p[1], str)
-    return (isinstance(options, dict) and set(options) <= {"use", "pins", "homes", "delete"}
+    return (isinstance(options, dict) and set(options) <= {"use", "pins", "homes", "delete", "storage", "custom"}
+            and isinstance(options.get("storage", []), list) and all(isinstance(s, list) and len(s) == 3 and place(s[:2], 2) and isinstance(s[2], list)
+                                                                     and all(isinstance(k, str) for k in s[2]) for s in options.get("storage", []))
+            and isinstance(options.get("custom", []), list) and all(isinstance(k, str) for k in options.get("custom", []))
             and isinstance(options.get("homes", {}), dict) and all(isinstance(x, str) for pair in options.get("homes", {}).items() for x in pair)
             and isinstance(options.get("delete", []), list) and all(isinstance(x, str) for x in options.get("delete", []))
             and isinstance(options.get("use", []), list) and all(place(u, 3) and type(u[2]) is bool for u in options.get("use", []))
@@ -1551,14 +1616,15 @@ def open_space_goal(inventory, mains, options=None, hidden=(), crafters=(), low=
     pinned = {(theme, tuple(where)) for theme, places in options.get("pins", {}).items() for where in places}
     homes = options.get("homes", {})
     hidden, crafters = set(hidden), set(crafters)
-    loose = [(a, w) for a, w in mains.items() if every and use.get((a, w), True) and w in inventory.get(a, {"places": {}})["places"]]
+    assigned = assigned_storage(options)
+    loose = [(a, w) for a, w in mains.items() if every and (a, w) not in assigned and use.get((a, w), True) and w in inventory.get(a, {"places": {}})["places"]]
     goal = {"kinds": {}, "places": {}, "mains": dict(mains), "hidden": [list(h) for h in hidden], "crafters": sorted(crafters)}
     items = {}
     for account, data in inventory.items():
         if INVENTORY_STORAGE not in data["places"]:
             continue
         for who, place in data["places"].items():
-            if who != INVENTORY_STORAGE and (account, who) not in loose and (who == mains.get(account) or not use.get((account, who), True) or not place.get("slots")):
+            if who != INVENTORY_STORAGE and (account, who) not in loose and (who == mains.get(account) and (account, who) not in assigned or not use.get((account, who), True) or not place.get("slots")):
                 continue  # by itself it leaves the main characters out: what they pick up while farming is none of this
             goal["places"].setdefault(account, {})[who] = {}
             for row in place["rows"]:
@@ -1570,6 +1636,9 @@ def open_space_goal(inventory, mains, options=None, hidden=(), crafters=(), low=
     for (account, who), place in state.places.items():
         goal["places"][account][who] = {key: sum(stacks) for key, stacks in place["stacks"].items() if stacks}
     takers = [w for w in state.places if w[1] != INVENTORY_STORAGE and w not in loose]
+    for where in takers:
+        if where[1] == mains.get(where[0]):
+            state.places[where]["free"] -= TRADE_WINDOW  # assigned as storage, but it still has to be able to trade
     opened = {account: (state.places[account, INVENTORY_STORAGE]["free"], sum(max(0, state.places[w]["free"]) for w in takers if w[0] == account)) for account in goal["places"]}
     themes = {w: {item_theme(items[key])[0] for key, stacks in state.places[w]["stacks"].items() if stacks} for w in state.places}
     involved, changed, moves = set(), set(), []
@@ -1579,8 +1648,13 @@ def open_space_goal(inventory, mains, options=None, hidden=(), crafters=(), low=
         for key, stacks in state.places[where]["stacks"].items():
             collects[where, theme_of[key]] = collects.get((where, theme_of[key]), 0) + len(stacks)
 
-    def at_home(key, target):
-        """The character already collects this item: a full stack of it, or several slots of its kind."""
+    wanted_by = {(key, where): 1000 - min(places) for where, keys in assigned.items() for key, item in items.items()
+                 for places in [[keys.index(k) for k in storage_keys(item) if k in keys]] if places}
+
+    def at_home(key, target, fitting):
+        """The character is assigned to store this item, or already collects it: a full stack of it, or several slots of its kind."""
+        if (key, target) in wanted_by or fitting == "assigned":
+            return (key, target) in wanted_by
         kind = goal["kinds"][key]
         return ((theme_of[key], target) in pinned or collects.get((target, theme_of[key]), 0) >= 5
                 or kind["stack"] > 1 and state.has(target, key) >= kind["stack"])
@@ -1592,7 +1666,7 @@ def open_space_goal(inventory, mains, options=None, hidden=(), crafters=(), low=
             if chest in loose and state.places[chest]["packed"].get(key):
                 continue  # equipment packs stay as they are
             for target in targets if stacks else ():
-                if fitting and not at_home(key, target):
+                if fitting and not at_home(key, target, fitting):
                     continue
                 if hidden_key(target[0], items[key]) in hidden or target[0] in crafters and items[key]["type"] == "Material":
                     continue  # it could never leave that account's bags again
@@ -1603,10 +1677,10 @@ def open_space_goal(inventory, mains, options=None, hidden=(), crafters=(), low=
                     count, quantity = count + 1, quantity + stack
                 if not count:
                     continue
-                rank = (state.has(target, key) > 0, theme_of[key] in themes[target], count, quantity)
+                rank = (wanted_by.get((key, target), 0), state.has(target, key) > 0, theme_of[key] in themes[target], count, quantity)
                 if fitting:
                     theme = theme_of[key]
-                    rank = (homes.get(theme) == target[0], (theme, target) in pinned, target[0] == chest[0], collects.get((target, theme), 0), count, quantity)
+                    rank = (wanted_by.get((key, target), 0), homes.get(theme) == target[0], (theme, target) in pinned, target[0] == chest[0], collects.get((target, theme), 0), count, quantity)
                 if found is None or rank > found[0]:
                     found = (rank, key, target, quantity, count)
         return found
@@ -1628,10 +1702,11 @@ def open_space_goal(inventory, mains, options=None, hidden=(), crafters=(), low=
             moves.append((key, source, target, quantity, count))
 
     if every:  # good homes first, for everything, before other things take the room
-        for account in list(goal["places"]):
-            fits = sorted(w for w in takers if w[0] == account or state.places[w[0], INVENTORY_STORAGE]["free"] >= CHEST_RESERVE)
-            for source in [w for w in loose if w[0] == account] + [(account, INVENTORY_STORAGE)]:
-                move_out(source, fits, lambda: 999, fitting=True)
+        for fitting in ("assigned", True):
+            for account in list(goal["places"]):
+                fits = sorted(w for w in takers if w[0] == account or state.places[w[0], INVENTORY_STORAGE]["free"] >= CHEST_RESERVE)
+                for source in [w for w in loose if w[0] == account] + [(account, INVENTORY_STORAGE)]:
+                    move_out(source, fits, lambda: 999, fitting=fitting)
         for source in loose:
             if source[0] in goal["places"]:
                 move_out(source, sorted(w for w in takers if w[0] == source[0]), lambda: 999)

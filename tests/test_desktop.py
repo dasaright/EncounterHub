@@ -689,6 +689,31 @@ class QtDesktop(unittest.TestCase):
         with patch('qt_app.QtDialogs.askyesno',return_value=True) as ask:pane.start_trade()
         self.assertIn('1 character(s), 1 trade(s)',ask.call_args[0][1]);self.assertEqual([[i['quantity'] for i in j['items']] for j in w.inventory_jobs.jobs],[[250]]);self.assertFalse(pane.lines or pane.wants)
 
+    def test_assign_storage_window(self):
+        from qt_app import AssignStorageDialog,OrganizeDialog
+        from PySide6.QtCore import Qt
+        w,pane,second=self.stacks_inventory();pane.search.setText('')
+        self.assertFalse(pane.assignable_button.isEnabled());pane.set_checked([self.stored_row(pane,'Bone')],True);self.assertTrue(pane.assignable_button.isEnabled())
+        pane.assignable_button.click();self.assertEqual(w.settings['inventory_plan']['custom'],['item:Bone']);self.assertIn('Added to Assign Storage: Bone.',pane.hint.text())
+        pane.set_checked([self.stored_row(pane,'Bone')],True);pane.assignable_button.click();self.assertIn('Already on that list: Bone.',pane.hint.text())
+        dialog=AssignStorageDialog(pane);labels=lambda:[dialog.choices.item(i).text() for i in range(dialog.choices.count())];stores=lambda:[dialog.list.item(i).text() for i in range(dialog.list.count())]
+        self.assertTrue(any(t.startswith('Birthday Cupcake') for t in labels()));self.assertTrue(any(t.startswith('Shields') for t in labels()));self.assertTrue(labels()[-1].endswith('added'))
+        def pick(view,*names):
+            for i in range(view.count()):view.item(i).setSelected(view.item(i).text().split('  (')[0] in names)
+        dialog.characters.setCurrentRow(dialog.everyone.index((next(iter(w.account_characters)),'Mule Two')))
+        pick(dialog.choices,'Shields','Bone','Tomes');dialog.add_button.click();self.assertEqual(sorted(stores()),['Bone','Shields','Tomes'])
+        pick(dialog.list,'Bone')
+        for _ in range(3):dialog.up_button.click()
+        self.assertEqual(stores()[0],'Bone');pick(dialog.list,'Tomes');dialog.take_button.click();self.assertEqual(stores(),['Bone','Shields']);self.assertIn('Bone, Shields',dialog.characters.currentItem().text())
+        pick(dialog.choices,'Shields');self.assertFalse(dialog.forget_button.isEnabled())
+        with patch.object(AssignStorageDialog,'exec',return_value=1),patch('qt_app.AssignStorageDialog',return_value=dialog) as cls:pane.assign_button.click()
+        saved=w.settings['inventory_plan'];self.assertEqual(saved['storage'][0][1:],['Mule Two',['item:Bone','type:Shield']]);self.assertEqual(saved['custom'],['item:Bone'])
+        preview=OrganizeDialog(pane);notes=' '.join(preview.tree.topLevelItem(i).text(4) for i in range(preview.tree.topLevelItemCount()));self.assertIn('assigned: Bone',notes)
+        preview.reset();self.assertEqual(w.settings['inventory_plan']['storage'],saved['storage'])  # only the preview's own changes go
+        again=AssignStorageDialog(pane);pick(again.choices,'Bone');self.assertTrue(again.forget_button.isEnabled());again.forget_button.click()
+        self.assertEqual((again.options()['custom'],again.options()['storage'][0][2]),([],['type:Shield']))
+        pane.plan_options={**pane.plan_options,'use':[[next(iter(w.account_characters)),'Mule Two',False]]};self.assertIn('(ignored)',' '.join(AssignStorageDialog(pane).characters.item(i).text() for i in range(4)))
+
     def test_expand_all_and_collapse_all(self):
         w,pane,second=self.stacks_inventory();tree=pane.stored
         def rows():
