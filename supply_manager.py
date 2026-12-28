@@ -980,6 +980,10 @@ TRADE_SLOTS = 7
 # The bots use or craft these out of the bags and the chest: Armor of Salvation, Essence of Celerity, Grail of Might,
 # Scroll of Resurrection, Ministerial Commendation, Imperial Guard Requisition Order.
 SUPPLY_MODELS = (24859, 24860, 24861, 26501, 36985, 29108)
+# Of these the bots only make and store the conset items and the scrolls; they never take them back out. So they may go to a
+# character that is assigned to store them, and move only then.
+CRAFTED_MODELS = SUPPLY_MODELS[:4]
+CRAFTED_NAMES = ("Armor of Salvation", "Essence of Celerity", "Grail of Might", "Scroll of Resurrection")  # always on the Assign Storage list
 # Kits are in use, quest items and armor do not change hands.
 STAYING_TYPES = ("Kit", "Quest Item", "Headpiece", "Chestpiece", "Gloves", "Leggings", "Boots", "Costume", "Costume Headpiece", "Bundle")
 
@@ -1070,14 +1074,14 @@ def storage_label(key):
 
 def storage_choices(inventory, custom=()):
     """[(key, label, slots in use, added by hand)] for the Assign Storage list: consumables, tomes, gems, the miniature, weapons, then what was added."""
-    slots, consumables = {}, set()
+    slots, consumables = {}, {"item:" + name for name in CRAFTED_NAMES}
     for data in inventory.values():
         for place in data["places"].values():
             for row in place["rows"]:
                 item = describe_item(row)
-                if stays_put(row, item, "", (), ()):
-                    continue
                 keys = storage_keys(item)
+                if stays_put(row, item, "", (), (), keys):
+                    continue
                 for key in keys:
                     slots[key] = slots.get(key, 0) + 1
                 if item["category"] == "Consumables":
@@ -1107,10 +1111,15 @@ def free_spaces(inventory, mains, ignored=()):
             if who not in (INVENTORY_STORAGE, mains.get(account)) and (account, who) not in ignored]
 
 
-def stays_put(row, item, account, hidden, crafters):
+def released_items(options):
+    """Storage keys of single items somebody is assigned to store: what the bots craft moves only then."""
+    return {key for keys in assigned_storage(options).values() for key in keys if key.startswith("item:")}
+
+
+def stays_put(row, item, account, hidden, crafters, released=()):
     """Items no layout moves, wherever they are."""
     return bool(item["blocked"] or item["type"] in STAYING_TYPES or item["name"].startswith("Starter ")  # the chest refuses these
-                or row[2] in SUPPLY_MODELS or hidden_key(account, item) in hidden
+                or row[2] in SUPPLY_MODELS and not (row[2] in CRAFTED_MODELS and storage_keys(item)[0] in released) or hidden_key(account, item) in hidden
                 or account in crafters and row[3] == 11)
 
 
@@ -1134,7 +1143,7 @@ def plan_layout(inventory, mains, options=None, hidden=(), crafters=()):
     options = options or {}
     use = {(a, w): on for a, w, on in options.get("use", [])}
     homes, doomed = options.get("homes", {}), set(options.get("delete", []))
-    assigned = assigned_storage(options)
+    assigned, released = assigned_storage(options), released_items(options)
     characters, chests, have, kinds, themes, deletions = {}, {}, {}, {}, {}, []
     for account, data in inventory.items():
         for who, place in data["places"].items():
@@ -1147,7 +1156,7 @@ def plan_layout(inventory, mains, options=None, hidden=(), crafters=()):
                     continue  # material storage, equipment pack and worn items are left alone
                 before += 1
                 item = describe_item(row)
-                if stays_put(row, item, account, hidden, crafters) or not (chest or used or main):
+                if stays_put(row, item, account, hidden, crafters, released) or not (chest or used or main):
                     fixed += 1
                     continue
                 key = kind_key(item)
@@ -1328,7 +1337,7 @@ def plan_layout(inventory, mains, options=None, hidden=(), crafters=()):
             pair = (move["from"][0], move["to"][0])
             pairs[pair] = pairs.get(pair, 0) + size(move["kind"], move["quantity"])
     return {"characters": characters, "chests": chests, "kinds": kinds, "themes": themes, "totals": totals, "moves": moves, "deletions": deletions,
-            "assigned": given, "short": {key: slots for key, slots in short.items() if slots},
+            "assigned": given, "released": sorted(released), "short": {key: slots for key, slots in short.items() if slots},
             "windows": sum(-(-slots // TRADE_SLOTS) for slots in pairs.values())}
 
 
@@ -1363,14 +1372,14 @@ def chest_slots(place):
 
 def layout_goal(inventory, plan, mains, hidden=(), crafters=()):
     """What plan_layout decided, in a form that can be stored and compared with later snapshots."""
-    goal = {"kinds": {}, "places": {}, "mains": dict(mains), "hidden": [list(h) for h in hidden], "crafters": sorted(crafters)}
+    goal = {"kinds": {}, "places": {}, "mains": dict(mains), "hidden": [list(h) for h in hidden], "crafters": sorted(crafters), "released": plan["released"]}
     for where, place in list(plan["characters"].items()) + list(plan["chests"].items()):
         if where[1] != INVENTORY_STORAGE and not (place["used"] or place["main"]):
             continue
         wanted = dict(place["items"])
         for row in inventory[where[0]]["places"][where[1]]["rows"]:
             item = describe_item(row)
-            if row[0] == 5 and where[1] != INVENTORY_STORAGE and not stays_put(row, item, where[0], set(hidden), crafters):
+            if row[0] == 5 and where[1] != INVENTORY_STORAGE and not stays_put(row, item, where[0], set(hidden), crafters, plan["released"]):
                 key = kind_key(item)  # what is in an equipment pack already stays
                 wanted[key] = wanted.get(key, 0) + item["quantity"]
         goal["places"].setdefault(where[0], {})[where[1]] = wanted
@@ -1403,7 +1412,7 @@ class LayoutState:
                     used += row[0] != 5
                     item = describe_item(row)
                     key = kind_key(item)
-                    if key not in self.kinds or stays_put(row, item, account, hidden, goal["crafters"]):
+                    if key not in self.kinds or stays_put(row, item, account, hidden, goal["crafters"], goal.get("released", ())):
                         continue
                     stacks.setdefault(key, []).append(item["quantity"])
                     if row[0] == 5:
@@ -1618,7 +1627,7 @@ def open_space_goal(inventory, mains, options=None, hidden=(), crafters=(), low=
     hidden, crafters = set(hidden), set(crafters)
     assigned = assigned_storage(options)
     loose = [(a, w) for a, w in mains.items() if every and (a, w) not in assigned and use.get((a, w), True) and w in inventory.get(a, {"places": {}})["places"]]
-    goal = {"kinds": {}, "places": {}, "mains": dict(mains), "hidden": [list(h) for h in hidden], "crafters": sorted(crafters)}
+    goal = {"kinds": {}, "places": {}, "mains": dict(mains), "hidden": [list(h) for h in hidden], "crafters": sorted(crafters), "released": sorted(released_items(options))}
     items = {}
     for account, data in inventory.items():
         if INVENTORY_STORAGE not in data["places"]:

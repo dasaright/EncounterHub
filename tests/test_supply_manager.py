@@ -246,8 +246,23 @@ class Inventory(unittest.TestCase):
         row=lambda model,kind,name,flags=0x80001:[1,1,model,kind,2621,1,0,flags,0,0,'',name,'']
         inventory={'A':{'places':{'One':{'rows':[row(22269,9,'Birthday Cupcake'),row(22269,9,'Birthday Cupcake'),row(24859,9,'Essence of Celerity'),row(21796,9,'Warrior Tome'),row(921,11,'Bone'),row(500,24,'Echovald Shield',1)]}}}}
         choices=supply_manager.storage_choices(inventory,['item:Bone','item:Echovald Shield','item:Birthday Cupcake']);labels={c[1]:c[2:] for c in choices}
-        self.assertEqual([c[1] for c in choices[:4]],['Birthday Cupcake','Tomes','DoA Gems','Mini Rift Warden']);self.assertNotIn('Essence of Celerity',labels)  # bots use it from the chest
+        self.assertEqual([c[1] for c in choices[:8]],['Armor of Salvation','Birthday Cupcake','Essence of Celerity','Grail of Might','Scroll of Resurrection','Tomes','DoA Gems','Mini Rift Warden']);self.assertEqual((labels['Essence of Celerity'],labels['Grail of Might']),((1,False),(0,False)))
         self.assertEqual((labels['Birthday Cupcake'],labels['Shields'],labels['Staffs'],labels['Bone'],labels['Echovald Shield']),((2,False),(1,False),(0,False),(1,True),(1,True)))
+    def test_crafted_supplies_move_only_when_assigned(self):
+        sm=supply_manager;row=lambda bag,slot,model,name,n=250:[bag,slot,model,9,2621,n,0,0x80001,0,0,'',name,''];place=lambda rows,slots=20:{'rows':rows,'slots':slots,'pack':0}
+        scrolls=lambda bag,*amounts:[row(bag,i+1,26501,'Scroll of Resurrection',n) for i,n in enumerate(amounts)]
+        inventory={'A':{'places':{'Main':place(scrolls(1,30)),'One':place([]),'@storage':place(scrolls(8,250,250,112)+[row(8,20,36985,'Ministerial Commendation'),row(8,21,24859,'Essence of Celerity')],100)}},
+                   'B':{'places':{'MainB':place([]),'Scrolls':place([]),'@storage':place(scrolls(8,106),100)}}}
+        mains={'A':'Main','B':'MainB'};options={'storage':[['B','Scrolls',['item:Scroll of Resurrection']]]};key='26501-0-'
+        for crafters in ((),('A','B')):
+            self.assertFalse(sm.plan_layout(inventory,mains,{},(),crafters)['moves']);self.assertFalse(sm.open_space_goal(inventory,mains,{},(),crafters,every=True)['moves'])
+            plan=sm.plan_layout(inventory,mains,options,(),crafters);self.assertEqual(plan['characters'][('B','Scrolls')]['items'],{key:748});self.assertEqual(set(plan['totals']),{key})  # nothing else of the bots' own
+            for goal in (sm.layout_goal(inventory,plan,mains,(),crafters),sm.open_space_goal(inventory,mains,options,(),crafters,every=True)['goal']):
+                state=sm.LayoutState(inventory,json.loads(json.dumps(goal)))
+                for _ in range(12):
+                    if not sm.next_layout_jobs(state):break
+                self.assertEqual((state.missing(),state.has(('B','Scrolls'),key)),(0,748))
+        self.assertFalse(sm.plan_layout(inventory,mains,{'storage':[['B','Scrolls',['item:Ministerial Commendation']]]})['moves'])
     def test_organize_follows_assigned_storage(self):
         sm=supply_manager;row=lambda bag,slot,model,name:[bag,slot,model,9,2621,250,0,0x80001,0,0,'',name,'']
         place=lambda rows,slots=20:{'rows':rows,'slots':slots,'pack':0};corn=lambda bag,n:[row(bag,i+1,28431,'Corn') for i in range(n)]
