@@ -216,6 +216,46 @@ class Inventory(unittest.TestCase):
         self.assertEqual(plan['characters'][('A','MainA')]['after'],2);self.assertEqual(plan['chests'][('A','@storage')]['fixed'],4)  # kit and conset; dust of a crafter
         self.assertTrue(all(c['after']==c['slots'] for c in plan['characters'].values() if c['used']))
         self.assertTrue(any(m['trade'] for m in plan['moves']))
+    def test_assigned_storage_goes_first_and_in_order(self):
+        sm=supply_manager
+        accounts={'A':{'MainA':(20,[('Tome',2)]),'One':(20,[('Corn',20)]),'Two':(20,[('Tome',6),('Shield',5)]),'@storage':(100,[('Soup',2)])},
+                  'B':{'MainB':(20,[]),'Three':(20,[('Shield',9),('Cupcake',7)]),'Four':(20,[('Kabob',10)]),'@storage':(100,[('Tome',3)])}}
+        storage=lambda *entries:{'storage':[list(e) for e in entries]}
+        plan,at=self.layout(accounts,options=storage(('A','One',['Tomes','item:Cupcake'])))
+        self.assertEqual({k:at('A','One')[k] for k in ('Tomes','Cupcake')},{'Tomes':11,'Cupcake':7});self.assertEqual(sum(at('A','One').values()),20)  # corn made room, some of it fills what is left
+        self.assertEqual(plan['assigned'],{('A','One'):[('Tomes',11),('item:Cupcake',7)]});self.assertFalse(plan['short'])
+        # More than fits: the order decides, and what is left over is reported and stored as usual.
+        plan,at=self.layout(accounts,options=storage(('A','One',['type:Shield','Tomes'])))
+        self.assertEqual(at('A','One'),{'Weapons':14,'Tomes':6});self.assertEqual(plan['short'],{'Tomes':5})
+        plan,at=self.layout(accounts,options=storage(('A','One',['Tomes','type:Shield'])))
+        self.assertEqual(at('A','One'),{'Tomes':11,'Weapons':9});self.assertEqual(plan['short'],{'type:Shield':5})
+        # A first choice beats somebody else's second choice; the exact item beats the group.
+        plan,at=self.layout(accounts,options=storage(('A','One',['Tomes','type:Shield']),('B','Four',['type:Shield'])))
+        self.assertEqual((at('A','One')['Tomes'],at('B','Four')['Weapons']),(11,14));self.assertNotIn('Weapons',at('A','One'))
+        plan,at=self.layout(accounts,options=storage(('A','One',['type:Shield']),('B','Four',['item:Shield'])));self.assertEqual(plan['assigned'][('B','Four')],[('item:Shield',14)])
+        # A main character becomes storage as well, but can still trade; ignoring somebody switches the assignment off.
+        plan,at=self.layout(accounts,options=storage(('B','MainB',['Tomes','item:Corn'])))
+        self.assertEqual(at('B','MainB'),{'Tomes':11,'Corn':2});self.assertEqual(plan['characters'][('B','MainB')]['after'],13)
+        plan,at=self.layout(accounts,options={**storage(('A','One',['Tomes'])),'use':[['A','One',False]]});self.assertFalse(plan['assigned']);self.assertNotIn('Tomes',at('A','One'))
+        self.assertTrue(sm.valid_plan_options({'storage':[['A','One',['Tomes']]],'custom':['item:Bone']}))
+        for bad in ({'storage':[['A','One']]},{'storage':[['A','One','Tomes']]},{'storage':[['A',1,['x']]]},{'storage':{}},{'custom':[1]},{'custom':'x'}):self.assertFalse(sm.valid_plan_options(bad))
+        # Equipment packs of the assigned character take its weapons first.
+        self.packs={('A','One'):5};plan,at=self.layout(accounts,options=storage(('A','One',['type:Shield','Tomes'])))
+        self.assertEqual((at('A','One')['Weapons'],at('A','One')['Tomes'],plan['short']),(14,11,{}));del self.packs
+    def test_the_list_of_assignable_items(self):
+        row=lambda model,kind,name,flags=0x80001:[1,1,model,kind,2621,1,0,flags,0,0,'',name,'']
+        inventory={'A':{'places':{'One':{'rows':[row(22269,9,'Birthday Cupcake'),row(22269,9,'Birthday Cupcake'),row(24859,9,'Essence of Celerity'),row(21796,9,'Warrior Tome'),row(921,11,'Bone'),row(500,24,'Echovald Shield',1)]}}}}
+        choices=supply_manager.storage_choices(inventory,['item:Bone','item:Echovald Shield','item:Birthday Cupcake']);labels={c[1]:c[2:] for c in choices}
+        self.assertEqual([c[1] for c in choices[:4]],['Birthday Cupcake','Tomes','DoA Gems','Mini Rift Warden']);self.assertNotIn('Essence of Celerity',labels)  # bots use it from the chest
+        self.assertEqual((labels['Birthday Cupcake'],labels['Shields'],labels['Staffs'],labels['Bone'],labels['Echovald Shield']),((2,False),(1,False),(0,False),(1,True),(1,True)))
+    def test_organize_follows_assigned_storage(self):
+        sm=supply_manager;row=lambda bag,slot,model,name:[bag,slot,model,9,2621,250,0,0x80001,0,0,'',name,'']
+        place=lambda rows,slots=20:{'rows':rows,'slots':slots,'pack':0};corn=lambda bag,n:[row(bag,i+1,28431,'Corn') for i in range(n)]
+        inventory={'A':{'places':{'Main':place([]),'Corny':place(corn(1,6)),'Other':place([]),'@storage':place(corn(8,3)+[row(8,9,22269,'Cupcake')],100)}},'B':{'places':{'MainB':place([]),'@storage':place([],100)}}}
+        mains={'A':'Main','B':'MainB'};go=lambda options:{(m[0].split('-')[0],m[2]) for m in sm.open_space_goal(inventory,mains,options,every=True)['moves']}
+        self.assertEqual({t for k,t in go({}) if k=='28431'},{('A','Corny')})
+        self.assertEqual({t for k,t in go({'storage':[['A','Other',['item:Corn']]]}) if k=='28431'},{('A','Other')})
+        self.assertEqual({t for k,t in go({'storage':[['B','MainB',['item:Cupcake']]]}) if k=='22269'},{('B','MainB')})
     def test_layout_homes_packs_and_deletions(self):
         accounts={'A':{'MainA':(20,[]),'Gear':(20,[('Shield',6),('Grip',3)]),'Cake':(20,[('Cupcake',20)]),'@storage':(50,[('Soup',2)])},
                   'B':{'MainB':(20,[('Soup',1)]),'Gear2':(20,[('Shield',18)]),'Corn':(20,[('Corn',20)]),'@storage':(50,[('Grip',2)])}}

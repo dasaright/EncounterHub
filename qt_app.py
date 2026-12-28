@@ -24,7 +24,7 @@ from supply_manager import SupplyDialog, normalize_config, PROFILES, MARKET_FILE
 from supply_manager import (INVENTORY_STORAGE, INVENTORY_STORAGE_NAME, inventory_file_key, build_inventory, inventory_groups,
     available_quantity, deletable_quantity, without_characters, hidden_key, plan_layout, valid_plan_options, layout_goal, LayoutState, next_layout_jobs, inventory_job_text, parse_job_status, matching_first, search_tokens,
     parse_requests, named_items, request_stock, request_unit, SINGLES, Stacks, without_year, pick_items, trading_characters, STACK, TAKE_ALL, taker_name, chest_slots, estimated_slots, free_spaces, open_space_goal, counts_stacks, with_stacks,
-    by_stacks, amount_text, amount_of_item, pile_sizes, trade_load, spread_amount, TRADE_SLOTS, job_contents, stacked_here, tooltip_lines, sell_post)
+    by_stacks, amount_text, amount_of_item, pile_sizes, trade_load, spread_amount, TRADE_SLOTS, storage_keys, storage_label, storage_choices, assigned_storage, stays_put, job_contents, stacked_here, tooltip_lines, sell_post)
 
 
 
@@ -3315,6 +3315,111 @@ class IgnoredCharactersDialog(QDialog):
     def away(self):return [list(where) for where in sorted(self.pane.away) if where in self.ignored or where not in self.everyone]
 
 
+class AssignStorageDialog(QDialog):
+    """Which items a character stores, the most important first. Defrag Organize and Organize fill it with these before anything else."""
+    KEY=Qt.ItemDataRole.UserRole
+
+    def __init__(self,pane):
+        super().__init__(pane);self.pane=pane;self.setWindowTitle('Assign Storage');self.resize(1080,640);layout=QVBoxLayout(self)
+        options=pane.plan_options;self.custom=list(options.get('custom',[]));self.stored={(a,w):list(keys) for a,w,keys in options.get('storage',[])};self.where=None
+        self.ignored={tuple(u[:2]) for u in options.get('use',[]) if not u[2]}|set(pane.away);self.everyone=[]
+        for account in pane.host.account_characters:
+            for who in sorted(pane.inventory.get(account,{'places':{}})['places'],key=str.lower):
+                if who!=INVENTORY_STORAGE and ((account,who) not in self.ignored or self.stored.get((account,who))):self.everyone.append((account,who))
+        text=QLabel('Choose a character, then add what it should store. The top item is the most important one: Defrag Organize moves other things out of the way for it. '
+                    'Space that is left is filled as usual. Drag the items, or use Up and Down, to change the order.')
+        text.setWordWrap(True);layout.addWidget(text);columns=QHBoxLayout();layout.addLayout(columns,1)
+        def column(title,stretch):
+            box=QVBoxLayout();columns.addLayout(box,stretch);head=QLabel(title);head.setStyleSheet('font-weight:600;');box.addWidget(head);return box,head
+        box,_=column('Character',5);self.characters=QListWidget();box.addWidget(self.characters,1)
+        self.characters.setToolTip('Scanned characters only. Ignored characters are not listed.')
+        box,_=column('Items',4);self.search=QLineEdit();self.search.setPlaceholderText('Search…');self.search.setClearButtonEnabled(True);box.addWidget(self.search)
+        self.choices=QListWidget();self.choices.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection);box.addWidget(self.choices,1)
+        self.forget_button=QPushButton('Remove from list');self.forget_button.setToolTip('Only for items you added from the Inventory tab. It is taken off every character too.');box.addWidget(self.forget_button)
+        middle=QVBoxLayout();columns.addLayout(middle);middle.addStretch();self.add_button=QPushButton('Add →');self.take_button=QPushButton('← Remove');middle.addWidget(self.add_button);middle.addWidget(self.take_button);middle.addStretch()
+        box,self.head=column('Stores',4);self.list=QListWidget();self.list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove);self.list.setDefaultDropAction(Qt.DropAction.MoveAction);box.addWidget(self.list,1)
+        order=QHBoxLayout();box.addLayout(order);self.up_button=QPushButton('Up');self.down_button=QPushButton('Down');order.addWidget(self.up_button);order.addWidget(self.down_button)
+        self.note=QLabel('');self.note.setWordWrap(True);self.note.setStyleSheet('color:#8b9aab;');layout.addWidget(self.note)
+        buttons=QHBoxLayout();layout.addLayout(buttons);buttons.addStretch()
+        save=QPushButton('Save');save.setProperty('primary',True);save.clicked.connect(self.accept);buttons.addWidget(save)
+        cancel=QPushButton('Cancel');cancel.clicked.connect(self.reject);buttons.addWidget(cancel)
+        for button in self.findChildren(QPushButton):button.setAutoDefault(False)
+        self.search.textChanged.connect(lambda text:self.show_choices());self.add_button.clicked.connect(self.add);self.take_button.clicked.connect(self.take);self.forget_button.clicked.connect(self.forget)
+        self.choices.itemDoubleClicked.connect(lambda item:self.add());self.list.itemDoubleClicked.connect(lambda item:self.take());self.choices.itemSelectionChanged.connect(self.show_buttons);self.list.itemSelectionChanged.connect(self.show_buttons)
+        self.up_button.clicked.connect(lambda:self.shift(-1));self.down_button.clicked.connect(lambda:self.shift(1));self.list.model().rowsMoved.connect(lambda *_:QTimer.singleShot(0,self.reordered))
+        for where in self.everyone:self.characters.addItem('')
+        self.characters.currentRowChanged.connect(self.show_character);self.show_choices();self.show_names();self.characters.setCurrentRow(0 if self.everyone else -1);self.show_buttons()
+        if not self.everyone:self.note.setText('No character has been scanned yet. Press Scan on the Inventory tab first.')
+
+    def slots(self,where):
+        place=self.pane.inventory[where[0]]['places'][where[1]];return place.get('slots') or estimated_slots(place['rows'])
+
+    def show_names(self):
+        for i,where in enumerate(self.everyone):
+            keys=self.stored.get(where,[]);names=', '.join(storage_label(k) for k in keys[:3])+(f' +{len(keys)-3}' if len(keys)>3 else '')
+            item=self.characters.item(i);item.setText(self.pane.host.account_label(where[0])+' — '+where[1]+(' (ignored)' if where in self.ignored else '')+(':  '+names if names else ''))
+            item.setToolTip('\n'.join(f'{n}. {storage_label(k)}' for n,k in enumerate(keys,1)));font=item.font();font.setBold(bool(keys));item.setFont(font)
+
+    def show_choices(self):
+        words=self.search.text().lower().split();chosen={item.data(self.KEY) for item in self.choices.selectedItems()};self.choices.clear();self.sizes={}
+        for key,label,slots,added in storage_choices(self.pane.inventory,self.custom):
+            self.sizes[key]=slots
+            if not all(word in label.lower() for word in words):continue
+            item=QListWidgetItem(f'{label}  ({slots:,} slot{"" if slots==1 else "s"})'+('  · added' if added else ''));item.setData(self.KEY,key);self.choices.addItem(item);item.setSelected(key in chosen)
+            holders=[self.pane.host.account_label(a)+' — '+w for (a,w),keys in self.stored.items() if key in keys]
+            if holders:item.setToolTip('Stored on '+', '.join(holders));item.setForeground(QColor('#4fd1b5'))
+
+    def show_character(self,row):
+        self.where=self.everyone[row] if row>=0 else None;self.list.clear()
+        if not self.where:return
+        for key in self.stored.get(self.where,[]):item=QListWidgetItem(storage_label(key));item.setData(self.KEY,key);self.list.addItem(item)
+        self.show_size();self.show_buttons()
+
+    def show_size(self):
+        keys=self.stored.get(self.where,[]);main=self.pane.mains.get(self.where[0])==self.where[1];need=sum(self.sizes.get(key,0) for key in keys)
+        self.head.setText('Stores, most important first')
+        self.note.setText(f'{self.where[1]} has {self.slots(self.where)} bag slots; all accounts together hold {need:,} slots of what is assigned here.'
+            +(' It is the main character of its account: with items assigned it becomes storage as well, and 7 slots stay free for trades.' if main else '')
+            +' Conset items, Res Scrolls, kits, untradable and hidden items stay where they are.')
+
+    def show_buttons(self):
+        chosen=[item.data(self.KEY) for item in self.choices.selectedItems()];marked=bool(self.list.selectedItems())
+        self.add_button.setEnabled(bool(self.where and chosen));self.take_button.setEnabled(marked);self.up_button.setEnabled(marked);self.down_button.setEnabled(marked)
+        self.forget_button.setEnabled(bool(chosen) and all(key in self.custom for key in chosen))
+
+    def store(self,keys,marked=()):
+        if keys:self.stored[self.where]=keys
+        else:self.stored.pop(self.where,None)
+        self.show_names();self.show_choices();self.show_character(self.characters.currentRow())
+        for i in range(self.list.count()):self.list.item(i).setSelected(self.list.item(i).data(self.KEY) in marked)
+
+    def add(self):
+        if not self.where:return
+        keys=self.stored.get(self.where,[]);self.store(keys+[item.data(self.KEY) for item in self.choices.selectedItems() if item.data(self.KEY) not in keys])
+
+    def take(self):
+        gone={item.data(self.KEY) for item in self.list.selectedItems()};self.store([key for key in self.stored.get(self.where,[]) if key not in gone])
+
+    def shift(self,step):
+        keys=list(self.stored.get(self.where,[]));marked={item.data(self.KEY) for item in self.list.selectedItems()};order=range(len(keys)) if step<0 else range(len(keys)-1,-1,-1)
+        for i in order:
+            j=i+step
+            if keys[i] in marked and 0<=j<len(keys) and keys[j] not in marked:keys[i],keys[j]=keys[j],keys[i]
+        self.store(keys,marked)
+
+    def reordered(self):self.store([self.list.item(i).data(self.KEY) for i in range(self.list.count())])
+
+    def forget(self):
+        gone={item.data(self.KEY) for item in self.choices.selectedItems()}&set(self.custom);self.custom=[key for key in self.custom if key not in gone]
+        self.stored={where:[key for key in keys if key not in gone] for where,keys in self.stored.items()}
+        self.store(self.stored.get(self.where,[])) if self.where else self.show_choices()
+
+    def options(self):
+        options=json.loads(json.dumps(self.pane.plan_options));options['custom']=self.custom
+        options['storage']=[[*where,keys] for where,keys in self.stored.items() if keys];return options
+
+
 class OrganizeDialog(QDialog):
     """Preview of who should hold what. Edits only change the plan (kept by the hub); nothing moves in the game."""
     WHERE=Qt.ItemDataRole.UserRole
@@ -3378,6 +3483,7 @@ class OrganizeDialog(QDialog):
                 if c['fixed'] and not notes:notes.append(str(c['fixed'])+' slots stay as they are')
                 if c.get('packed'):notes.append(f"{sum(c['packed'].values())} weapons in the equipment pack ({c['pack_after']} of {c['pack']})")
                 if not c['measured'] and not chest:notes.append('bag size estimated')
+                if where in plan['assigned']:notes.append('assigned: '+', '.join(f'{storage_label(key)} {slots}' for key,slots in plan['assigned'][where]))
                 row=QTreeWidgetItem([self.name(where),text,str(c['before']),f"{c['after']} of {c['slots']}",'  ·  '.join(notes)]);row.setData(0,self.WHERE,index);row.setToolTip(1,text)
                 row.setForeground(4,QColor('#8b9aab'));font=row.font(0);font.setBold(True);row.setFont(0,font)
                 if not chest:row.setCheckState(0,Qt.CheckState.Checked if c['used'] else Qt.CheckState.Unchecked)
@@ -3407,7 +3513,8 @@ class OrganizeDialog(QDialog):
         self.summary.setText(f"<b>This is only a preview: nothing moves.</b> {sum(c['single'] for c in used)} of {len(used)} characters end up with one kind of item, "
             f"{sum(c['after']>=c['slots'] for c in used)} are full.<br>Shared chests go from {sum(c['before'] for c in chests.values())} to {sum(c['after'] for c in chests.values())} used slots, "
             f"main characters from {sum(c['before'] for c in characters.values() if c['main'])} to {sum(c['after'] for c in characters.values() if c['main'])}. "
-            f"{len(plan['moves'])-trades:,} moves inside accounts, {trades:,} between accounts (at least {plan['windows']:,} trade windows).")
+            f"{len(plan['moves'])-trades:,} moves inside accounts, {trades:,} between accounts (at least {plan['windows']:,} trade windows)."
+            +('<br>Too much for the characters it is assigned to: '+', '.join(f'{storage_label(key)} ({slots:,} slots)' for key,slots in plan['short'].items())+'. The rest is stored as usual.' if plan['short'] else ''))
         with QSignalBlocker(self.target):
             self.target.clear()
             for index,where in enumerate(self.wheres):
@@ -3482,7 +3589,7 @@ class OrganizeDialog(QDialog):
             if not pins[other]:del pins[other]
         pins[theme]=[new]+[p for p in pins.get(theme,[]) if p!=list(where)];self.changed()
 
-    def reset(self):self.options={};self.changed()
+    def reset(self):self.options={key:self.options[key] for key in ('storage','custom') if key in self.options};self.changed()  # Assign Storage has its own window
 
 
 class TradeTree(QTreeWidget):
@@ -3640,6 +3747,8 @@ class InventoryPane(QWidget):
         self.organize_button.clicked.connect(self.organize);head.addWidget(self.organize_button)
         self.defrag_button=QPushButton('Defrag Organize');self.defrag_button.setToolTip('Thorough: take inventory and sort every character on every account, one kind of item each. Shows a preview first')
         self.defrag_button.clicked.connect(self.defrag);head.addWidget(self.defrag_button)
+        self.assign_button=QPushButton('Assign Storage');self.assign_button.setToolTip('Choose which items a character stores, in order of importance; Defrag Organize and Organize follow it')
+        self.assign_button.clicked.connect(self.assign_storage);head.addWidget(self.assign_button)
         self.ignore_button=QPushButton('Ignored Characters');self.ignore_button.setToolTip('Characters that Organize and Defrag Organize leave alone')
         self.ignore_button.clicked.connect(self.edit_ignored);head.addWidget(self.ignore_button)
         self.scan_button=QPushButton('Scan');self.scan_button.setToolTip('Log in every character of the chosen account(s) and read its bags')
@@ -3659,8 +3768,9 @@ class InventoryPane(QWidget):
         self.delete_button=QPushButton('Delete');self.delete_button.setToolTip('Destroy the ticked items in the game (asks first)');self.delete_button.clicked.connect(self.delete_checked)
         self.hide_button=QPushButton('Hide');self.hide_button.setToolTip('Take the ticked items off this list; they stay where they are in the game');self.hide_button.clicked.connect(self.hide_checked)
         self.post_button=QPushButton('Sell Post');self.post_button.setToolTip('Save a picture and a text of the ticked items, or of everything on this list when nothing is ticked');self.post_button.clicked.connect(self.save_sell_post)
+        self.assignable_button=QPushButton('Add as Assignable Storage');self.assignable_button.setToolTip('Put the ticked items on the list of the Assign Storage window');self.assignable_button.clicked.connect(self.add_assignable)
         self.clear_button=QPushButton('Clear selection');self.clear_button.clicked.connect(self.clear_checked)
-        for button in (self.trade_button,self.delete_button,self.hide_button,self.post_button,self.clear_button):commands.addWidget(button)
+        for button in (self.trade_button,self.delete_button,self.hide_button,self.post_button,self.assignable_button,self.clear_button):commands.addWidget(button)
         self.checked_label=QLabel('');self.checked_label.setStyleSheet('color:#8b9aab;');commands.addWidget(self.checked_label);commands.addStretch()
         self.characters_button=QPushButton('Characters');self.characters_button.setToolTip('Choose whose bags are on this list and in the Organize plan')
         self.characters_button.clicked.connect(self.edit_characters);commands.addWidget(self.characters_button)
@@ -3759,7 +3869,8 @@ class InventoryPane(QWidget):
 
     def show_free(self):
         account=self.account.currentData();ignored={tuple(use[:2]) for use in self.plan_options.get('use',[]) if not use[2]}|self.away
-        spaces=[space for space in free_spaces(self.inventory,self.mains,ignored) if account in (None,space[0])];lines=[]
+        assigned=assigned_storage(self.plan_options);mains={key:who for key,who in self.mains.items() if (key,who) not in assigned}
+        spaces=[space for space in free_spaces(self.inventory,mains,ignored) if account in (None,space[0])];lines=[]
         for key in dict.fromkeys(space[0] for space in spaces):
             mine=[space for space in spaces if space[0]==key];names=', '.join(f'{who} {free}' for _,who,free in mine if free)
             lines.append(f'{self.host.account_label(key)}: {sum(space[2] for space in mine)}'+(f' ({names})' if names else ''))
@@ -3948,7 +4059,7 @@ class InventoryPane(QWidget):
 
     def show_commands(self):
         count=len(self.checked);unseen=sum(key not in self.visible_keys for key in self.checked)
-        for button in (self.trade_button,self.delete_button,self.hide_button):button.setEnabled(count>0)
+        for button in (self.trade_button,self.delete_button,self.hide_button,self.assignable_button):button.setEnabled(count>0)
         self.post_button.setEnabled(bool(count or self.groups))
         self.clear_button.setVisible(count>0);self.hide_button.setText('Unhide' if self.all_hidden() else 'Hide')
         self.checked_label.setText('' if not count else f'{count:,} selected'+(f' ({unseen:,} not shown right now)' if unseen else ''))
@@ -4142,6 +4253,27 @@ class InventoryPane(QWidget):
         away=dialog.away();self.save_plan(dialog.options())
         if len(away)!=len(self.away):self.host.inventory_request('inventory_characters',[away],self.answered)
         else:self.hint.setText(str(dialog.list.count())+' character(s) are left alone when organizing.')
+
+    def assign_storage(self):
+        if not any(d['places'] for d in self.inventory.values()):self.hint.setText('Scan the characters first.');return
+        dialog=AssignStorageDialog(self)
+        if dialog.exec()!=QDialog.DialogCode.Accepted:return
+        self.save_plan(dialog.options());self.show_free()
+        self.hint.setText(str(len(assigned_storage(self.plan_options)))+' character(s) have assigned storage. Defrag Organize sorts the items accordingly.')
+
+    def add_assignable(self):
+        """The ticked items, by name, for the Assign Storage list."""
+        items=[entry[3] for entry in self.checked.values()]
+        if not items:self.hint.setText('Tick the items you want to assign first.');return
+        listed={key for key,*_ in storage_choices(self.inventory,self.plan_options.get('custom',[]))};new=[];old=[];staying=[]
+        for item in items:
+            key=storage_keys(item)[0];row=[0,0,item['model'],0]
+            (staying if stays_put(row,item,'',(),()) else old if key in listed else new).append(key)
+        new=list(dict.fromkeys(new));names=lambda keys:', '.join(storage_label(key) for key in dict.fromkeys(keys));text=[]
+        if new:self.save_plan({**self.plan_options,'custom':self.plan_options.get('custom',[])+new});text.append('Added to Assign Storage: '+names(new)+'.')
+        if old:text.append('Already on that list: '+names(old)+'.')
+        if staying:text.append('Never moved, so not added: '+names(staying)+'.')
+        self.clear_checked();self.hint.setText(' '.join(text))
 
     def save_plan(self,options):
         self.plan_options=json.loads(json.dumps(options))
