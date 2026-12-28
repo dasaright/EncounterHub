@@ -2215,6 +2215,7 @@ Func CreatePickupSet()
 
 	If $l_b_TomeChecked Then
         For $i = 0 To UBound($GC_AI_MODELIDS_LOOT_TOMES) - 1
+            If Not Loot_TomeWanted($i) Then ContinueLoop
             $l_m_PickUpSet[$GC_AI_MODELIDS_LOOT_TOMES[$i]] = BitOR(BitShift($GC_I_STATISTICS_TRACKER_NONE, -16), BitAND($GC_I_EXTRAID_ANY, 0xFFFF))
         Next
     EndIf
@@ -2246,6 +2247,14 @@ Func CreatePickupSet()
 
     Return $l_m_PickUpSet
 EndFunc
+
+; "Pick up Tomes" takes every profession unless Config\settings.ini names some: [LootGeneral] TomeTypes=Dervish, Monk
+; $a_i_Index counts through $GC_AI_MODELIDS_LOOT_TOMES. Elite tomes are gold items and follow the rule for those.
+Func Loot_TomeWanted($a_i_Index)
+	Static $s_as_Types = StringSplit("Assassin|Mesmer|Necromancer|Elementalist|Monk|Warrior|Ranger|Dervish|Ritualist|Paragon", "|", 2)
+	Local $l_s_List = StringStripWS(IniRead($GC_S_SETTINGS_INI_PATH, "LootGeneral", "TomeTypes", ""), 8)
+	Return $l_s_List = "" Or StringInStr("," & $l_s_List & ",", "," & $s_as_Types[$a_i_Index] & ",") > 0
+EndFunc   ;==>Loot_TomeWanted
 
 ; #FUNCTION# ====================================================================================================================
 ; Name...........: CanPickUp
