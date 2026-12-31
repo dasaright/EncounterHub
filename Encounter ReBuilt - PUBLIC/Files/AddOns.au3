@@ -5682,14 +5682,21 @@ EndFunc   ;==>Inv_HoldTick
 
 ; Waits until bags and chest are there and stopped changing.
 Func Inv_WaitLoaded($a_i_Timeout = 30000)
-	Local $l_h_Timer = TimerInit(), $l_i_Last = -1
+	Local $l_h_Timer = TimerInit(), $l_i_Last = -1, $l_h_Same = 0
 	Do
-		Sleep(750)
+		Sleep(100)
 		If Not AddOns_GWRunning() Then Return False
-		If Not Inv_Loaded() Then ContinueLoop
+		If Not Inv_Loaded() Then
+			$l_i_Last = -1
+			ContinueLoop
+		EndIf
 		Local $l_i_Count = UBound(Item_GetStorageArray(True)) * 1000 + UBound(Item_GetInventoryArray(True, True, True, True, True))
-		If $l_i_Count = $l_i_Last Then Return True
-		$l_i_Last = $l_i_Count
+		If $l_i_Count <> $l_i_Last Then
+			$l_i_Last = $l_i_Count
+			$l_h_Same = TimerInit()
+		ElseIf TimerDiff($l_h_Same) >= 500 Then
+			Return True
+		EndIf
 	Until TimerDiff($l_h_Timer) > $a_i_Timeout
 	Return False
 EndFunc   ;==>Inv_WaitLoaded
@@ -5703,25 +5710,48 @@ Func Inv_Relog($a_s_Name)
 	DllStructSetData($g_d_EquipItem, 4, 0)
 	Core_Enqueue($g_p_EquipItem, 16)
 
-	; Character select is up once its data is readable twice in a row; data left over from the login does not count at once.
-	Local $l_h_Timer = TimerInit(), $l_i_Good = 0
-	Do
-		Sleep(1000)
-		If Not AddOns_GWRunning() Then Return False
-		Local $l_p_PreGame = PreGame_Ptr()
-		If $l_p_PreGame <> 0 And ($l_p_PreGame <> $l_p_Before Or TimerDiff($l_h_Timer) > 10000) _
-			And Utils_MakeInt32(PreGame_ChosenCharacter()) >= 0 And Inv_CaptureRoster() Then
-			$l_i_Good += 1
-		Else
-			$l_i_Good = 0
+	; Character select is up as soon as it answers the arrow key twice: the data alone may be left over from the login, and
+	; the first change can be the screen itself coming up. One that never answers counts after a while, once its data is good.
+	Local $l_h_Timer = TimerInit(), $l_h_Key = 0, $l_h_Good = 0, $l_i_Chosen = -1, $l_i_Answers = 0
+	While True
+		Sleep(50)
+		If Not AddOns_GWRunning() Or TimerDiff($l_h_Timer) > 45000 Then Return Inv_RelogFailed("character select", $l_h_Timer)
+		Local $l_p_PreGame = PreGame_Ptr(), $l_i_Now = $l_p_PreGame = 0 ? -1 : Utils_MakeInt32(PreGame_ChosenCharacter())
+		If $l_i_Now < 0 Then
+			$l_i_Chosen = -1
+			$l_i_Answers = 0
+			$l_h_Good = 0
+			ContinueLoop
 		EndIf
-	Until $l_i_Good >= 2 Or TimerDiff($l_h_Timer) > 45000
-	If $l_i_Good < 2 Then Return False
-	Sleep(1500)
-	If Not GUI_EnterCharacter($l_h_Wnd, $a_s_Name) Then Return False
-	Sleep(500)
-	Return Inv_CurrentName() = $a_s_Name
+		If $l_i_Chosen >= 0 And $l_i_Now <> $l_i_Chosen Then
+			$l_i_Answers += 1
+			$l_h_Key = 0
+		EndIf
+		$l_i_Chosen = $l_i_Now
+		If $l_i_Answers >= 2 And Inv_CaptureRoster() Then ExitLoop
+		If $l_h_Good = 0 And ($l_p_PreGame <> $l_p_Before Or TimerDiff($l_h_Timer) > 10000) Then $l_h_Good = TimerInit()
+		If $l_h_Good <> 0 And TimerDiff($l_h_Good) > 3500 And Inv_CaptureRoster() Then ExitLoop
+		If $l_h_Key = 0 Or TimerDiff($l_h_Key) > 500 Then
+			ControlSend($l_h_Wnd, "", "", "{RIGHT}")
+			$l_h_Key = TimerInit()
+		EndIf
+	WEnd
+	Local $l_f_Screen = TimerDiff($l_h_Timer)
+	If Not GUI_EnterCharacter($l_h_Wnd, $a_s_Name, True) Then Return Inv_RelogFailed("entering, error " & @error, $l_h_Timer)
+	Local $l_h_In = TimerInit()
+	While Not (Inv_CurrentName() = $a_s_Name) And TimerDiff($l_h_In) < 2000
+		Sleep(50)
+	WEnd
+	If Not (Inv_CurrentName() = $a_s_Name) Then Return Inv_RelogFailed("in as '" & Inv_CurrentName() & "'", $l_h_Timer)
+	AddOns_Out("[INFO] Inventory: logged in after " & Round(TimerDiff($l_h_Timer) / 1000, 1) & " s (character select after " & Round($l_f_Screen / 1000, 1) & " s)")
+	Return True
 EndFunc   ;==>Inv_Relog
+
+Func Inv_RelogFailed($a_s_Step, $a_h_Timer)
+	AddOns_Out("[WARN] Switching failed at: " & $a_s_Step & ", after " & Round(TimerDiff($a_h_Timer) / 1000, 1) & " s; status code " & Core_GetStatusCode() & _
+		", game " & (ProcessExists($g_i_GWProcessId) ? "open" : "closed") & ", map " & Map_GetMapID())
+	Return False
+EndFunc   ;==>Inv_RelogFailed
 
 Func Inv_SwitchCharacter($a_s_Name)
 	If AddOns_GWRunning() And Inv_CurrentName() = $a_s_Name Then Return Inv_WaitLoaded()
@@ -5816,16 +5846,23 @@ Func Inv_DistrictLabel()
 	Return $l_s_Name & " " & Map_GetCharacterInfo("DistrictNumber")
 EndFunc   ;==>Inv_DistrictLabel
 
+Func Inv_InTemple()
+	Return Map_GetMapID() = $GC_I_MAP_ID_GREAT_TEMPLE_OF_BALTHAZAR And Map_GetCharacterInfo("Region") = $g_i_InvJobRegion _
+		And Map_GetCharacterInfo("Language") = $g_i_InvJobLanguage _
+		And ($g_i_InvJobDistrict = 0 Or Map_GetCharacterInfo("DistrictNumber") = $g_i_InvJobDistrict)
+EndFunc   ;==>Inv_InTemple
+
 Func Inv_GoTemple()
 	For $l_i_Attempt = 1 To 3
-		If Map_GetMapID() = $GC_I_MAP_ID_GREAT_TEMPLE_OF_BALTHAZAR And Map_GetCharacterInfo("Region") = $g_i_InvJobRegion _
-			And Map_GetCharacterInfo("Language") = $g_i_InvJobLanguage _
-			And ($g_i_InvJobDistrict = 0 Or Map_GetCharacterInfo("DistrictNumber") = $g_i_InvJobDistrict) Then Return True
+		If Inv_InTemple() Then Return True
 		If Inv_Cancelled() Or Not AddOns_GWRunning() Then Return False
 		Map_InitMapIsLoaded()
 		Ui_MoveMap($GC_I_MAP_ID_GREAT_TEMPLE_OF_BALTHAZAR, $g_i_InvJobRegion, $g_i_InvJobLanguage, $g_i_InvJobDistrict)
 		Map_WaitMapIsLoaded(30000)
-		Sleep(1500)
+		Local $l_h_There = TimerInit()
+		While Not Inv_InTemple() And TimerDiff($l_h_There) < 1500
+			Sleep(50)
+		WEnd
 	Next
 	; A district number that does not exist puts us in another one: the status names the real one.
 	Return Map_GetMapID() = $GC_I_MAP_ID_GREAT_TEMPLE_OF_BALTHAZAR And Map_GetCharacterInfo("Region") = $g_i_InvJobRegion
@@ -6249,7 +6286,7 @@ EndFunc   ;==>Inv_Unpark
 
 ; Collects up to 7 trade slots of what $a_s_Who still has to hand over; the chest's items join in when $a_b_Chest is set.
 Func Inv_BuildBatch($a_s_Who, $a_b_Chest)
-	Local $l_av2_Batch[0][$GC_I_INVROW_COLS]
+	Local $l_av2_Batch[0][$GC_I_INVROW_COLS], $l_av2_Bags = 0, $l_av2_Chest = 0 ; read once, and again after something moved
 	For $j = 0 To UBound($g_av2_InvJobItems) - 1
 		Local $l_b_FromChest = ($g_av2_InvJobItems[$j][$GC_I_INVJOB_WHO] = $GC_S_INV_STORAGE)
 		If $l_b_FromChest And Not $a_b_Chest Then ContinueLoop
@@ -6259,8 +6296,11 @@ Func Inv_BuildBatch($a_s_Who, $a_b_Chest)
 		Local $l_b_Layout = ($g_av2_InvJobItems[$j][$GC_I_INVJOB_OP] <> "") ; these leave material storage and untradable copies alone
 		; Whole stacks are wanted: take the full ones first, so that they do not get split over more slots.
 		For $l_i_Pass = (Mod($l_i_Left, 250) = 0 ? 0 : 1) To 1
-		Local $l_av2_Items = $l_b_FromChest ? Item_GetStorageArray(Not $l_b_Layout) : Item_GetInventoryArray(True, True, True, True, True)
+		If $l_b_FromChest And Not IsArray($l_av2_Chest) Then $l_av2_Chest = Item_GetStorageArray(True)
+		If Not $l_b_FromChest And Not IsArray($l_av2_Bags) Then $l_av2_Bags = Item_GetInventoryArray(True, True, True, True, True)
+		Local $l_av2_Items = $l_b_FromChest ? $l_av2_Chest : $l_av2_Bags
 		For $i = 0 To UBound($l_av2_Items) - 1
+			If $l_b_FromChest And $l_b_Layout And $l_av2_Items[$i][$GC_I_INVENTORY_BAG] = $GC_I_INVENTORY_MATERIAL_STORAGE Then ContinueLoop
 			If $l_i_Left <= 0 Or UBound($l_av2_Batch) >= $GC_I_INV_TRADE_SLOTS Then ExitLoop
 			If $l_i_Pass = 0 And $l_av2_Items[$i][$GC_I_INVENTORY_QUANTITY] < 250 Then ContinueLoop
 			If $l_av2_Items[$i][$GC_I_INVENTORY_MODELID] <> $g_av2_InvJobItems[$j][$GC_I_INVJOB_MODEL] Then ContinueLoop
@@ -6279,6 +6319,8 @@ Func Inv_BuildBatch($a_s_Who, $a_b_Chest)
 				$l_i_Take = $l_i_Left < $l_i_Stack ? $l_i_Left : $l_i_Stack
 				If $l_i_Take > 250 Then $l_i_Take = 250
 				Local $l_i_Bag = 0, $l_i_Slot = 0
+				$l_av2_Bags = 0
+				$l_av2_Chest = 0
 				Local $l_i_ItemID = Inv_Withdraw($l_p_Item, $l_i_Take, $l_i_Bag, $l_i_Slot)
 				Local $l_i_Full = @error
 				If $l_i_Full = 1 And Inv_Park($l_av2_Batch, $l_i_Bag, $l_i_Slot) Then
@@ -6354,14 +6396,21 @@ Func Inv_TradeSession($a_i_Agent, ByRef $a_av2_Batch)
 		Sleep(1000)
 	EndIf
 	Trade_InitiateTrade($a_i_Agent)
-	Local $l_h_Timer = TimerInit(), $l_i_Offered = 0
+	Local $l_h_Timer = TimerInit(), $l_h_Asked = TimerInit(), $l_i_Offered = 0
 	While $l_i_Offered < UBound($a_av2_Batch)
 		If TimerDiff($l_h_Timer) > 45000 Or Inv_Cancelled() Or Not AddOns_GWRunning() Then
 			If Inv_TradeOpen() Then Trade_CancelTrade()
 			Return False
 		EndIf
-		Sleep(250)
-		If Not Inv_TradeOpen() Then ContinueLoop
+		Sleep(50)
+		If Not Inv_TradeOpen() Then
+			; Another bot of ours answers at once: no answer means that the request got lost. A player may take a moment.
+			If $l_i_Offered = 0 And TimerDiff($l_h_Asked) > ($g_av2_InvJobItems[0][$GC_I_INVJOB_OP] <> "" ? 4000 : 15000) Then
+				Trade_InitiateTrade($a_i_Agent)
+				$l_h_Asked = TimerInit()
+			EndIf
+			ContinueLoop
+		EndIf
 		If Not Inv_TradeWithPartner() Then
 			If Trade_GetTradeInfo("PartnerName") <> "" Then Trade_CancelTrade()
 			ContinueLoop
@@ -6373,15 +6422,15 @@ Func Inv_TradeSession($a_i_Agent, ByRef $a_av2_Batch)
 		Trade_OfferItem($a_av2_Batch[$l_i_Offered][$GC_I_INVROW_ITEMID], $a_av2_Batch[$l_i_Offered][$GC_I_INVROW_QTY])
 		Local $l_h_Offer = TimerInit()
 		Do
-			Sleep(50)
+			Sleep(20)
 		Until Trade_GetTradeInfo("PlayerItemCount") > $l_i_Offered Or TimerDiff($l_h_Offer) > 2000
 	WEnd
 
 	; The trader gets everything as soon as they submit their side, even an empty one.
-	Local $l_i_Result = 0, $l_h_Op = 0
+	Local $l_i_Result = 0, $l_h_Submit = 0, $l_h_Accept = 0
 	$l_h_Timer = TimerInit()
 	While True
-		Sleep(100)
+		Sleep(50)
 		StoC_UpdateTrade()
 		$l_i_Result = StoC_GetTradeInfo("Result")
 		If $l_i_Result <> 0 Or Not Inv_TradeOpen() Or Not AddOns_GWRunning() Then ExitLoop
@@ -6389,18 +6438,20 @@ Func Inv_TradeSession($a_i_Agent, ByRef $a_av2_Batch)
 			Trade_CancelTrade()
 			ExitLoop
 		EndIf
-		If $l_h_Op <> 0 And TimerDiff($l_h_Op) < 1500 Then ContinueLoop
+		; Each of the two steps is repeated only after a while, but the second need not wait for the first one's pause.
 		If Not Trade_GetTradeInfo("IsSubmitted") And Not Trade_GetTradeInfo("IsConfirmed") Then
+			If $l_h_Submit <> 0 And TimerDiff($l_h_Submit) < 1500 Then ContinueLoop
 			Trade_SubmitOffer(0)
-			$l_h_Op = TimerInit()
+			$l_h_Submit = TimerInit()
 		ElseIf StoC_GetTradeInfo("PartnerSubmitted") And Not Trade_GetTradeInfo("IsConfirmed") Then
+			If $l_h_Accept <> 0 And TimerDiff($l_h_Accept) < 1500 Then ContinueLoop
 			Trade_AcceptTrade()
-			$l_h_Op = TimerInit()
+			$l_h_Accept = TimerInit()
 		EndIf
 	WEnd
 	$l_h_Timer = TimerInit()
 	Do
-		Sleep(200)
+		Sleep(50)
 		If Inv_BatchGone($a_av2_Batch, $l_ai_Before) Then Return True
 	Until TimerDiff($l_h_Timer) > ($l_i_Result = $GC_I_STOC_TRADE_ACK_EXECUTED ? 8000 : 2500) Or Not AddOns_GWRunning()
 	; The server said it went through: never offer the same items a second time.
@@ -6419,15 +6470,19 @@ Func Inv_TradeBatch(ByRef $a_av2_Batch, $a_s_Who)
 		If $l_i_Agent = 0 Then
 			Inv_Status($a_s_Who & " is waiting for " & $g_s_InvJobPartner & " in Great Temple of Balthazar, " & Inv_DistrictLabel())
 			If Inv_TradeOpen() Then Trade_CancelTrade() ; a stranger's request
-			Sleep(1000)
+			Sleep(200)
 			ContinueLoop
 		EndIf
-		Local $l_h_Walk = TimerInit()
-		Do
-			Agent_GoPlayer($l_i_Agent)
-			Sleep(1500)
+		Local $l_h_Walk = TimerInit(), $l_h_Step = 0
+		While True
 			Local $l_f_Distance = AddOns_GetDistance($l_i_Agent, -2)
-		Until @error Or $l_f_Distance < 300 Or TimerDiff($l_h_Walk) > 20000
+			If @error Or $l_f_Distance < 300 Or TimerDiff($l_h_Walk) > 20000 Then ExitLoop
+			If $l_h_Step = 0 Or TimerDiff($l_h_Step) > 1500 Then
+				Agent_GoPlayer($l_i_Agent)
+				$l_h_Step = TimerInit()
+			EndIf
+			Sleep(50)
+		WEnd
 		Inv_Status($a_s_Who & " is trading with " & $g_s_InvJobPartner & " (" & UBound($a_av2_Batch) & " of 7 slots)")
 		If Not StoC_WatchTrade() Then
 			Inv_Error("Trades cannot be watched on this game build; nothing was traded")
@@ -6437,8 +6492,8 @@ Func Inv_TradeBatch(ByRef $a_av2_Batch, $a_s_Who)
 		StoC_UnwatchTrade()
 		If $l_b_Traded Then Return 1
 		$l_i_Failed += 1
-		If $l_i_Failed >= 6 Then ExitLoop
-		Sleep(3000)
+		If $l_i_Failed >= 8 Then ExitLoop
+		Sleep($l_i_Failed = 1 ? 1000 : 3000)
 	WEnd
 	Return 0
 EndFunc   ;==>Inv_TradeBatch
@@ -6729,8 +6784,10 @@ EndFunc   ;==>Inv_RunTrade
 ; "receive" jobs: this account's bot stands in Great Temple of Balthazar, takes what the partner offers and stores it.
 
 ; Rows of a place that are what job line $a_i_Job asks for. Material storage and untradable copies never count.
-Func Inv_LayoutRows($a_i_Job, $a_b_Chest, $a_b_Pack = True)
-	Local $l_av2_Items = $a_b_Chest ? Item_GetStorageArray(False) : Item_GetInventoryArray(True, True, True, True, $a_b_Pack)
+; $a_av2_Read: the place's items when they have just been read; reading them takes a moment.
+Func Inv_LayoutRows($a_i_Job, $a_b_Chest, $a_b_Pack = True, $a_av2_Read = 0)
+	Local $l_av2_Items = $a_av2_Read
+	If Not IsArray($l_av2_Items) Then $l_av2_Items = $a_b_Chest ? Item_GetStorageArray(False) : Item_GetInventoryArray(True, True, True, True, $a_b_Pack)
 	Local $l_ai2_Rows[0][4]
 	For $i = 0 To UBound($l_av2_Items) - 1
 		If $l_av2_Items[$i][$GC_I_INVENTORY_MODELID] <> $g_av2_InvJobItems[$a_i_Job][$GC_I_INVJOB_MODEL] Then ContinueLoop
@@ -6907,10 +6964,10 @@ EndFunc   ;==>Inv_RunMove
 
 ; How many of each job line the bags hold.
 Func Inv_LayoutCounts()
-	Local $l_ai_Count[UBound($g_av2_InvJobItems)]
+	Local $l_ai_Count[UBound($g_av2_InvJobItems)], $l_av2_Items = Item_GetInventoryArray(True, True, True, True, True)
 	For $j = 0 To UBound($l_ai_Count) - 1
 		$l_ai_Count[$j] = 0
-		Local $l_ai2_Rows = Inv_LayoutRows($j, False)
+		Local $l_ai2_Rows = Inv_LayoutRows($j, False, True, $l_av2_Items)
 		For $i = 0 To UBound($l_ai2_Rows) - 1
 			$l_ai_Count[$j] += $l_ai2_Rows[$i][2]
 		Next
@@ -6942,10 +6999,10 @@ Func Inv_ReceiveSession()
 	Local $l_av2_Bags = Inv_BagStacks()
 	Local $l_ai_Before = $l_b_Collect ? Inv_BagTotal() : Inv_LayoutCounts()
 	Trade_InitiateTrade($l_i_Agent) ; opens the window on this side
-	Local $l_i_Offered = 0, $l_h_Op = 0, $l_i_Result = 0
+	Local $l_i_Offered = 0, $l_h_Submit = 0, $l_h_Accept = 0, $l_i_Result = 0
 	$l_h_Timer = TimerInit()
 	While True
-		Sleep(100)
+		Sleep(50)
 		StoC_UpdateTrade()
 		$l_i_Result = StoC_GetTradeInfo("Result")
 		If $l_i_Result <> 0 Or Not Inv_TradeOpen() Or Not AddOns_GWRunning() Then ExitLoop
@@ -6961,20 +7018,21 @@ Func Inv_ReceiveSession()
 			$l_i_Sum += Trade_GetPartnerTradeItemsInfo($k, "Quantity")
 		Next
 		If $l_i_Sum > 0 Then $l_i_Offered = $l_i_Sum
-		If $l_h_Op <> 0 And TimerDiff($l_h_Op) < 1500 Then ContinueLoop
 		If Not Trade_GetTradeInfo("IsSubmitted") And Not Trade_GetTradeInfo("IsConfirmed") Then
+			If $l_h_Submit <> 0 And TimerDiff($l_h_Submit) < 1500 Then ContinueLoop
 			Trade_SubmitOffer(0)
-			$l_h_Op = TimerInit()
+			$l_h_Submit = TimerInit()
 		ElseIf Not Trade_GetTradeInfo("IsConfirmed") Then
+			If $l_h_Accept <> 0 And TimerDiff($l_h_Accept) < 1500 Then ContinueLoop
 			Trade_AcceptTrade()
-			$l_h_Op = TimerInit()
+			$l_h_Accept = TimerInit()
 		EndIf
 	WEnd
 	; Count what really arrived in the bags.
 	Local $l_i_Arrived = 0
 	$l_h_Timer = TimerInit()
 	Do
-		Sleep(250)
+		Sleep(100)
 		Local $l_ai_Now = $l_b_Collect ? Inv_BagTotal() : Inv_LayoutCounts()
 		$l_i_Arrived = 0
 		For $j = 0 To UBound($l_ai_Now) - 1
@@ -7080,7 +7138,7 @@ Func Inv_RunReceive($a_s_Base)
 	Local $l_h_Idle = TimerInit(), $l_i_Items = 0
 	Local $l_b_Collect = ($g_s_InvJobKind = "collect"), $l_b_Traded = False, $l_b_Met = False
 	If $l_b_Collect Then Inv_SyncTraders(True)
-	Trade_InitTradePartner() ; forget earlier requests
+	If Not Inv_TradeOpen() Then Trade_InitTradePartner() ; forget earlier requests, but not one that is waiting for an answer right now
 	; Collecting ends by itself a while after the last trade.
 	While ($l_b_Collect Or Inv_LayoutOpen() > 0) And Not ($l_b_Collect And $g_b_InvJobHold) _
 		And TimerDiff($l_h_Idle) < (($l_b_Traded And $l_b_Collect) ? $GC_I_INV_COLLECT_IDLE_MS : $l_b_Collect ? $GC_I_INV_PLAYER_WAIT_MS : $GC_I_INV_TRADE_WAIT_MS)
@@ -7100,7 +7158,7 @@ Func Inv_RunReceive($a_s_Base)
 		EndIf
 		Local $l_h_Watch = TimerInit()
 		While Not Inv_TradeOpen() And ($l_b_Met Or Not $l_b_Collect Or TimerDiff($l_h_Watch) < 1500) And TimerDiff($l_h_Watch) < 10000 And Not Inv_Cancelled() And AddOns_GWRunning()
-			Sleep(200)
+			Sleep(50)
 		WEnd
 		If Inv_TradeOpen() Then
 			Local $l_i_Arrived = Inv_ReceiveSession()
