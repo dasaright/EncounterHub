@@ -5715,7 +5715,7 @@ Func Inv_Relog($a_s_Name)
 	Local $l_h_Timer = TimerInit(), $l_h_Key = 0, $l_h_Good = 0, $l_i_Chosen = -1, $l_i_Answers = 0
 	While True
 		Sleep(50)
-		If Not AddOns_GWRunning() Or TimerDiff($l_h_Timer) > 45000 Then Return False
+		If Not AddOns_GWRunning() Or TimerDiff($l_h_Timer) > 45000 Then Return Inv_RelogFailed("character select", $l_h_Timer)
 		Local $l_p_PreGame = PreGame_Ptr(), $l_i_Now = $l_p_PreGame = 0 ? -1 : Utils_MakeInt32(PreGame_ChosenCharacter())
 		If $l_i_Now < 0 Then
 			$l_i_Chosen = -1
@@ -5736,13 +5736,22 @@ Func Inv_Relog($a_s_Name)
 			$l_h_Key = TimerInit()
 		EndIf
 	WEnd
-	If Not GUI_EnterCharacter($l_h_Wnd, $a_s_Name, True) Then Return False
-	$l_h_Timer = TimerInit()
-	While Not (Inv_CurrentName() = $a_s_Name) And TimerDiff($l_h_Timer) < 2000
+	Local $l_f_Screen = TimerDiff($l_h_Timer)
+	If Not GUI_EnterCharacter($l_h_Wnd, $a_s_Name, True) Then Return Inv_RelogFailed("entering, error " & @error, $l_h_Timer)
+	Local $l_h_In = TimerInit()
+	While Not (Inv_CurrentName() = $a_s_Name) And TimerDiff($l_h_In) < 2000
 		Sleep(50)
 	WEnd
-	Return Inv_CurrentName() = $a_s_Name
+	If Not (Inv_CurrentName() = $a_s_Name) Then Return Inv_RelogFailed("in as '" & Inv_CurrentName() & "'", $l_h_Timer)
+	AddOns_Out("[INFO] Inventory: logged in after " & Round(TimerDiff($l_h_Timer) / 1000, 1) & " s (character select after " & Round($l_f_Screen / 1000, 1) & " s)")
+	Return True
 EndFunc   ;==>Inv_Relog
+
+Func Inv_RelogFailed($a_s_Step, $a_h_Timer)
+	AddOns_Out("[WARN] Switching failed at: " & $a_s_Step & ", after " & Round(TimerDiff($a_h_Timer) / 1000, 1) & " s; status code " & Core_GetStatusCode() & _
+		", game " & (ProcessExists($g_i_GWProcessId) ? "open" : "closed") & ", map " & Map_GetMapID())
+	Return False
+EndFunc   ;==>Inv_RelogFailed
 
 Func Inv_SwitchCharacter($a_s_Name)
 	If AddOns_GWRunning() And Inv_CurrentName() = $a_s_Name Then Return Inv_WaitLoaded()
@@ -6387,14 +6396,21 @@ Func Inv_TradeSession($a_i_Agent, ByRef $a_av2_Batch)
 		Sleep(1000)
 	EndIf
 	Trade_InitiateTrade($a_i_Agent)
-	Local $l_h_Timer = TimerInit(), $l_i_Offered = 0
+	Local $l_h_Timer = TimerInit(), $l_h_Asked = TimerInit(), $l_i_Offered = 0
 	While $l_i_Offered < UBound($a_av2_Batch)
 		If TimerDiff($l_h_Timer) > 45000 Or Inv_Cancelled() Or Not AddOns_GWRunning() Then
 			If Inv_TradeOpen() Then Trade_CancelTrade()
 			Return False
 		EndIf
 		Sleep(50)
-		If Not Inv_TradeOpen() Then ContinueLoop
+		If Not Inv_TradeOpen() Then
+			; Another bot of ours answers at once: no answer means that the request got lost. A player may take a moment.
+			If $l_i_Offered = 0 And TimerDiff($l_h_Asked) > ($g_av2_InvJobItems[0][$GC_I_INVJOB_OP] <> "" ? 4000 : 15000) Then
+				Trade_InitiateTrade($a_i_Agent)
+				$l_h_Asked = TimerInit()
+			EndIf
+			ContinueLoop
+		EndIf
 		If Not Inv_TradeWithPartner() Then
 			If Trade_GetTradeInfo("PartnerName") <> "" Then Trade_CancelTrade()
 			ContinueLoop

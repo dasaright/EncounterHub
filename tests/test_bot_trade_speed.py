@@ -96,12 +96,18 @@ EndFunc
 Func Inv_CurrentName()
 	Return $In
 EndFunc
+Func AddOns_Out($s)
+EndFunc
+Func Inv_RelogFailed($s, $t)
+	Say("failed at " & $s)
+	Return False
+EndFunc
 '''
 
 # Both sides of a trade answer within $Ping ms, like the server does.
 TRADE = r'''
-Global Const $GC_I_INVROW_ITEMID = 0, $GC_I_INVROW_QTY = 1, $GC_I_STOC_TRADE_ACK_EXECUTED = 3
-Global $g_s_InvPartnerNow = "", $Ping = 120, $Open = 0, $Offered = 0, $OfferAt = 0, $Submit = 0, $Accept = 0, $Early = False
+Global Const $GC_I_INVJOB_OP = 0, $GC_I_INVROW_ITEMID = 0, $GC_I_INVROW_QTY = 1, $GC_I_STOC_TRADE_ACK_EXECUTED = 3
+Global $g_s_InvPartnerNow = "", $Ping = 120, $Open = 0, $Offered = 0, $OfferAt = 0, $Submit = 0, $Accept = 0, $Early = False, $Lost = Int($CmdLine[1]), $g_av2_InvJobItems[1][1] = [["put"]]
 Func Inv_BatchQuantities(ByRef $b)
 	Return $b
 EndFunc
@@ -121,6 +127,10 @@ Func Trade_CancelTrade()
 	Say("cancelled")
 EndFunc
 Func Trade_InitiateTrade($a)
+	If $Lost > 0 Then
+		$Lost -= 1
+		Return
+	EndIf
 	$Open = TimerInit()
 EndFunc
 Func Trade_OfferItem($i, $n)
@@ -186,11 +196,12 @@ class TradeSpeedTests(unittest.TestCase):
 
     def test_seven_items_change_hands_quickly(self):
         batch = 'Local $b[7][2]\nLocal $ok, $t = TimerInit()\n$ok = Inv_TradeSession(5, $b)\nSay($ok & " " & Int(TimerDiff($t)) & " " & $Offered & " " & $Early)\n'
-        lines = self.play(TRADE + func('Inv_TradeSession') + batch)
-        self.assertEqual(len(lines), 1, lines)
-        ok, ms, offered, early = lines[0].split()
-        self.assertEqual((ok, offered, early), ('True', '7', 'False'))
-        self.assertLess(int(ms), 3000)
+        for lost, limit in ((0, 3000), (1, 7500)):  # a request nobody received is repeated
+            lines = self.play(TRADE + func('Inv_TradeSession') + batch, lost)
+            self.assertEqual(len(lines), 1, lines)
+            ok, ms, offered, early = lines[0].split()
+            self.assertEqual((ok, offered, early), ('True', '7', 'False'))
+            self.assertLess(int(ms), limit)
 
 
 if __name__ == '__main__':
