@@ -168,6 +168,69 @@ EndFunc
 '''
 
 
+RECEIVE = r"""
+Global $Sender = 7, $Open = (Int($CmdLine[1]) = 1), $Got = 0, $g_b_InvJobHold = False, $g_s_InvJobKind = "receive", $g_s_InvJobPartner = "Giver"
+Global Const $GC_I_INV_COLLECT_IDLE_MS = 1000, $GC_I_INV_PLAYER_WAIT_MS = 2000, $GC_I_INV_TRADE_WAIT_MS = 2000, $GC_I_INV_TRADE_SLOTS = 7
+Func Inv_SwitchCharacter($n)
+	Return True
+EndFunc
+Func Inv_GoTemple()
+	Return True
+EndFunc
+Func Inv_WaitLoaded()
+	Return True
+EndFunc
+Func Inv_Status($s)
+EndFunc
+Func Inv_Error($s)
+EndFunc
+Func Inv_SyncTraders($f = False)
+EndFunc
+Func AddOns_GetEmptyInventorySlotCount()
+	Return 20
+EndFunc
+Func Inv_ParkFor($n)
+	Return True
+EndFunc
+Func Inv_Unpark()
+EndFunc
+Func Inv_Snapshot()
+EndFunc
+Func StoC_WatchTrade()
+	Return True
+EndFunc
+Func StoC_UnwatchTrade()
+EndFunc
+Func Inv_DistrictLabel()
+	Return ""
+EndFunc
+Func Inv_FindPartner()
+	Return 0
+EndFunc
+Func Agent_GoPlayer($a)
+EndFunc
+Func Trade_CancelTrade()
+	$Open = False
+EndFunc
+Func Trade_InitTradePartner()
+	$Sender = 0
+EndFunc
+Func Inv_TradeOpen()
+	Return $Open
+EndFunc
+Func Inv_LayoutOpen()
+	Return $Got ? 0 : 1
+EndFunc
+Func Inv_ReceiveSession()
+	$Open = False
+	If $Sender = 0 Then Return 0
+	$Got = 1
+	Return 1
+EndFunc
+Local $r = Inv_RunReceive("Me")
+ConsoleWrite($r & " " & $Sender & @CRLF)
+"""
+
 @unittest.skipUnless(AUTOIT.is_file(), 'AutoIt is not installed')
 class TradeSpeedTests(unittest.TestCase):
     def play(self, script, *arguments):
@@ -202,6 +265,10 @@ class TradeSpeedTests(unittest.TestCase):
             ok, ms, offered, early = lines[0].split()
             self.assertEqual((ok, offered, early), ('True', '7', 'False'))
             self.assertLess(int(ms), limit)
+
+    def test_a_request_that_came_early_keeps_its_sender(self):
+        self.assertEqual(self.play(RECEIVE + func('Inv_RunReceive'), 1), ['done 7'])
+        self.assertEqual(self.play(RECEIVE + func('Inv_RunReceive'), 0), ['failed 0'])  # an old one is forgotten
 
 
 if __name__ == '__main__':

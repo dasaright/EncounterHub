@@ -7138,7 +7138,7 @@ Func Inv_RunReceive($a_s_Base)
 	Local $l_h_Idle = TimerInit(), $l_i_Items = 0
 	Local $l_b_Collect = ($g_s_InvJobKind = "collect"), $l_b_Traded = False, $l_b_Met = False
 	If $l_b_Collect Then Inv_SyncTraders(True)
-	Trade_InitTradePartner() ; forget earlier requests
+	If Not Inv_TradeOpen() Then Trade_InitTradePartner() ; forget earlier requests, but not one that is waiting for an answer right now
 	; Collecting ends by itself a while after the last trade.
 	While ($l_b_Collect Or Inv_LayoutOpen() > 0) And Not ($l_b_Collect And $g_b_InvJobHold) _
 		And TimerDiff($l_h_Idle) < (($l_b_Traded And $l_b_Collect) ? $GC_I_INV_COLLECT_IDLE_MS : $l_b_Collect ? $GC_I_INV_PLAYER_WAIT_MS : $GC_I_INV_TRADE_WAIT_MS)
