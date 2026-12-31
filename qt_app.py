@@ -2757,7 +2757,7 @@ class InventoryQueue:
     def tick(self):
         now=time.monotonic()
         if now<self.next_tick:return
-        self.next_tick=now+1
+        self.next_tick=now+0.25  # every step of an organizing round waits for this
         if self.interrupted:self.begin_again()
         active=[job for job in self.jobs if job['state'] in ('starting','running')]
         for job in active:

@@ -1063,9 +1063,12 @@ Func GUI_StartBot($a_s_Character, $a_b_Restart = False, $a_s_Enter = "")
 EndFunc
 
 ; Character select: moves to $a_s_Name and enters the world. @error 6 = no such character, 7 = the map did not load.
-Func GUI_EnterCharacter($a_h_Wnd, $a_s_Name)
-    ControlSend($a_h_Wnd, "", "", "{N}")
-    Sleep(500)
+; $a_b_Ready: character select is known to answer keys and asks nothing.
+Func GUI_EnterCharacter($a_h_Wnd, $a_s_Name, $a_b_Ready = False)
+    If Not $a_b_Ready Then
+        ControlSend($a_h_Wnd, "", "", "{N}")
+        Sleep(500)
+    EndIf
 
     Local $l_i_CurrentIndex = Utils_MakeInt32(PreGame_ChosenCharacter())
 	Local $l_s_CurrentName = StringStripWS(PreGame_CharName($l_i_CurrentIndex), 3)
@@ -1076,19 +1079,32 @@ Func GUI_EnterCharacter($a_h_Wnd, $a_s_Name)
 		Local $l_i_InitialIndex = $l_i_CurrentIndex
 
 		While $l_i_Attempts < $LC_I_MAX_ATTEMPTS And Not $l_b_Found
+			Local $l_i_Before = $l_i_CurrentIndex, $l_h_Key = TimerInit()
 			ControlSend($a_h_Wnd, "", "", "{RIGHT}")
-			Sleep(500)
-
-			$l_i_CurrentIndex = Utils_MakeInt32(PreGame_ChosenCharacter())
+			Do
+				Sleep(20)
+				$l_i_CurrentIndex = Utils_MakeInt32(PreGame_ChosenCharacter())
+			Until $l_i_CurrentIndex <> $l_i_Before Or TimerDiff($l_h_Key) > ($a_b_Ready ? 1500 : 500)
 			$l_s_CurrentName = StringStripWS(PreGame_CharName($l_i_CurrentIndex), 3)
 
 			If StringCompare($l_s_CurrentName, $a_s_Name, 0) = 0 Then
-				$l_b_Found = True
+				; A key that was answered late may still move the choice on: then all of them are waited for.
+				$l_h_Key = TimerInit()
+				Local $l_i_Rest = 300
+				Do
+					Sleep(20)
+					If Utils_MakeInt32(PreGame_ChosenCharacter()) = $l_i_CurrentIndex Then ContinueLoop
+					$l_i_CurrentIndex = Utils_MakeInt32(PreGame_ChosenCharacter())
+					$l_h_Key = TimerInit()
+					$l_i_Rest = 1200
+				Until TimerDiff($l_h_Key) > $l_i_Rest
+				$l_b_Found = (StringCompare(StringStripWS(PreGame_CharName($l_i_CurrentIndex), 3), $a_s_Name, 0) = 0)
 			EndIf
 
 			$l_i_Attempts += 1
 
-			If $l_i_Attempts > 1 And $l_i_CurrentIndex = $l_i_InitialIndex Then
+			; Once around. (Late answers can skip somebody: then it goes around again.)
+			If $l_i_Attempts > ($a_b_Ready ? 40 : 1) And $l_i_CurrentIndex = $l_i_InitialIndex Then
 				ExitLoop
 			EndIf
 		WEnd
