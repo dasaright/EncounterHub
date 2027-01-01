@@ -486,6 +486,15 @@ class Inventory(unittest.TestCase):
     def test_starter_weapons_stay(self):
         item=supply_manager.describe_item([1,1,6124,32,2621,1,0,1,0,0,'','Starter Daggers',''])
         self.assertTrue(supply_manager.stays_put([1,1,6124,32],item,'A',set(),()));self.assertFalse(supply_manager.stays_put([1,1,6124,32],{**item,'name':'Daggers'},'A',set(),()))
+    def test_ectos_are_never_organized(self):
+        sm=supply_manager;ecto=lambda slot,n=250,bag=1:[bag,slot,930,11,2621,n,0,537395713,0,0,'00100825000000C0','Glob of Ectoplasm','']
+        corn=lambda slot,bag=1:[bag,slot,28431,9,2621,250,0,0x80001,0,0,'','Candy Corn','']
+        inventory={a:{'roster':[main,who],'places':{main:{'slots':20,'rows':rows},who:{'slots':20,'rows':held},'@storage':{'slots':100,'rows':chest}}} for a,main,who,rows,held,chest in (
+            ('A','MainA','One',[ecto(1,7)],[ecto(1),corn(2)],[ecto(1,bag=8),corn(2,8)]),('B','MainB','Two',[corn(1)],[corn(1),corn(2)],[ecto(1,110,8)]))}
+        mains={'A':'MainA','B':'MainB'};named=lambda moves:{m['kind'] if isinstance(m,dict) else m[0] for m in moves};key=sm.kind_key(sm.describe_item(ecto(1)))
+        plan=sm.plan_layout(inventory,mains);self.assertTrue(plan['moves']);self.assertNotIn(key,named(plan['moves']))
+        found=sm.open_space_goal(inventory,mains,every=True);self.assertTrue(found['moves']);self.assertNotIn(key,named(found['moves']))
+        self.assertFalse(any(key in place for places in found['goal']['places'].values() for place in places.values()))
     def test_chest_panes_count_only_when_they_are_usable(self):
         slots=lambda *bags:supply_manager.chest_slots({'slots':125,'rows':[[bag,1] for bag in bags]})
         self.assertEqual([slots(),slots(6,8),slots(8,11),slots(12)],[100,100,100,125]);self.assertEqual(supply_manager.chest_slots({'slots':75,'rows':[]}),75)

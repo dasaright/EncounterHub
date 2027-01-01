@@ -1123,7 +1123,7 @@ def released_items(options):
 
 def stays_put(row, item, account, hidden, crafters, released=()):
     """Items no layout moves, wherever they are."""
-    return bool(item["blocked"] or item["type"] in STAYING_TYPES or item["name"].startswith("Starter ")  # the chest refuses these
+    return bool(row[2] == MODEL_ECTOPLASM or item["blocked"] or item["type"] in STAYING_TYPES or item["name"].startswith("Starter ")  # the chest refuses these
                 or row[2] in SUPPLY_MODELS and not (row[2] in CRAFTED_MODELS and storage_keys(item)[0] in released) or hidden_key(account, item) in hidden
                 or account in crafters and row[3] == 11)
 

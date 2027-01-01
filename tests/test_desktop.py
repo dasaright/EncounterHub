@@ -1033,6 +1033,37 @@ class QtDesktop(unittest.TestCase):
         for job in w.inventory_jobs.unfinished():job['state']='done'
         w.layout_run.tick();self.assertIn('is finished',w.layout_run.data['text']);self.assertFalse(w.layout_run.running());self.assertFalse(w.inventory_jobs.unfinished())
 
+    def test_a_bot_stuck_in_a_run_step_is_restarted(self):
+        import queue
+        w=self.window;w.monitor_stop.set();w.monitor_worker.join(timeout=5);w.requests=queue.Queue();w.native=None;name='Character One'
+        s=dict(process=FakeOwnedProcess(None),phase='done',stopping=False,pending=None);w.sessions[name]=s
+        log=w.exe.parent/'Log'/'Character One.log';log.parent.mkdir(exist_ok=True)
+        def look(*lines,minutes=6,times=2):
+            log.write_text('\n'.join('[11:43] '+line for line in lines),'utf-8');at=time.time()-minutes*60;os.utime(log,(at,at));w.stuck_seen=set()
+            for _ in range(times):w.stuck_checked=0;w.restart_stuck()
+            return [w.requests.get_nowait() for _ in range(w.requests.qsize())]
+        run=('[INFO] Starting run #10','[INFO] Engaging in battle')
+        self.assertEqual(look(*run,minutes=4),[]);self.assertEqual(look(*run,times=1),[])  # not long enough; seen only once
+        self.assertEqual(look(*run,'[INFO] Selling items in inventory'),[]);self.assertEqual(look(*run,'[SUPPLY] Talking to Shad: agent 45'),[])
+        self.assertEqual(look(*run,'[CRAFT] Check every 6 hours: next run at 22:20 (waiting for trader restock)'),[])
+        self.assertEqual(look('[INFO] Bot is now paused'),[]);self.assertEqual(look(*run,'[INFO] Will pause after this run'),[])
+        w.paused_accounts.add(name);self.assertEqual(look(*run),[]);w.paused_accounts.clear()
+        with patch.object(w.layout_run,'running',lambda:True):self.assertEqual(look(*run),[])
+        w.account_record(name)['farm']='Vaettir';self.assertEqual(look(*run),[]);w.account_record(name)['farm']='Ministerial'
+        self.assertIsNone(w.remote_bot_info(name,{name})['restarted'])
+        self.assertEqual(look(*run,'[INFO] Added registered trader Pal to the friend list'),[('restart',name,s,None)])
+        done=w.remote_bot_info(name,{name})['restarted'];self.assertEqual((done['minutes'],done['step']),(6,'Engaging in battle'));self.assertEqual(w.remote_bot_info(name,set())['restarted'],done)
+        self.assertIn('Engaging in battle',log.with_name('stuck_Character One.log').read_text('utf-8'))
+
+    @unittest.skipUnless(sys.platform=='win32','Windows dialogs')
+    def test_message_boxes_of_a_process_are_read(self):
+        import app_main,subprocess
+        from qt_app import message_boxes
+        process=subprocess.Popen([sys.executable,'-c',"import ctypes;ctypes.windll.user32.MessageBoxW(0,'Line 12: bad index','AutoIt Error',0)"])
+        self.addCleanup(process.wait);self.addCleanup(process.kill);native=app_main.Native();found=[];until=time.monotonic()+10
+        while not (found and 'bad index' in found[0]) and time.monotonic()<until:time.sleep(.1);found=message_boxes(native,process.pid)
+        self.assertIn('AutoIt Error',found[0]);self.assertIn('Line 12: bad index',found[0])
+
     def test_restart_request_stops_the_bot_and_relaunches_the_same_character(self):
         import app_main,queue
         process=FakeOwnedProcess(None);session={'process':process,'phase':'done','stopping':False,'pending':None}
@@ -1172,6 +1203,9 @@ class QtDesktop(unittest.TestCase):
         farm=['[INIT] Launching account','[INIT] E-Mail: someone','[INFO] Starting run #14','[INFO] Preparing to spike foes','[INFO] Foes to spike: 54']
         self.assertEqual(says(farm),'Run #14 · Preparing to spike foes');self.assertEqual(says(farm,'paused'),'Paused');self.assertEqual(says(farm,'trade'),'Trade Mode')
         self.assertEqual(says(farm,'pausing'),'Run #14 · Preparing to spike foes · pauses after this run');self.assertIn('nothing new for 20 min',says(farm,minutes=20))
+        from qt_app import quiet_minutes
+        says(farm);at=path.stat().st_mtime;self.assertEqual([quiet_minutes(path,s,at+m*60) for s,m in (('running',14),('running',200),('pausing',20),('paused',200),('trade',200))],[0,200,20,0,0])
+        self.assertEqual(quiet_minutes(path.with_name('none.log')),0)
         self.assertEqual(says(farm[:3]),'Starting run #14');self.assertEqual(says(farm+['[ERR] Failed to reach Herald']),'Run #14 · Problem: Failed to reach Herald')
         craft=['[CRAFT] Starting run #1','[CRAFT] The stored materials make 390 Res Scrolls; crafting those before buying']
         self.assertEqual(says(craft),'Run #1 · Crafting 390 Res Scrolls from stored materials')
@@ -1184,7 +1218,7 @@ class QtDesktop(unittest.TestCase):
         from qt_app import next_craft
         due=path.with_name('craftnext_x.ini');self.assertEqual(next_craft(due),'');due.write_text('[Craft]\nNext=2026/12/24 00:02:30\n')
         at=time.mktime(time.strptime('2026/12/23 20:00','%Y/%m/%d %H:%M'));self.assertEqual((next_craft(due,at),next_craft(due,at+86400)),('00:03',''))
-        self.assertEqual(says(craft,minutes=200),'Waiting until 22:20 (no skill points left)');self.assertEqual(bot_activity(path.with_name('none.log')),'')
+        self.assertEqual(says(craft,minutes=200),'Waiting until 22:20 (no skill points left)');self.assertEqual(quiet_minutes(path,'running',path.stat().st_mtime+12000),0);self.assertEqual(bot_activity(path.with_name('none.log')),'')
 
     def test_bot_window_decides_the_command_column(self):
         import queue
