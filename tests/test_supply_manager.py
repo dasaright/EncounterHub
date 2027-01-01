@@ -417,6 +417,13 @@ class Inventory(unittest.TestCase):
                            ('ghost in the box','Ghost-in-the-Box'),('apples','Candy Apple'),('cider','Hard Apple Cider'),('eggs','Golden Egg'),('eggnog','Eggnog'),('cupcakes','Birthday Cupcake'),('cake','Delicious Cake'),
                            ('transmog','Transmogrifier Tonic'),('war supplies','War Supplies'),('ws','War Supplies'),('DK','Drake Kabob'),('witches brew',None),('brew',"Witch's Brew"),('flares','Tengu Support Flare'),('res scrolls','Scroll of Resurrection')):
             self.assertEqual(one(query),[want] if want else [],query)
+        names+=['Imperial Guard Lockbox','Imperial Guard Requisition Order','Imperial Guard Reinforcement Order','Seal of the Dragon Empire']
+        for want,queries in (('Seal of the Dragon Empire',('seal','seals','Seals','dragon seals','seals of the dragon empire')),('Tengu Support Flare',('tengu','Tengus','tengu flares')),
+                             ('Imperial Guard Reinforcement Order',('guard','guards','Imperial Guards','guard orders')),('Imperial Guard Lockbox',('lockbox',))):
+            for query in queries:self.assertEqual(one(query),[want],query)
+        self.assertEqual(parse('trade me 20 seals'),(20,'seals'));self.assertEqual(supply_manager.parse_requests('trade me 20 seals, 1 guard and 2 tengu'),[(20,'seals'),(1,'guard'),(2,'tengu')])
+        # gold ones are counted one by one, the white flares in full stacks
+        self.assertEqual([supply_manager.request_unit(n) for n in ('Seal of the Dragon Empire','Imperial Guard Reinforcement Order','Tengu Support Flare')],[1,1,250])
         self.assertEqual(one('pumpkin'),['Pumpkin Cookie','Slice of Pumpkin Pie']);self.assertEqual(one('candy'),['Candy Apple','Candy Corn']);self.assertEqual(one('xyz'),[]);self.assertEqual(one('!'),[])
     def test_requested_stacks_come_from_as_few_characters_as_possible(self):
         pie=('28436','pie');row=lambda n,slot,name='Slice of Pumpkin Pie',flags=0x80001:self.line(28436,9,n,name=name,flags=flags,slot=slot)
