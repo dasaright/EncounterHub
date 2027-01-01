@@ -611,10 +611,10 @@ class QtDesktop(unittest.TestCase):
         self.assertIn('trade Character One, then Mule Two in',ask('Trade me 1 cupcake, 20 turtle').replace('\nTaco Alt\t',' '));sent()
         self.assertEqual([(i['who'],i['quantity'],i['name']) for i in jobs.jobs[0]['items']],[(key,250,'Birthday Cupcake'),('Mule Two',20,'Jadeite Summoning Stone')])
         self.assertIn('Only 30 Turtle Stones available',ask('Trade me 31 turtle'));sent();jobs.jobs.clear();mule.write_bytes(old)  # 20 are promised
-        for full,model,short,label in (('Seal of the Dragon Empire','30211','seals','Seals'),('Imperial Guard Reinforcement Order','30210','guards','Imperial Guard Orders')):
-            mule.write_bytes(old+cake.replace('Birthday Cupcake',full).replace('\t'+cake.split('\t')[2]+'\t','\t'+model+'\t').replace('\t250\t','\t50\t').encode()+b'\r\n')
-            self.assertIn('Only 50 '+label+' available',ask('Trade me 60 '+short));sent();self.assertIn('trade Mule Two in',ask('Trade me 20 '+short).replace('\nTaco Alt\t',' '));sent()
-            self.assertEqual([(i['who'],i['quantity'],i['name']) for i in jobs.jobs[0]['items']],[('Mule Two',20,full)]);jobs.jobs.clear()
+        for full,model,short in (('Seal of the Dragon Empire','30211','seals'),('Imperial Guard Reinforcement Order','30210','guards')):
+            mule.write_bytes(old+cake.replace('Birthday Cupcake',full).replace('\t'+cake.split('\t')[2]+'\t','\t'+model+'\t').encode()+b'\r\n')
+            self.assertIn('Only 1 full stack of '+full+' available',ask('Trade me 2 '+short));sent();self.assertIn('trade Mule Two in',ask('Trade me 1 '+short).replace('\nTaco Alt\t',' '));sent()
+            self.assertEqual([(i['who'],i['quantity'],i['name']) for i in jobs.jobs[0]['items']],[('Mule Two',250,full)]);jobs.jobs.clear()
         mule.write_bytes(old)
         w.save_traders(['Taco']);self.assertEqual(w.trade_desk(),key);w.save_traders([],'');self.assertEqual((config/'tradedesk.txt').read_bytes(),b'')
         from qt_app import RegisteredTradersDialog

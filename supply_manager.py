@@ -1753,7 +1753,7 @@ SHORTHAND = {
     **dict.fromkeys(("guard", "imperial guard", "guard order", "guard summon", "reinforcement"), "Imperial Guard Reinforcement Order"),
     **dict.fromkeys(("tengu", "tengu flare", "tengu summon"), "Tengu Support Flare"),
 }
-SINGLES = {"Jadeite Summoning Stone": "Turtle Stone", "Seal of the Dragon Empire": "Seal", "Imperial Guard Reinforcement Order": "Imperial Guard Order"}  # asked for one by one, not in full stacks: {name: what the answers call it}
+SINGLES = {"Jadeite Summoning Stone": "Turtle Stone"}  # asked for one by one, not in full stacks: {name: what the answers call it}
 
 
 class Stacks(int):
