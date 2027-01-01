@@ -41,6 +41,10 @@ Tick an item that is there more than once and its **Qty** becomes a field for ho
 
 Click an item's row to tick it; the commands above the list act on everything ticked. **Trade** puts it into the Trade pane, **Delete** destroys it in the game after a confirmation that lists every item, and **Hide** takes it off the list until **Show Hidden** is on (tick it there to unhide). **Characters** takes whole characters off the list and out of organizing.
 
+A bot that hangs in one step of a Ministerial run for 5 minutes is restarted with its game by itself. Its log is kept as `Log\stuck_<character>.log`.
+
+**Organize** and **Defrag Organize**, described below, never move Globs of Ectoplasm: they stay with whoever has them.
+
 **Organize** is the quick one. Loose items in the shared chests and on the main characters go to a storage character that already collects them, on any account; what has no such home goes into open slots of its own account. It lists what goes where and asks before the bots start; **Stop Organizing** ends it.
 
 **Ignored Characters** lists the characters both kinds of organizing leave alone; add or remove them there. Every other character, new ones too, is used for storage. **Free spaces** next to **Stored** counts their open bag slots; point at it to see them per character.

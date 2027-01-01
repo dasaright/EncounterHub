@@ -2592,6 +2592,43 @@ def bot_activity(path,state='',now=None):
     return text
 
 
+def quiet_minutes(path,state='',now=None):
+    """Minutes a bot that should be busy has logged nothing, 0 below QUIET_MINUTES. Waiting for a crafting run is not being stuck."""
+    match=re.search(r'nothing new for (\d+) min$',bot_activity(path,state,now))
+    return int(match.group(1)) if match else 0
+
+
+STUCK_MINUTES=5  # a normal step is over within 2
+RUN_STEP=re.compile(r'Starting run #|Entering quest area|Preparing for initial fight|Engaging in battle|Moving to stairs|Waiting for foes to ball|Preparing to spike foes|'
+    r'Spike (un)?successful|Run failed|Travelling to Kaineng Center|Retry ')
+
+
+def stuck_step(path,now=None):
+    """(step, minutes) of a bot that has been in one step of a Ministerial run for STUCK_MINUTES, else None."""
+    try:
+        with open(path,'rb') as handle:
+            handle.seek(0,2);handle.seek(max(0,handle.tell()-16384));lines=handle.read().decode('utf-8','replace').splitlines()
+        minutes=((time.time() if now is None else now)-os.path.getmtime(path))/60
+    except OSError:return None
+    if minutes<STUCK_MINUTES:return None
+    for line in reversed(lines):
+        match=re.match(r'\[[\d:]+\] \[(\w+)\] (.*)',line)
+        if match and not ACTIVITY_NOISE.search(line):
+            return (match.group(2).strip(),int(minutes)) if match.group(1) in ('INFO','WARN') and RUN_STEP.match(match.group(2)) else None
+    return None
+
+
+def message_boxes(native,pid):
+    """Texts of the dialogs a process shows: an AutoIt error box halts a bot without a word in its log."""
+    found=[]
+    def look(handle,_):
+        owner=ctypes.c_ulong();native.u.GetWindowThreadProcessId(handle,ctypes.byref(owner))
+        if owner.value==pid and native.kind(handle)=='#32770':
+            found.append(' | '.join(text for text in [native.text(handle)]+[native.text(child) for child in native.children(handle)] if text))
+        return True
+    native.u.EnumWindows(native.callback(look),0);return found
+
+
 def next_craft(path,now=None):
     """'00:02' while a ConsCrafter bot farms or waits until its next crafting run, else ''."""
     try:due=time.strptime(re.search(r'^Next=(.+?)\s*$',Path(path).read_text('utf-8','replace'),re.M).group(1),'%Y/%m/%d %H:%M:%S')
@@ -4489,7 +4526,7 @@ class Desktop(QMainWindow):
         if self.broker:self.reconnect()
         self.monitor_worker=threading.Thread(target=self.monitor,daemon=True);self.monitor_worker.start()
         self.timer=QTimer(self);self.timer.timeout.connect(self.tick);self.timer.start(100)
-        self.remote=None;self.remote_job={};self.remote_checked=0.0
+        self.remote=None;self.remote_job={};self.remote_checked=0.0;self.stuck_checked=0.0;self.stuck_seen=set();self.stuck_restarts={}
         if start_supervisor:self.start_remote()
         self.remote_timer=QTimer(self);self.remote_timer.timeout.connect(self.remote_tick);self.remote_timer.start(500)
         if start_supervisor and not self.exe.is_file():QTimer.singleShot(0,self.choose)
@@ -4810,9 +4847,37 @@ class Desktop(QMainWindow):
 
     def remote_bot_state(self,name,running):
         character=self.tree.set(name,'character') or self.account_label(name)
-        if name not in running:return {'character':character,'running':False,'state':'stopped','run':None,'last':'','status':self.tree.set(name,'status')}
+        restarted=self.stuck_restarts.get(name)
+        if name not in running:return {'character':character,'running':False,'state':'stopped','run':None,'last':'','status':self.tree.set(name,'status'),'restarted':restarted}
         state,run,last=self.remote_log_state(name)
-        return {'character':character,'running':True,'state':state,'run':run,'last':last}
+        quiet=0 if state in ('paused','trade') or self.has_orders(name) else quiet_minutes(self.exe.parent/'Log'/(self.tree.set(name,'character')+'.log'),state)  # RunsForming posts an alert
+        return {'character':character,'running':True,'state':state,'run':run,'last':last,'quiet':quiet,'restarted':restarted}
+
+    def has_orders(self,name):
+        """Paused, or at work for the Inventory tab, which watches its bots itself."""
+        return name in self.paused_accounts or self.layout_run.running() or bool(self.inventory_jobs.unfinished(name))
+
+    def restart_stuck(self):
+        """Restarts bot and game of an account that hangs in one step of a Ministerial run. Checked twice, 30 seconds apart."""
+        now=time.monotonic()
+        if now<self.stuck_checked:return
+        self.stuck_checked=now+30;seen=set()
+        for name in self.remote_bots():
+            s=self.sessions[name];character=self.tree.set(name,'character');path=self.exe.parent/'Log'/(character+'.log')
+            if s.get('pending') or self.has_orders(name) or self.account_record(name)['farm'] not in ('Ministerial','ConsCrafter') or self.remote_log_state(name)[0]!='running':continue
+            found=stuck_step(path)
+            if not found:continue
+            seen.add(name)
+            if name not in self.stuck_seen:continue
+            seen.discard(name);step,minutes=found
+            try:  # the new bot starts a new log
+                boxes=message_boxes(self.native,s['process'].pid) if self.native else []
+                path.with_name('stuck_'+character+'.log').write_bytes(path.read_bytes()+''.join('[HUB] Dialog: '+text+'\r\n' for text in boxes).encode('utf-8'))
+            except (OSError,AttributeError):boxes=[]
+            self.stuck_restarts[name]={'at':int(time.time()),'minutes':minutes,'step':step,'dialog':' / '.join(boxes)[:300]}
+            self.notice.setText(f'{self.account_label(name)} was stuck for {minutes} min ({step}): restarting bot and game.')
+            self.requests.put(('restart',name,s,None))
+        self.stuck_seen=seen
 
     def remote_delete(self,payload):
         """Discord's Delete button: queue a stored item for deletion. The bot that stored it records each deletable item
@@ -5669,7 +5734,7 @@ class Desktop(QMainWindow):
 
     def tick(self):
         if self.closing:return
-        self.refresh_market_prices();self.desk.tick();self.inventory_jobs.tick();self.layout_run.tick()
+        self.refresh_market_prices();self.desk.tick();self.inventory_jobs.tick();self.layout_run.tick();self.restart_stuck()
         try:
             while True:
                 name,column,value=self.monitor_events.get_nowait()
